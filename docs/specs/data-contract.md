@@ -182,6 +182,8 @@ coverage.countingMode 是 INDEPENDENT 或 SHARED。獨立 slots 含 weekday、sh
 
 在本系統未安排兼職時，職務開班最低人數及最低正職仍須由可自動安排的正職滿足；targetCount 為總需求目標，不能自動提升為硬等式。人數欄位皆為非負整數，下限不得超過相應上限，總需求與上限保持一致。
 
+roleBindings 保存設定頁所選的回補職務 ID 清單（extraRoleIds）與週六同分配對職務 ID（specialPairRoleId）。兩者只可引用本設定職務。後端依綁定與版本政策解析有效規則。
+
 暫固定的 dailyRules、systemRestPolicy、extraPolicy 與 specialDayPolicy 由後端政策版本解析，與可編輯設定一併組成 effectivePolicy。客戶端提交修改暫固定政策時回 422，不默默採用。政策中職務與班型使用 ID，診所預設對應明列於 clinic-profile.md，禁止依中文名稱猜測資格或需求範圍。
 
 ### D-API-04 原始輸入、有效輸入與來源

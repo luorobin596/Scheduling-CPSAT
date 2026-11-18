@@ -86,10 +86,10 @@ domain → 運算／獨立驗證／storage／reporting → application → front
 - 後端完整測試：`uv run --locked python -m pytest tests -q`
 - 瀏覽器流程：`uv run --locked python -m pytest tests/browser -q`
 - 前端建置：`npm --prefix web run build`
-- 開發 API：`uv run --locked python -m uvicorn scheduling.api:app --reload`
+- 開發 API：`uv run --locked python -m uvicorn scheduling.api:app --app-dir src --host 127.0.0.1 --reload`
 - 開發前端：`npm --prefix web run dev`
 
-目前已建立並驗證 validation/ 依賴設定與專案 .venv；主要應用環境檔與前端建置尚未建立。Python 經 uv 管理，在 T01 先驗證 OR-Tools 等依賴再寫入 .python-version、pyproject.toml 與 uv.lock；保留主機既有 Python。Node 經 nvm 管理，在 T01N 驗證後寫入 .nvmrc；npm 套件記錄於 web/package.json 與 package-lock.json。鎖檔初建／更新與依鎖檔重建分開，uv sync --locked、npm ci 用於已有有效鎖檔時；執行入口統一 uv run，以上規劃加 --locked。測試套件及瀏覽器安裝在隔離環境。每次實作只在變更或發現新問題時重跑必要檢查。
+正式根目錄工具鏈與前端建置已通過 T01、T01N、T01B 驗收。使用上列指令重建，先建置 web，再啟動本機 API 以同源 HTTP 存取。瀏覽器測試使用主機已安裝的 Google Chrome。
 
 Docker 在本機完整流程跑通後才導入，用於網站測試與部署；沿用鎖檔、資料庫與機密配置分離，見 [FUT-008](../docs/future-development.md#fut-008-docker-網站測試與部署環境)。
 
@@ -156,7 +156,7 @@ def normal_attainment(work_minutes: int, capacity_minutes: int) -> Fraction | No
 
 ## 目前完成與下一步
 
-需求與模組分工維持已核准；本次已補齊運算建模、前端互動、資料型別、SQLite 邏輯／物理模型、交易、HTTP、執行復原與報告交付，集中送審。技術設計與任務核准後才開始 T01。精確相依版本由 T01 實測鎖定，比例整數模型由 T03 證明及驗證；已執行 validation/ 的獨立驗證；正式應用測試、前端建置及寄送尚未執行。
+本機實作已啟動。T03 的有限候選精確編碼已通過兩組原始超界反例與獨立 oracle；月模型另行驗收。各切片狀態及操作證據見 [todo.md](todo.md)。
 
 ## 官方資料
 

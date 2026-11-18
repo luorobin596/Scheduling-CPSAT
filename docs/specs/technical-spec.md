@@ -162,7 +162,7 @@ Python 確切版本須先驗證 OR-Tools wheel、API 與測試依賴可用，再
 
 依賴初建／有意更新時產生或更新鎖檔；重建既有環境時使用 uv sync --locked 與 npm ci。uv run 是統一 Python 入口；驗收與日常規劃命令採 uv run --locked，避免執行時默默改鎖檔。npm ci 必須已有與 package.json 一致的鎖檔，不能作為無鎖檔的初建步驟。驗證專案已實際執行 uv sync／run 並保存證據；正式應用及 npm 操作仍待建立與驗收。[uv 鎖定與同步](https://docs.astral.sh/uv/concepts/projects/sync/)、[nvm 的 .nvmrc](https://github.com/nvm-sh/nvm#nvmrc)、[npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/)
 
-預計納入 Git：.python-version、pyproject.toml、uv.lock、.nvmrc、web/package.json、web/package-lock.json；排除 .venv/、web/node_modules/、本機資料庫及機密環境檔。目前已建立 validation/ 下的版本、依賴設定及鎖檔，以及專案 .venv；根目錄正式應用的設定及前端環境仍留 T01／T01N 完成。
+預計納入 Git：.python-version、pyproject.toml、uv.lock、.nvmrc、web/package.json、web/package-lock.json；排除 .venv/、web/node_modules/、本機資料庫及機密環境檔。正式工具鏈及前端建置已依 T01、T01N、T01B 驗收，證據見 tasks/todo.md。
 
 Docker 後續沿用 uv.lock 及 package-lock.json，在映像內依目標平台重建依賴，不複製主機的 .venv 或 node_modules；資料庫使用獨立持久儲存，機密由執行環境提供，詳見 [FUT-008](../future-development.md#fut-008-docker-網站測試與部署環境)。
 

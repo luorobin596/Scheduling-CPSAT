@@ -1,0 +1,9 @@
+{
+  "name": "clinic-scheduling-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {"dev": "vite", "build": "tsc --noEmit && vite build"},
+  "dependencies": {"react": "^19", "react-dom": "^19"},
+  "devDependencies": {"@types/react": "^19", "@types/react-dom": "^19", "typescript": "^5", "vite": "^7"}
+}
