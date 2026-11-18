@@ -1,0 +1,18 @@
+[project]
+name = "scheduling-cpsat-validation"
+version = "0.0.0"
+description = "Pre-implementation compatibility and exact-fairness experiments only"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ortools",
+    "fastapi",
+    "pydantic",
+    "httpx",
+    "jinja2",
+    "pytest",
+    "pytest-playwright",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+pythonpath = ["."]

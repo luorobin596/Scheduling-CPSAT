@@ -1,0 +1,184 @@
+{
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "architecture": "arm64",
+  "python": "3.12.14",
+  "sqlite": "3.53.1",
+  "packages": {
+    "ortools": "9.15.6755",
+    "fastapi": "0.163.2",
+    "pydantic": "2.14.3",
+    "httpx": "0.28.1",
+    "pytest": "9.2.0",
+    "playwright": "1.65.2",
+    "pytest-playwright": "0.10.0",
+    "jinja2": "3.1.6"
+  },
+  "synthetic_bound_experiments": [
+    {
+      "name": "five_staff_four_hour_units",
+      "capacity_minutes": [
+        7680,
+        8160,
+        8640,
+        9120,
+        9600
+      ],
+      "payroll_quantum": 240,
+      "candidate_hours": [
+        [
+          2400,
+          2640,
+          2880,
+          3120,
+          3360
+        ],
+        [
+          2640,
+          2880,
+          3120,
+          3360,
+          3600
+        ]
+      ],
+      "status": "OPTIMAL",
+      "proven_prefix": 19,
+      "time_quantum": 240,
+      "ratio_denominator": 465120
+    },
+    {
+      "name": "five_staff_half_day_capacities",
+      "capacity_minutes": [
+        7440,
+        8880,
+        9840,
+        10320,
+        11280
+      ],
+      "payroll_quantum": 240,
+      "candidate_hours": [
+        [
+          2400,
+          2640,
+          2880,
+          3120,
+          3360
+        ],
+        [
+          2640,
+          2880,
+          3120,
+          3360,
+          3600
+        ]
+      ],
+      "status": "OPTIMAL",
+      "proven_prefix": 19,
+      "time_quantum": 240,
+      "ratio_denominator": 95041567
+    },
+    {
+      "name": "five_staff_half_hour_units",
+      "capacity_minutes": [
+        7440,
+        8880,
+        9840,
+        10320,
+        11280
+      ],
+      "payroll_quantum": 30,
+      "candidate_hours": [
+        [
+          7500,
+          7530,
+          7560,
+          7590,
+          7620
+        ],
+        [
+          7530,
+          7560,
+          7590,
+          7620,
+          7650
+        ]
+      ],
+      "status": "OPTIMAL",
+      "proven_prefix": 19,
+      "time_quantum": 30,
+      "ratio_denominator": 760332536
+    },
+    {
+      "name": "five_staff_one_minute_units",
+      "capacity_minutes": [
+        7440,
+        8880,
+        9840,
+        10320,
+        11280
+      ],
+      "payroll_quantum": 1,
+      "candidate_hours": [
+        [
+          8000,
+          8001,
+          8002,
+          8003,
+          8004
+        ],
+        [
+          8001,
+          8002,
+          8003,
+          8004,
+          8005
+        ]
+      ],
+      "status": "MODEL_NUMERIC_LIMIT",
+      "reason": "MODEL_NUMERIC_LIMIT: exact integer bound exceeds safe range"
+    },
+    {
+      "name": "eight_staff_half_day_capacities",
+      "capacity_minutes": [
+        6960,
+        7440,
+        8880,
+        9840,
+        10320,
+        11280,
+        11760,
+        12720
+      ],
+      "payroll_quantum": 240,
+      "candidate_hours": [
+        [
+          2400,
+          2640,
+          2880,
+          3120,
+          3360,
+          3600,
+          3840,
+          4080
+        ],
+        [
+          2640,
+          2880,
+          3120,
+          3360,
+          3600,
+          3840,
+          4080,
+          4320
+        ]
+      ],
+      "status": "MODEL_NUMERIC_LIMIT",
+      "reason": "MODEL_NUMERIC_LIMIT: exact integer bound exceeds safe range"
+    }
+  ],
+  "limitations": [
+    "No real clinic inputs",
+    "No real-month hard-constraint model",
+    "No frontend or browser/PDF execution",
+    "No authentication or deployment tests"
+  ]
+}
