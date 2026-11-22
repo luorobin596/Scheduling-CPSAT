@@ -1,17 +1,210 @@
-type Policy = {applicableWeekdays:number[],acTarget:number,otherLateTarget:number,earlyTarget:number};
-const days = ["週日","週一","週二","週三","週四","週五","週六"];
-export function ModeSettings({policy,change}:{policy:Policy,change:(v:Policy)=>void}) {
-  return <fieldset><legend>排班模式與週目標</legend>
-    <label>排班模式 <select defaultValue="COMFORT"><option value="COMFORT">舒適公平型</option>
-      <option value="HOURS_TARGET" disabled>時數達標型（尚未開放）</option></select></label>
-    <fieldset><legend>週目標適用星期</legend>{days.map((d,i)=><label key={d}>
-      <input type="checkbox" checked={policy.applicableWeekdays.includes(i)} onChange={e=>
-        change({...policy,applicableWeekdays:e.target.checked?[...policy.applicableWeekdays,i]:
-          policy.applicableWeekdays.filter(day=>day!==i)})}/>{d}</label>)}</fieldset>
-    {(["acTarget","otherLateTarget","earlyTarget"] as const).map((field,i)=><label key={field}>
-      {["AC 週目標","其他晚班週目標","早班週目標"][i]} <input type="number" min="0" step="1"
-        value={Number.isNaN(policy[field])?"":policy[field]} onChange={e=>change({...policy,[field]:e.target.valueAsNumber})}/></label>)}
-    <p>含 AC 的總晚班目標：{policy.acTarget+policy.otherLateTarget}</p>
-  </fieldset>;
+import {
+  DAYS,
+  buildPatternMapping,
+  inferShiftSlotRoles,
+  type ComfortPolicy,
+  type Shift,
+  type StandardShiftKey,
+} from "./configuration";
+
+export type Policy = ComfortPolicy;
+
+function patternKey(pattern: string[]): string {
+  return [...pattern].sort().join("|");
 }
-export type {Policy};
+
+function samePattern(a: string[], b: string[]): boolean {
+  return a.length === b.length && patternKey(a) === patternKey(b);
+}
+
+export function ModeSettings({
+  policy,
+  shifts,
+  change,
+}: {
+  policy: ComfortPolicy;
+  shifts: Shift[];
+  change: (v: ComfortPolicy) => void;
+}) {
+  const slotRoles = inferShiftSlotRoles(policy.patternMapping, shifts);
+  const shiftName = (id: string) => shifts.find(s => s.shiftId === id)?.name ?? id;
+  const formatPattern = (pattern: string[]) => (pattern.length ? pattern.map(shiftName).join("+") : "未指定");
+
+  function setRole(key: StandardShiftKey, shiftId: string) {
+    const next = {...slotRoles};
+    for (const other of ["A", "B", "C"] as const) {
+      if (other !== key && next[other] === shiftId) delete next[other];
+    }
+    if (shiftId) next[key] = shiftId;
+    else delete next[key];
+    change({...policy, patternMapping: buildPatternMapping(next)});
+  }
+
+  // Candidate 1-shift and 2-shift patterns from current shifts for fine-tuning.
+  const allPatterns: string[][] = [
+    ...shifts.map(s => [s.shiftId]),
+    ...shifts.flatMap((a, i) => shifts.slice(i + 1).map(b => [a.shiftId, b.shiftId])),
+  ];
+
+  function toggleCategory(category: "late" | "early" | "other", pattern: string[], checked: boolean) {
+    const pm = policy.patternMapping;
+    const list = pm[category];
+    const nextList = checked ? [...list.filter(p => !samePattern(p, pattern)), pattern] : list.filter(p => !samePattern(p, pattern));
+    const nextMapping = {...pm, [category]: nextList};
+    if (category === "late" && checked) {
+      nextMapping.early = pm.early.filter(p => !samePattern(p, pattern));
+    } else if (category === "early" && checked) {
+      nextMapping.late = pm.late.filter(p => !samePattern(p, pattern));
+      if (samePattern(pm.combination, pattern)) nextMapping.combination = [];
+    } else if (category === "late" && !checked && samePattern(pm.combination, pattern)) {
+      nextMapping.combination = [];
+    }
+    change({...policy, patternMapping: nextMapping});
+  }
+
+  return (
+    <fieldset>
+      <legend>排班模式與週目標</legend>
+      <label>
+        排班模式{" "}
+        <select value="COMFORT" onChange={() => {}}>
+          <option value="COMFORT">舒適公平型</option>
+          <option value="HOURS_TARGET" disabled>
+            時數達標型（尚未開放）
+          </option>
+        </select>
+      </label>
+      <fieldset>
+        <legend>週目標適用星期</legend>
+        {DAYS.map((d, i) => (
+          <label key={d}>
+            <input
+              type="checkbox"
+              checked={policy.applicableWeekdays.includes(i)}
+              onChange={e =>
+                change({
+                  ...policy,
+                  applicableWeekdays: e.target.checked
+                    ? [...policy.applicableWeekdays, i].sort((a, b) => a - b)
+                    : policy.applicableWeekdays.filter(day => day !== i),
+                })
+              }
+            />
+            {d}
+          </label>
+        ))}
+      </fieldset>
+      {(["acTarget", "otherLateTarget", "earlyTarget"] as const).map((field, i) => (
+        <label key={field}>
+          {["AC 週目標", "其他晚班週目標", "早班週目標"][i]}{" "}
+          <input
+            type="number"
+            min="0"
+            step="1"
+            value={Number.isNaN(policy[field]) ? "" : policy[field]}
+            onChange={e => change({...policy, [field]: e.target.valueAsNumber})}
+          />
+        </label>
+      ))}
+      <p>含 AC 的總晚班目標：{policy.acTarget + policy.otherLateTarget}</p>
+      {shifts.length > 0 && (
+        <fieldset>
+          <legend>班型分類映射（依班別 ID）</legend>
+          {(
+            [
+              ["A", "早班代表（A）"],
+              ["B", "午班代表（B）"],
+              ["C", "晚班代表（C）"],
+            ] as const
+          ).map(([key, label]) => (
+            <label key={key}>
+              {label}{" "}
+              <select value={slotRoles[key] ?? ""} onChange={e => setRole(key, e.target.value)}>
+                <option value="">未指定</option>
+                {shifts.map(s => (
+                  <option key={s.shiftId} value={s.shiftId}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+          <p>
+            目前映射 — 晚班：{policy.patternMapping.late.map(formatPattern).join("、") || "無"}｜早班：
+            {policy.patternMapping.early.map(formatPattern).join("、") || "無"}｜指定組合班：
+            {formatPattern(policy.patternMapping.combination)}｜其他比較班型：
+            {policy.patternMapping.other.map(formatPattern).join("、") || "無"}
+          </p>
+          <details>
+            <summary>微調班型歸類</summary>
+            <div>
+              <strong>晚班分類：</strong>
+              {allPatterns.map(p => (
+                <label key={"late-" + patternKey(p)}>
+                  <input
+                    type="checkbox"
+                    aria-label={"晚班 " + formatPattern(p)}
+                    checked={policy.patternMapping.late.some(item => samePattern(item, p))}
+                    onChange={e => toggleCategory("late", p, e.target.checked)}
+                  />
+                  {formatPattern(p)}
+                </label>
+              ))}
+            </div>
+            <div>
+              <strong>早班分類：</strong>
+              {allPatterns.map(p => (
+                <label key={"early-" + patternKey(p)}>
+                  <input
+                    type="checkbox"
+                    aria-label={"早班 " + formatPattern(p)}
+                    checked={policy.patternMapping.early.some(item => samePattern(item, p))}
+                    onChange={e => toggleCategory("early", p, e.target.checked)}
+                  />
+                  {formatPattern(p)}
+                </label>
+              ))}
+            </div>
+            <div>
+              <label>
+                指定組合班{" "}
+                <select
+                  value={patternKey(policy.patternMapping.combination)}
+                  onChange={e => {
+                    const found = policy.patternMapping.late.find(p => patternKey(p) === e.target.value) ?? [];
+                    change({...policy, patternMapping: {...policy.patternMapping, combination: found}});
+                  }}
+                >
+                  <option value="">未指定</option>
+                  {policy.patternMapping.late
+                    .filter(p => p.length >= 2)
+                    .map(p => (
+                      <option key={patternKey(p)} value={patternKey(p)}>
+                        {formatPattern(p)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </div>
+            <div>
+              <strong>其他比較班型：</strong>
+              {allPatterns
+                .filter(p => p.length >= 2)
+                .map(p => (
+                  <label key={"other-" + patternKey(p)}>
+                    <input
+                      type="checkbox"
+                      aria-label={"其他比較 " + formatPattern(p)}
+                      checked={policy.patternMapping.other.some(item => samePattern(item, p))}
+                      onChange={e => toggleCategory("other", p, e.target.checked)}
+                    />
+                    {formatPattern(p)}
+                  </label>
+                ))}
+            </div>
+          </details>
+        </fieldset>
+      )}
+    </fieldset>
+  );
+}

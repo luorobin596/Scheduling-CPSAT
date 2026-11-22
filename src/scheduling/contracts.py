@@ -1,16 +1,30 @@
 """D-API-03 complete configuration, validated before starting a write transaction."""
 
+from collections import Counter, defaultdict
 from datetime import date
+from itertools import combinations
 from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
+from pydantic_core import PydanticCustomError
 
 
 class Payload(BaseModel):
     model_config = ConfigDict(extra="forbid", alias_generator=to_camel)
+
+
+def domain_error(path: str, message: str, *, staff_id=None, day=None, shift_id=None, rule_id="API-REQ-007"):
+    ctx = {"path": path, "ruleId": rule_id, "message": message}
+    if staff_id is not None:
+        ctx["staffId"] = str(staff_id)
+    if day is not None:
+        ctx["date"] = day.isoformat() if hasattr(day, "isoformat") else str(day)
+    if shift_id is not None:
+        ctx["shiftId"] = str(shift_id)
+    raise PydanticCustomError("domain_rule", "{message}", ctx)
 
 
 Count = Annotated[int, Field(strict=True, ge=0)]
@@ -204,74 +218,174 @@ class Configuration(Payload):
     @model_validator(mode="after")
     def references(self):
         shift_ids = unique((s.shift_id for s in self.shifts), "shiftId")
+        by_shift = {s.shift_id: s for s in self.shifts}
         role_ids = unique((r.role_id for r in self.roles), "roleId")
         staff_ids = unique((s.staff_id for s in self.staff), "staffId")
         unique((s.employee_number for s in self.staff if s.employee_number is not None), "employeeNumber")
         open_cells = cells(self.calendar.weekly_open)
         closed = unique(self.calendar.closed_weekdays, "closed weekday")
-        if any(day in closed or s not in shift_ids for day, s in open_cells):
-            raise ValueError("Invalid business hours")
+        for day, s in open_cells:
+            if day in closed or s not in shift_ids:
+                domain_error("configuration.calendar.weeklyOpen", "營業時段與固定休診或班別定義衝突",
+                             shift_id=s, rule_id="API-REQ-001")
         opened = {r.role_id: cells(r.weekly_open) for r in self.roles}
-        if any(slots - open_cells for slots in opened.values()):
-            raise ValueError("Role open outside business hours")
+        for idx, r in enumerate(self.roles):
+            extra = opened[r.role_id] - open_cells
+            if extra:
+                _, bad_shift = min(extra)
+                domain_error(f"configuration.roles.{idx}.weeklyOpen", "職務開班超出診所營業範圍",
+                             shift_id=bad_shift, rule_id="API-REQ-002")
         bindings = unique(self.role_bindings.extra_role_ids, "extra role")
         if self.role_bindings.special_pair_role_id is not None:
             bindings.add(self.role_bindings.special_pair_role_id)
         if (bindings | self.presentation.role_text_colors.keys()) - role_ids:
-            raise ValueError("Unknown role reference")
+            domain_error("configuration.roleBindings", "引用未知的職務編號", rule_id="API-REQ-007")
 
         by_staff = {s.staff_id: s for s in self.staff}
-        for s in self.staff:
-            if unique(s.role_ids, "staff role") - role_ids or cells(s.available_weekly) - open_cells:
-                raise ValueError("Invalid staff qualification or availability")
+        staff_available = {}
+        for idx, s in enumerate(self.staff):
+            if unique(s.role_ids, "staff role") - role_ids:
+                domain_error(f"configuration.staff.{idx}.roleIds", "員工引用未知的職務",
+                             staff_id=s.staff_id, rule_id="API-REQ-007")
+            avail = cells(s.available_weekly)
+            extra = avail - open_cells
+            if extra:
+                _, bad_shift = min(extra)
+                domain_error(f"configuration.staff.{idx}.availableWeekly", "員工常態時段超出診所營業範圍",
+                             staff_id=s.staff_id, shift_id=bad_shift, rule_id="API-REQ-007")
+            staff_available[s.staff_id] = avail
+
+        role_limits, shared_limits = self.check_coverage(opened)
         unique((f.template_id for f in self.fixed_assignments), "templateId")
-        for f in self.fixed_assignments:
-            if (f.staff_id not in staff_ids or f.role_id not in by_staff[f.staff_id].role_ids
-                    or (f.weekday, f.shift_id) not in opened[f.role_id]
-                    or by_staff[f.staff_id].employment_type != "FT"):
-                raise ValueError("Invalid fixed assignment")
-        self.check_coverage(opened)
+        fixed_per_staff_day = defaultdict(list)
+        fixed_per_role_cell = Counter()
+        fixed_per_shared_cell = Counter()
+        for idx, f in enumerate(self.fixed_assignments):
+            path = f"configuration.fixedAssignments.{idx}"
+            if f.staff_id not in staff_ids:
+                domain_error(path, "固定班引用未知員工", staff_id=f.staff_id, shift_id=f.shift_id, rule_id="API-REQ-013")
+            person = by_staff[f.staff_id]
+            if person.employment_type != "FT":
+                domain_error(path, "固定班僅能指派正職員工", staff_id=f.staff_id, shift_id=f.shift_id, rule_id="CPF-REQ-004")
+            if f.role_id not in person.role_ids:
+                domain_error(path, "固定班員工不具備指定職務資格", staff_id=f.staff_id, shift_id=f.shift_id, rule_id="CPF-REQ-005")
+            cell = (f.weekday, f.shift_id)
+            if cell not in opened.get(f.role_id, ()):
+                domain_error(path, "固定班超出該職務開班時段", staff_id=f.staff_id, shift_id=f.shift_id, rule_id="CPF-REQ-005")
+            if cell not in staff_available[f.staff_id]:
+                domain_error(path, "固定班超出員工常態可用時段", staff_id=f.staff_id, shift_id=f.shift_id, rule_id="CPF-REQ-005")
+            fixed_per_staff_day[f.staff_id, f.weekday].append((idx, f.shift_id))
+            fixed_per_role_cell[f.weekday, f.shift_id, f.role_id] += 1
+            fixed_per_shared_cell[f.weekday, f.shift_id] += 1
+
+        for (sid, _weekday), entries in fixed_per_staff_day.items():
+            if len(entries) > 2:
+                domain_error(f"configuration.fixedAssignments.{entries[-1][0]}", "同一員工單日固定班不得超過兩節",
+                             staff_id=sid, shift_id=entries[-1][1], rule_id="CPF-REQ-006")
+            for (_, a), (idx_b, b) in combinations(entries, 2):
+                if a == b:
+                    domain_error(f"configuration.fixedAssignments.{idx_b}", "同一員工不得重複固定於相同時段",
+                                 staff_id=sid, shift_id=b, rule_id="CPF-REQ-005")
+                sa, sb = by_shift[a], by_shift[b]
+                if sa.start_time < sb.end_time and sb.start_time < sa.end_time:
+                    domain_error(f"configuration.fixedAssignments.{idx_b}", "同一員工固定班時段重疊",
+                                 staff_id=sid, shift_id=b, rule_id="CPF-REQ-005")
+        for (weekday, shift_id, role_id), count in fixed_per_role_cell.items():
+            limit = role_limits.get((weekday, shift_id, role_id))
+            if limit is None or count > limit:
+                domain_error("configuration.fixedAssignments", "固定班人數超過職務需求上限",
+                             shift_id=shift_id, rule_id="CPF-REQ-004")
+        for cell, count in fixed_per_shared_cell.items():
+            limit = shared_limits.get(cell)
+            if limit is not None and count > limit:
+                domain_error("configuration.fixedAssignments", "固定班人數超過共用時段上限",
+                             shift_id=cell[1], rule_id="CPF-REQ-004")
+
         unique(self.comfort_policy.applicable_weekdays, "applicable weekday")
         mapping = self.comfort_policy.pattern_mapping
         for pattern in [*mapping.late, *mapping.early, mapping.combination, *mapping.other]:
             if unique(pattern, "pattern shift") - shift_ids:
-                raise ValueError("Unknown pattern shift")
+                domain_error("configuration.comfortPolicy.patternMapping", "班型映射引用未知班別", rule_id="API-REQ-013")
+        late_sets = {frozenset(p) for p in mapping.late}
+        early_sets = {frozenset(p) for p in mapping.early}
+        if late_sets & early_sets:
+            domain_error("configuration.comfortPolicy.patternMapping", "早班與晚班班型映射不得重疊", rule_id="CPF-REQ-013")
+        if mapping.combination and mapping.late and frozenset(mapping.combination) not in late_sets:
+            domain_error("configuration.comfortPolicy.patternMapping", "指定組合班須包含於晚班映射中", rule_id="CPF-REQ-013")
+
         month = self.period.month
         date.fromisoformat(month + "-01")
         special_dates = unique(self.period.closed_dates, "closed date")
-        if any(d.isoformat()[:7] != month for d in special_dates):
-            raise ValueError("Closure outside month")
+        for d in special_dates:
+            if d.isoformat()[:7] != month:
+                domain_error("configuration.period.closedDates", "特殊休診日期超出排班月份", day=d, rule_id="API-REQ-007")
         unique((r.staff_id for r in self.requests), "staff request")
-        for r in self.requests:
-            if r.staff_id not in staff_ids or (r.submission_state == "NOT_SUBMITTED" and r.days):
-                raise ValueError("Invalid request owner or state")
+        for idx, r in enumerate(self.requests):
+            if r.staff_id not in staff_ids:
+                domain_error(f"configuration.requests.{idx}", "排休引用未知員工", staff_id=r.staff_id, rule_id="API-REQ-007")
+            if r.submission_state == "NOT_SUBMITTED" and r.days:
+                domain_error(f"configuration.requests.{idx}", "未提交狀態不得包含排休日期",
+                             staff_id=r.staff_id, rule_id="API-REQ-009")
             unique((d.date for d in r.days), "request date")
-            for d in r.days:
+            for day_idx, d in enumerate(r.days):
+                path = f"configuration.requests.{idx}.days.{day_idx}"
                 weekday = (d.date.weekday() + 1) % 7
                 allowed = {s for day, s in open_cells if day == weekday}
                 off = unique(d.off_shift_ids, "off shift")
-                if d.date.isoformat()[:7] != month or not off <= allowed:
-                    raise ValueError("Invalid leave date or shift")
+                if d.date.isoformat()[:7] != month or d.date in special_dates:
+                    domain_error(path, "排休日期超出月份或為特殊休診日",
+                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-007")
+                if not off <= allowed:
+                    bad_shift = min(off - allowed)
+                    domain_error(path, "排休班別超出當日營業範圍",
+                                 staff_id=r.staff_id, day=d.date, shift_id=bad_shift, rule_id="API-REQ-007")
+                if d.kind == "FULL_OFF" and off:
+                    domain_error(path, "全天排休不得指定個別休假班別",
+                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-008")
                 if d.kind == "PARTIAL_OFF" and not (off and off < allowed):
-                    raise ValueError("Partial leave needs a proper subset of open shifts")
+                    domain_error(path, "部分排休須選取當日營業班別的真子集",
+                                 staff_id=r.staff_id, day=d.date, rule_id="CPF-REQ-011")
         return self
 
     def check_coverage(self, opened):
         seen = set()
-        for slot in self.coverage.slots:
+        covered_role_cells = set()
+        role_limits = {}
+        shared_limits = {}
+        for idx, slot in enumerate(self.coverage.slots):
+            path = f"configuration.coverage.slots.{idx}"
             cell = (slot.weekday, slot.shift_id)
             if isinstance(slot, IndependentSlot):
                 key = (*cell, slot.role_id)
                 roles = [slot.role_id]
+                role_limits[key] = slot.maximum_count
+                covered_role_cells.add(key)
             else:
                 key = cell
                 roles = unique((r.role_id for r in slot.role_requirements), "shared role")
                 if sum(r.minimum_count for r in slot.role_requirements) > slot.maximum_count:
-                    raise ValueError("Shared role minima exceed total maximum")
+                    domain_error(path, "共用職務最低人數總和超過時段上限", shift_id=slot.shift_id, rule_id="API-REQ-002")
+                if sum(r.maximum_count for r in slot.role_requirements) < slot.minimum_full_time:
+                    domain_error(path, "共用職務人數上限總和低於最低正職需求", shift_id=slot.shift_id, rule_id="API-REQ-002")
+                open_here = {r for r, cells_r in opened.items() if cell in cells_r}
+                if roles != open_here:
+                    domain_error(path, "共用時段須涵蓋該時段所有開班職務", shift_id=slot.shift_id, rule_id="API-REQ-002")
+                shared_limits[cell] = slot.maximum_count
+                for r in slot.role_requirements:
+                    role_limits[(*cell, r.role_id)] = r.maximum_count
+                    covered_role_cells.add((*cell, r.role_id))
             if key in seen or not roles or any(cell not in opened.get(r, ()) for r in roles):
-                raise ValueError("Duplicate slot or requirement outside role opening")
+                domain_error(path, "時段需求重複或超出職務開班範圍", shift_id=slot.shift_id, rule_id="API-REQ-002")
             seen.add(key)
+        expected_role_cells = {(weekday, shift_id, role_id) for role_id, cells_r in opened.items() for weekday, shift_id in cells_r}
+        missing = expected_role_cells - covered_role_cells
+        if missing:
+            _, shift_id, _ = min(missing)
+            domain_error("configuration.coverage.slots", "開班職務缺少對應的人力需求設定",
+                         shift_id=shift_id, rule_id="API-REQ-002")
         unique(((m.weekday, m.role_id) for m in self.coverage.daily_distinct_minimums), "daily minimum")
-        for m in self.coverage.daily_distinct_minimums:
+        for idx, m in enumerate(self.coverage.daily_distinct_minimums):
             if m.role_id not in opened or not any(d == m.weekday for d, _ in opened[m.role_id]):
-                raise ValueError("Invalid daily role minimum")
+                domain_error(f"configuration.coverage.dailyDistinctMinimums.{idx}",
+                             "每日最低不同人數引用未開班之職務或星期", rule_id="API-REQ-002")
+        return role_limits, shared_limits

@@ -66,6 +66,7 @@ def test_configuration_http_roundtrip(tmp_path, artificial):
         async with httpx.AsyncClient(transport=transport, base_url="http://local") as client:
             read = await client.get("/api/configuration", params={"month": "2026-11"})
             assert read.json()["data"]["configurationId"] is None
+            assert read.json()["data"]["configuration"]["presentation"]["sourceColors"]["personal"] == "#cfe2f3"
             body = {"baseConfigurationId": None, "configuration": artificial}
             headers = {"Idempotency-Key": "one"}
             saved = await client.put("/api/configuration", json=body, headers=headers)
@@ -77,6 +78,52 @@ def test_configuration_http_roundtrip(tmp_path, artificial):
             bad = await client.put("/api/configuration", json={**body, "workspaceId": "other"}, headers=headers)
             assert bad.status_code == 422
             assert bad.json()["error"]["details"][0]["path"].endswith("workspaceId")
+            unavailable = await client.put(
+                "/api/configuration",
+                json={"baseConfigurationId": saved.json()["data"]["configurationId"],
+                      "configuration": {**artificial, "mode": "HOURS_TARGET"}},
+                headers={"Idempotency-Key": "hours-target"},
+            )
+            assert unavailable.status_code == 422
+            assert unavailable.json()["error"]["code"] == "MODE_NOT_AVAILABLE"
+    asyncio.run(verify())
+
+
+def test_workspace_restrict_prevents_deleting_referenced_workspace(tmp_path, artificial):
+    path = tmp_path / "restrict.db"
+    repo = Repository(path)
+    scope = repo.workspace()
+    repo.save(scope, Configuration.model_validate(artificial), None, "k1")
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("DELETE FROM workspaces WHERE id=?", (scope,))
+        assert db.execute("SELECT version FROM schema_migrations").fetchall() == [(1,)]
+
+
+def test_http_structured_domain_error_locates_fixed_assignment(tmp_path, artificial):
+    import asyncio
+    import httpx
+    from scheduling.api import create_app
+    from tests.conftest import uid
+
+    artificial["staff"][0]["availableWeekly"] = []
+    artificial["fixedAssignments"] = [{
+        "templateId": uid(20), "weekday": 1, "shiftId": uid(1),
+        "roleId": uid(2), "staffId": uid(4), "allowSubstitution": True,
+    }]
+
+    async def verify():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path / "domain.db")),
+                                     base_url="http://local") as client:
+            response = await client.put("/api/configuration", headers={"Idempotency-Key": "fixed-err"},
+                                        json={"configuration": artificial, "baseConfigurationId": None})
+            assert response.status_code == 422
+            detail = response.json()["error"]["details"][0]
+            assert detail["path"] == "configuration.fixedAssignments.0"
+            assert detail["staffId"] == uid(4)
+            assert detail["shiftId"] == uid(1)
+            assert detail["ruleId"] == "CPF-REQ-005"
     asyncio.run(verify())
 
 

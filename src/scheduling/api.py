@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .contracts import Configuration, Month, Payload
 from .calendar import RequestConflict, expand
+from .policy import default_presentation
 from .repository import Conflict, Repository
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,7 +30,7 @@ def draft(month):
             "mode": "COMFORT", "roleBindings": {"extraRoleIds": [], "specialPairRoleId": None},
             "comfortPolicy": {"applicableWeekdays": [], "acTarget": 0, "otherLateTarget": 0, "earlyTarget": 0,
                               "patternMapping": {"late": [], "early": [], "combination": [], "other": []}},
-            "presentation": {"roleTextColors": {}, "sourceColors": {}}}
+            "presentation": default_presentation()}
 
 
 def error(status, code, message, details=()):
@@ -48,7 +49,13 @@ def create_app(database=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        details = [{"path": ".".join(map(str, item["loc"])), "message": item["msg"]} for item in exc.errors()]
+        details = []
+        for item in exc.errors():
+            ctx = item.get("ctx") or {}
+            if item.get("type") == "domain_rule" and "path" in ctx:
+                details.append({k: ctx[k] for k in ("path", "staffId", "date", "shiftId", "ruleId", "message") if k in ctx})
+            else:
+                details.append({"path": ".".join(map(str, item["loc"])), "message": item["msg"]})
         unavailable = any(item["loc"][-1:] == ("mode",) and item.get("input") == "HOURS_TARGET" for item in exc.errors())
         return error(422, "MODE_NOT_AVAILABLE" if unavailable else "INVALID_CONFIGURATION", "請檢查輸入設定", details)
 

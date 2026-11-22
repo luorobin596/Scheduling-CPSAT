@@ -126,7 +126,7 @@ def solve_candidates(candidates):
     monthly = raw_vector("singles")
     hours = raw_vector("hours", transform=lambda value: value // quantum)
     ratio_range, ratio_q, denominator = ratio_objectives(
-        model, variable, hours, [c // quantum for c in reference.capacities], bounds)
+        model, variable, hours, [c // quantum for c in reference.capacities], bounds, checked=checked)
     weekly_singles = raw_matrix("weekly_singles")
     late, ac, early, bc, ab = (raw_matrix(field) for field in ("late", "ac", "early", "bc", "ab"))
     selected = variable(0, len(candidates) - 1, "selected")

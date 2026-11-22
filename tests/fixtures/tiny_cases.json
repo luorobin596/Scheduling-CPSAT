@@ -1,0 +1,54 @@
+{
+  "synthetic_bound_experiments": [
+    {
+      "name": "five_staff_four_hour_units",
+      "capacity_minutes": [7680, 8160, 8640, 9120, 9600],
+      "payroll_quantum": 240,
+      "candidate_hours": [
+        [2400, 2640, 2880, 3120, 3360],
+        [2640, 2880, 3120, 3360, 3600]
+      ],
+      "legacy_status": "OPTIMAL"
+    },
+    {
+      "name": "five_staff_half_day_capacities",
+      "capacity_minutes": [7440, 8880, 9840, 10320, 11280],
+      "payroll_quantum": 240,
+      "candidate_hours": [
+        [2400, 2640, 2880, 3120, 3360],
+        [2640, 2880, 3120, 3360, 3600]
+      ],
+      "legacy_status": "OPTIMAL"
+    },
+    {
+      "name": "five_staff_half_hour_units",
+      "capacity_minutes": [7440, 8880, 9840, 10320, 11280],
+      "payroll_quantum": 30,
+      "candidate_hours": [
+        [7500, 7530, 7560, 7590, 7620],
+        [7530, 7560, 7590, 7620, 7650]
+      ],
+      "legacy_status": "OPTIMAL"
+    },
+    {
+      "name": "five_staff_one_minute_units",
+      "capacity_minutes": [7440, 8880, 9840, 10320, 11280],
+      "payroll_quantum": 1,
+      "candidate_hours": [
+        [8000, 8001, 8002, 8003, 8004],
+        [8001, 8002, 8003, 8004, 8005]
+      ],
+      "legacy_status": "MODEL_NUMERIC_LIMIT"
+    },
+    {
+      "name": "eight_staff_half_day_capacities",
+      "capacity_minutes": [6960, 7440, 8880, 9840, 10320, 11280, 11760, 12720],
+      "payroll_quantum": 240,
+      "candidate_hours": [
+        [2400, 2640, 2880, 3120, 3360, 3600, 3840, 4080],
+        [2640, 2880, 3120, 3360, 3600, 3840, 4080, 4320]
+      ],
+      "legacy_status": "MODEL_NUMERIC_LIMIT"
+    }
+  ]
+}

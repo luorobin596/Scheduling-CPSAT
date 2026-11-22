@@ -382,7 +382,7 @@ GREEN／REFACTOR：以必要實作通過上述行為，再整理程式並重跑�
 
 範圍：3 個檔案。
 
-實測：首次缺固定時段表單。完成後 Chrome 建立合格人員週模板，重開可見職務、星期、班別、人員與代班政策；T04 同時拒絕單次日期固定班。整組回歸 75 passed。
+實測：首次缺固定時段表單。完成後 Chrome 建立合格人員週模板，重開可見職務、星期、班別、人員與代班政策；T04 同時拒絕單次日期固定班。
 
 ### 檢查點 CP03（T07–T09）
 
@@ -391,6 +391,14 @@ GREEN／REFACTOR：以必要實作通過上述行為，再整理程式並重跑�
 - [x] 規格、設計、程式及證據一致，待定事項未被偷偷實作。
 
 - [x] 檢視已完成切片後再展開下一組。
+
+Phase 1＋Phase 2 規格補強（2026-11-20）：
+- R01：新增 `tests/fixtures/tiny_cases.json` 解耦 `validation/`，補上 `exact_ratio.py` 線性和界限檢查與 `MODEL_NUMERIC_LIMIT` 觸發測試；`tests/browser/conftest.py` 加入 `web/dist` 過期防呆。
+- R02：將 `effective_policy()` 與預設來源色碼抽離至 `src/scheduling/policy.py`；補齊 `schema.sql` `ON DELETE RESTRICT` 與依 `schema_migrations` 檢查遷移。
+- R03：強化 `src/scheduling/contracts.py` 固定班（常態可用／不重複／不重疊／上限）、coverage 完整性／共用上限總和、特殊休診日排休、班型映射互斥檢核，並以結構化 `PydanticCustomError` 輸出可定位 422 錯誤；補上 `MODE_NOT_AVAILABLE` HTTP 422 測試。
+- R04–R07：建立 `web/src/configuration.ts` 處理營業設定關閉時段聯動清理、班別／職務／員工刪除引用防呆，並依 `UI-REQ-012` 新增「早（A）／午（B）／晚（C）」快速啟用與自動產生／微調 `patternMapping`（以 `shiftId` 儲存）；`RoleSettings.tsx` 改為星期 × 班別表格並補上 `dailyDistinctMinimums`；`Settings.tsx` 改標題為「排班設定」、加入段落導覽、頁首錯誤摘要跳轉與唯讀暫固定預設；擴充 T05–T09 瀏覽器正負面案例。
+
+備註（進度對齊）：倉庫中已包含 T10–T15 的初步草稿程式與測試（`MonthlyRequests.tsx`、`ModeSettings.tsx`、`calendar.py`、`rest.py`、`normal.py`、`validation.py` 等），但尚未完成規格邊界修補與完整驗收，維持 `[ ]` 待 Phase 3 逐項收尾後才勾選。
 
 ## T10 月排休及缺漏確認操作
 

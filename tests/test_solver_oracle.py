@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from scheduling.domain import Metrics
-from scheduling.solver import solve_candidates
+from scheduling.solver import NumericLimitError, solve_candidates
 
 
 def oracle(m):
@@ -124,7 +124,7 @@ def test_higher_priority_decides_result(layer):
 
 
 EXPERIMENTS = json.loads(
-    (Path(__file__).resolve().parents[1] / "validation/environment.json").read_text()
+    (Path(__file__).resolve().parent / "fixtures/tiny_cases.json").read_text()
 )["synthetic_bound_experiments"]
 
 
@@ -135,7 +135,7 @@ def test_recorded_numeric_bounds(case):
     assert_optimal(sorted(candidates, key=oracle, reverse=True))
 
 
-@pytest.mark.parametrize("case", [c for c in EXPERIMENTS if c["status"] == "MODEL_NUMERIC_LIMIT"],
+@pytest.mark.parametrize("case", [c for c in EXPERIMENTS if c["legacy_status"] == "MODEL_NUMERIC_LIMIT"],
                          ids=lambda case: case["name"])
 def test_same_ratio_spread_needs_exact_dispersion(case):
     base = blank_metrics(tuple(case["capacity_minutes"]))
@@ -148,6 +148,13 @@ def test_same_ratio_spread_needs_exact_dispersion(case):
     assert oracle(original)[:3] == oracle(changed)[:3]
     assert oracle(original)[3] != oracle(changed)[3]
     assert_optimal(sorted((original, changed), key=oracle, reverse=True))
+
+
+def test_numeric_limit_stops_explicitly():
+    base = blank_metrics((10_000_001, 10_000_003))
+    candidates = [replace(base, hours=(10_000_000, 0)), replace(base, hours=(0, 10_000_000))]
+    with pytest.raises(NumericLimitError, match="MODEL_NUMERIC_LIMIT"):
+        solve_candidates(candidates)
 
 
 @pytest.mark.parametrize("staff_count", (4, 5))

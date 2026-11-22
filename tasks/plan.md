@@ -152,7 +152,7 @@ def normal_attainment(work_minutes: int, capacity_minutes: int) -> Fraction | No
 
 使用者授權的驗證已完成，詳見 [validation/README.md](../validation/README.md)：Python 3.12.14 與基礎套件相容性、十九項目標的有限候選對照及數值守門測試共 32 passed，保留三個相依棄用警告。五人分鐘級工時及部分八人容量組合出現安全界限，正式 T03／T16 前必須改善精確編碼或提出進一步設計；不得以近似、任意限制輸入或宣稱無解處理。正式環境檔、前端、真實月份與診所資料驗收尚未完成。
 
-新對話的 [主要開發啟動 prompt](development-prompt.md) 已記錄此限制與接續順序。
+後續開發依本計畫、todo.md 及上述驗證報告接續，優先處理已記錄的數值限制。
 
 ## 目前完成與下一步
 

@@ -44,3 +44,37 @@ def test_independent_need_per_role(page, live_url, artificial):
     page.reload()
     expect(second.get_by_label("需求人數")).to_have_value("3")
     expect(page.get_by_role("group",name="週一 人工早班 人工職務0",exact=True).get_by_label("需求人數")).to_have_value("1")
+
+
+def test_single_role_matrix_daily_distinct_and_invalid_bounds(page, live_url):
+    page.goto(live_url + "/settings?month=2027-08")
+    page.get_by_label("新增班別名稱").fill("人工早班")
+    page.get_by_role("button", name="新增班別", exact=True).click()
+    page.get_by_label("開始時間").fill("08:00")
+    page.get_by_label("結束時間").fill("12:00")
+    page.get_by_label("週一 人工早班", exact=True).check()
+    page.get_by_label("新增職務名稱").fill("人工單科")
+    page.get_by_role("button", name="新增職務", exact=True).click()
+    page.get_by_label("人工單科 全選營業時段").check()
+
+    # Single role hides counting mode selector and renders matrix table.
+    assert page.get_by_label("需求計數方式").count() == 0
+    expect(page.locator("table.coverage-matrix")).to_be_visible()
+
+    group = page.get_by_role("group", name="週一 人工早班 人工單科", exact=True)
+    group.get_by_label("最低正職").fill("3")
+    group.get_by_label("需求人數").fill("1")
+    group.get_by_label("人數上限").fill("2")
+    page.get_by_role("button", name="儲存全部設定").click()
+    expect(page.get_by_role("alert", name="設定錯誤摘要")).to_contain_text("最低正職")
+
+    group.get_by_label("最低正職").fill("1")
+    group.get_by_label("需求人數").fill("2")
+    group.get_by_label("人數上限").fill("2")
+    page.get_by_label("人工單科 週一 最低不同人數").fill("2")
+    page.get_by_role("button", name="儲存全部設定").click()
+    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.reload()
+    expect(page.get_by_label("人工單科 週一 最低不同人數")).to_have_value("2")
+    data = page.request.get(live_url + "/api/configuration?month=2027-08").json()["data"]
+    assert data["configuration"]["coverage"]["dailyDistinctMinimums"][0]["minimumCount"] == 2

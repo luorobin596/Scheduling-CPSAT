@@ -7,8 +7,10 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from .contracts import Configuration
+from .policy import POLICY_VERSION, effective_policy
 
 LOCAL_WORKSPACE = str(UUID("d82717a7-af7c-456d-92d3-105747a54145"))
+MIGRATIONS = ((1, Path(__file__).with_name("schema.sql")),)
 
 
 class Conflict(ValueError):
@@ -23,17 +25,6 @@ def digest(value):
     return hashlib.sha256(encoded(value).encode()).hexdigest()
 
 
-def effective_policy(config):
-    return {
-        "policyVersion": "comfort-v1",
-        "dailyRules": {"maxShifts": 2, "capacityMinutes": 480, "halfDayLeaveMinutes": 240},
-        "systemRestPolicy": {"wholeDayMinutes": 480},
-        "extraPolicy": {"roleIds": config["roleBindings"]["extraRoleIds"]},
-        "specialDayPolicy": {"weekday": 6, "roleId": config["roleBindings"]["specialPairRoleId"]},
-        "weeklyTargets": config["comfortPolicy"],
-    }
-
-
 class Repository:
     def __init__(self, path):
         self.path = Path(path)
@@ -42,7 +33,11 @@ class Repository:
             db.execute("PRAGMA journal_mode=WAL")
             if db.execute("SELECT json_valid('{}')").fetchone()[0] != 1:
                 raise RuntimeError("SQLite JSON required")
-            db.executescript(Path(__file__).with_name("schema.sql").read_text())
+            db.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+            applied = {row[0] for row in db.execute("SELECT version FROM schema_migrations")}
+            for version, script in MIGRATIONS:
+                if version not in applied:
+                    db.executescript(script.read_text())
             db.execute("INSERT OR IGNORE INTO workspaces VALUES (?,?,?)",
                        (LOCAL_WORKSPACE, "LOCAL", datetime.now(UTC).isoformat()))
 
@@ -89,7 +84,7 @@ class Repository:
             version = str(uuid4())
             snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
             db.execute("INSERT INTO configuration_versions VALUES (?,?,?,?,?,?,?,?)",
-                       (version, scope, month, 1, "comfort-v1", encoded(snapshot), digest(snapshot), now))
+                       (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now))
             db.execute("""INSERT INTO configuration_heads VALUES (?,?,?) ON CONFLICT(workspace_id,month)
                           DO UPDATE SET configuration_id=excluded.configuration_id""", (scope, month, version))
             response = {"configurationId": version, **snapshot}

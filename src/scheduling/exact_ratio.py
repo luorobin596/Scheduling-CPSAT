@@ -6,7 +6,7 @@ from math import gcd, lcm
 BASE = 1024
 
 
-def digits(model, variable, terms, upper):
+def digits(model, variable, terms, upper, checked=None):
     """Represent sum(coefficient * nonnegative variable) using signed carries.
 
     Each column is normalized modulo BASE. The zero boundary carries and
@@ -22,6 +22,8 @@ def digits(model, variable, terms, upper):
                         for c, _, _ in terms]
         total_bound = carry_bound + sum(abs(a) * high for a, (_, _, high)
                                         in zip(coefficients, terms))
+        if checked is not None:
+            checked(total_bound)
         digit = variable(0, BASE - 1, "digit")
         carry_bound = (total_bound + BASE - 1) // BASE
         following = variable(-carry_bound, carry_bound, "carry") if k + 1 < width else 0
@@ -32,7 +34,7 @@ def digits(model, variable, terms, upper):
     return result[::-1]
 
 
-def ratio_objectives(model, variable, hours, capacities, bounds):
+def ratio_objectives(model, variable, hours, capacities, bounds, checked=None):
     entries = [(h, c, bounds[h.index][1]) for h, c in zip(hours, capacities, strict=True) if c]
     denominator = lcm(*(c for _, c, _ in entries))
     if len(entries) < 2:
@@ -68,5 +70,5 @@ def ratio_objectives(model, variable, hours, capacities, bounds):
             model.add(value == 0).only_enforce_if(~flag)
             terms.append((sign * (denominator // c), value, high))
     spread_bound = max(high * (denominator // c) for _, c, high in entries)
-    return (digits(model, variable, terms, spread_bound),
-            digits(model, variable, squares, sum(c * h for c, _, h in squares)), denominator)
+    return (digits(model, variable, terms, spread_bound, checked=checked),
+            digits(model, variable, squares, sum(c * h for c, _, h in squares), checked=checked), denominator)
