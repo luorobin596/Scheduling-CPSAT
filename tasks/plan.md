@@ -1,6 +1,6 @@
 # 第一版實作計畫
 
-2026-11-18。模組責任分工已核准；以下具體設計與任務順序為待審閱計畫，已授權先完成獨立驗證，尚未開始主要應用實作。
+本文件保留第一版各切片的相依順序、技術提案與需求追溯。專案階段見 [開發階段](../PLAN.md)，目前架構見 [架構圖](../ARCHITECTURE.md)，各切片完成狀態以 [任務與驗收](todo.md) 為準。
 
 ## 目標與範圍
 
@@ -40,11 +40,9 @@
 
 後端模組、HTTP 與工作流程見 [後端技術規格](../docs/specs/technical-spec.md)；欄位、概念模型與 SQLite 見 [資料契約](../docs/specs/data-contract.md)；算法 Design 在 [舒適版規格](../docs/specs/comfort-solver.md)；元件 Design 在 [前端規格](../docs/specs/frontend.md)。
 
-## 相依與實作順序
+## 原切片相依與證據索引
 
-高風險的公平性精度及小模型驗證排在前段。設定功能逐一經前端、契約及儲存驗收，完整輸入可用後接正常班及回補，再接版本結果與報告。
-
-domain → 運算／獨立驗證／storage／reporting → application → frontend。開發採功能切片，每二至三項有整合檢查點。
+下表保留原切片編號、當時的前置關係及驗收連結。後續交付依[現行五階段計畫](../PLAN.md)拆分跨層切片；後端先以記憶體輸入驗收，再依序接上儲存、設定介面、結果頁及整合。
 
 | 任務 | 切片 | 相依 |
 |---|---|---|
@@ -77,7 +75,7 @@ domain → 運算／獨立驗證／storage／reporting → application → front
 
 ## 版本與規劃命令
 
-專案根目錄尚無正式應用的 pyproject.toml 或前端 package.json；validation/ 已有獨立依賴與測試設定。以下命令是 T01／T01N／T01B 要建立並驗證的目標，現在不能宣稱能執行成功。
+正式應用使用根目錄的 Python 環境及 web/ 的前端環境。validation/ 另有獨立依賴與測試設定。
 
 - 重建 Python 環境（專案根目錄）：`uv sync --locked`
 - 切換 Node.js（專案根目錄）：`nvm use`
@@ -150,7 +148,7 @@ def normal_attainment(work_minutes: int, capacity_minutes: int) -> Fraction | No
 
 ## 開發前驗證結果
 
-使用者授權的驗證已完成，詳見 [validation/README.md](../validation/README.md)：Python 3.12.14 與基礎套件相容性、十九項目標的有限候選對照及數值守門測試共 32 passed，保留三個相依棄用警告。五人分鐘級工時及部分八人容量組合出現安全界限，正式 T03／T16 前必須改善精確編碼或提出進一步設計；不得以近似、任意限制輸入或宣稱無解處理。正式環境檔、前端、真實月份與診所資料驗收尚未完成。
+使用者授權的驗證已完成，詳見 [validation/README.md](../validation/README.md)：Python 3.12.14 與基礎套件相容性、十九項目標的有限候選對照及數值守門測試共 32 passed，保留三個相依棄用警告。五人分鐘級工時及部分八人容量組合出現安全界限，正式 T03／T16 前必須改善精確編碼或提出進一步設計；不得以近似、任意限制輸入或宣稱無解處理。該次開發前驗證僅涵蓋實驗環境與有限候選案例。
 
 後續開發依本計畫、todo.md 及上述驗證報告接續，優先處理已記錄的數值限制。
 
