@@ -1,5 +1,7 @@
 # 排班系統前端規格
 
+> 本文保留首次移交的決策來源。現行需求與驗收情境見[正式規格](../../openspec/specs/configuration-ui/spec.md)及[班表與報告](../../openspec/specs/schedule-view/spec.md)。
+
 2026-11-18。討論草案，依本對話需求整理。
 
 ## 網站使用模式（已確認）

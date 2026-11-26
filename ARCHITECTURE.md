@@ -62,9 +62,9 @@ flowchart TB
 
 ### 規劃中的執行與資料邊界
 
-第一版由應用層協調工作。求解器接收選定版本的有效輸入；驗證器從原始設定核對指派與指標。正常班及回補後的結果各自保存，報告與歷史查詢引用選定的結果版本。圖中的兩個 SQLite 節點代表同一本機資料庫在不同階段承擔的責任。背景行程與復原方式仍屬設計提案。[模組分工與工作設計](docs/specs/technical-spec.md) · [快照與資料契約](docs/specs/data-contract.md)
+第一版由應用層協調工作。求解器接收選定版本的有效輸入；驗證器從原始設定核對指派與指標。正常班及回補後的結果各自保存，報告與歷史查詢引用選定的結果版本。圖中的兩個 SQLite 節點代表同一本機資料庫在不同階段承擔的責任。背景行程與復原方式仍屬設計提案。[模組分工與工作設計](openspec/specs/scheduling-service/spec.md) · [快照與資料契約](openspec/specs/schedule-data/spec.md)
 
-網站階段將由後端根據登入帳號或訪客工作階段決定資料歸屬，並延伸到工作、歷史班表與報告。公開入口及 HTTPS 驗收依 FUT-005，帳號、訪客及資料保存依 FUT-007。[網站開發範圍](docs/future-development.md)
+網站階段將由後端根據登入帳號或訪客工作階段決定資料歸屬，並延伸到工作、歷史班表與報告。公開入口及 HTTPS 驗收依 FUT-005，帳號、訪客及資料保存依 FUT-007。[網站開發範圍](openspec/specs/release-scope/spec.md)
 
 ## 專案目錄樹
 
@@ -73,15 +73,16 @@ Scheduling-CPSAT/
 ├── AGENTS.md                專案摘要與文件索引
 ├── ARCHITECTURE.md          架構圖、資料流與主要目錄
 ├── DESIGN.md                跨模組技術需求與選型
-├── PLANS.md                 開發順序與階段交付條件
+├── PLAN.md                  五階段開發順序與交付條件
+├── PLANS.md                 原有開發階段連結入口
 ├── docs/
-│   ├── specs/               算法、前端、後端、資料契約與診所參數
+│   ├── specs/               首次能力移交的規格來源
 │   ├── spec-writing.md      規格撰寫與更新規則
 │   ├── future-development.md  後續版本與網站上線條件
 │   └── cp-sat-handoff/      本機舊系統參考資料，Git 已忽略
 ├── openspec/
 │   ├── config.yaml          OpenSpec 工作流程設定
-│   ├── specs/               正式能力規格的位置
+│   ├── specs/               七項正式能力與驗收情境
 │   └── changes/             變更提案與 archive/ 封存目錄
 ├── src/scheduling/
 │   ├── api.py               HTTP 與前端靜態檔入口

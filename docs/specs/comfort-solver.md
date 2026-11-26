@@ -1,5 +1,7 @@
 # 舒適公平型排班運算規格
 
+> 本文保留首次移交的決策來源。現行需求與驗收情境見[正式規格](../../openspec/specs/comfort-scheduling/spec.md)。
+
 2026-11-18。以下 Requirements 依已核准對話整理為 EARS，保留原決策。技術建模 Design 尚待審閱。
 
 ## 目標與參數

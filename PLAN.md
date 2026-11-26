@@ -10,6 +10,25 @@
 | 4．前端班表與版本查閱，承接工作接口 | ① 依選定版本顯示當月日期、正兼職分組、各節職務、指派來源與停開；週班型指標沿用完整週口徑（T19）。② 顯示正常／最終報告、歷次結果及同版 PDF（T20–21、T23）。 | 用同月兩版核對畫面、歷史選取與下載；檢查雙向捲動、固定表頭、中文 PDF 分頁，以及回補前後數值。 |
 | 5．系統整合，承接上述四階段 | ① 串起設定、求解、獨立驗證、交易、報告及選擇寄送（T18、T21–22）。② 演練工作中斷、重啟、報告失敗與寄送結果不明。③ 以核准診所參數跑完整月份與端到端驗收（T24）。 | 核對設定、班表、PDF、受控寄送附件皆屬選定版本，失敗後仍可查已有結果。執行後端回歸、瀏覽器流程及前端建置。診所員工、模板與當月資料補齊後才記錄實際診所驗收。 |
 
+## 依交付項目開立的 OpenSpec changes
+
+每列是一份可開始實作、單獨驗收及封存的提案。依表中前置交付推進，各階段交付條件見上表。正式能力規格保留共用的政策；實作任務與此次提議補充的驗收情境由各 change 管理，完成後將測試證據回填原 T 任務。涉及重試、工作復原與報告交付的工程設計沿用原審閱狀態，新增情境須隨該 change 審查及驗收後才併入正式規格。[正式規格](openspec/specs/) · [首次規格移交紀錄](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/review.md)
+
+| 順序 | Change | 前置 | 此次可獨立核對的結果 |
+|---|---|---|---|
+| 1.1 | [展開月份輸入](openspec/changes/expand-month-input/proposal.md) | 既有設定契約 | 人工月份能展開邊界週，產出本人指定班、制度容量、預排休候選及來源。 |
+| 1.2 | [產生合法正常班](openspec/changes/solve-legal-normal-month/proposal.md) | 1.1 | 從月輸入得到符合硬條件的正常班或可定位的原因，獨立驗證器能抓出竄改指派。 |
+| 1.3 | [最佳化完整月份公平性](openspec/changes/optimize-month-fairness/proposal.md) | 1.2 | 月模型給出十九順位及證明範圍；可窮舉案例能重現同一比較結果。 |
+| 1.4 | [完成回補與最終班表](openspec/changes/apply-month-backfill/proposal.md) | 1.3 | 雙節優先且逐次更新工時，能逐筆對回正常快照及未補休假。 |
+| 2.1 | [保存工作與結果版本](openspec/changes/persist-run-versions/proposal.md) | 1.4 | 同月兩版在 SQLite 重啟後仍可還原，中斷交易不產生半份結果。 |
+| 2.2 | [保存報告與寄送關聯](openspec/changes/persist-report-deliveries/proposal.md) | 2.1 | 用預製報告及附件驗證版本歸屬、狀態與跨工作空間拒絕。 |
+| 3.1 | [提交月份設定](openspec/changes/submit-month-settings/proposal.md) | 階段 2 完成 | 瀏覽器一次保存、讀回排休與模式，衝突可定位；營業、人力、人員與固定班沿用既有回歸。 |
+| 3.2 | [執行已保存月份](openspec/changes/execute-saved-month/proposal.md) | 3.1、2.1 | 缺漏名單綁定版本，確認後建立單一工作，可查進度、停止原因及中斷狀態。 |
+| 4.1 | [回看歷次月班表](openspec/changes/browse-version-schedules/proposal.md) | 3.2 | 兩個版本各自顯示當月日期、原員工、指派、職務色與缺額，兼職欄唯讀。 |
+| 4.2 | [產生指定版本報告](openspec/changes/render-version-reports/proposal.md) | 4.1、2.2 | 網頁與實際渲染的中文 PDF 引用同版，工時、週統計與缺額可交叉核對。 |
+| 5.1 | [寄送指定報告](openspec/changes/deliver-selected-report/proposal.md) | 4.2、2.2 | 受控郵件替身收到選定版的表格與附件，重試與結果不明可分辨。 |
+| 5.2 | [驗收本機診所流程](openspec/changes/accept-local-clinic-flow/proposal.md) | 5.1 與前述切片、核准診所資料 | 人工資料驗證故障復原；實際月份從設定到班表及附件有逐項驗收證據。 |
+
 **目前先做階段 1。** 已完成環境與有限候選驗證（T01、T01N、T01B、T02–03），設定保存與部分頁面（T04–09）可在後續階段直接回歸。T10–15 的部分測試保留為起點；完整月模型、十九順位與回補仍需合併驗收。跨階段切片按上表分工，在原 T 編號下累積證據。
 
-**第一版之後。** 跨月延續排第二版。多診所網站、帳號與訪客、公開 HTTPS 及 Docker 依本機驗收後的網站里程碑處理；儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](docs/future-development.md)
+**第一版之後。** 跨月延續排第二版。多診所網站、帳號與訪客、公開 HTTPS 及 Docker 依本機驗收後的網站里程碑處理；儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)

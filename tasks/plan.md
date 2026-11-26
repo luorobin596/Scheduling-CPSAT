@@ -12,7 +12,7 @@
 
 本機先採 HTTP；HTTPS 部署方向已預先定義，實作與測試依 [FUT-005](../docs/future-development.md#fut-005-https-部署與上線前驗收) 列為後續工作，對外上線前必須完成驗收。
 
-需求依 docs/specs/；任務追蹤唯一位置為 [todo.md](todo.md)。計畫只列順序與設計決策，不另設完成清單。
+需求依 [OpenSpec 正式規格](../openspec/specs/)；任務追蹤唯一位置為 [todo.md](todo.md)。計畫只列順序與設計決策，不另設完成清單。
 
 ## 已確認與提案
 
@@ -150,7 +150,7 @@ def normal_attainment(work_minutes: int, capacity_minutes: int) -> Fraction | No
 
 使用者授權的驗證已完成，詳見 [validation/README.md](../validation/README.md)：Python 3.12.14 與基礎套件相容性、十九項目標的有限候選對照及數值守門測試共 32 passed，保留三個相依棄用警告。五人分鐘級工時及部分八人容量組合出現安全界限，正式 T03／T16 前必須改善精確編碼或提出進一步設計；不得以近似、任意限制輸入或宣稱無解處理。該次開發前驗證僅涵蓋實驗環境與有限候選案例。
 
-後續開發依本計畫、todo.md 及上述驗證報告接續，優先處理已記錄的數值限制。
+後續開發依 [PLAN.md](../PLAN.md)、todo.md 及上述驗證報告接續，優先處理已記錄的數值限制。
 
 ## 目前完成與下一步
 
@@ -237,4 +237,4 @@ def normal_attainment(work_minutes: int, capacity_minutes: int) -> Fraction | No
 
 ## 本次文件檢查
 
-文件拆分後已重新核對 62 個唯一需求 ID、對應驗收 ID、需求到任務的索引、本機文件連結及 26 個任務的必要欄位；各任務預計檔案不超過五個，另有八個整合檢查點。git diff --check 通過。這是文件檢查，不是算法、API、UI 或 PDF 的執行測試，所有實作任務仍未完成。
+文件拆分後已重新核對 62 個唯一需求 ID、對應驗收 ID、需求到任務的索引、本機文件連結及 26 個任務的必要欄位；各任務預計檔案不超過五個，另有八個整合檢查點。git diff --check 通過。這是文件檢查，不是算法、API、UI 或 PDF 的執行測試，當時尚未開始實作；後續切片狀態見 todo.md。
