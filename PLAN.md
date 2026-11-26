@@ -1,6 +1,6 @@
 # 本機第一版開發計畫
 
-本版交付管理者可在本機使用的正職舒適公平型月排班。各階段以同一月份、同一版輸入可交給下一階段驗收為交付條件。下列順序適用於剩餘開發。T 編號沿用[原切片與需求對照](tasks/plan.md#需求與任務追溯)，各切片先前通過的案例與未完成項目見[驗收紀錄](tasks/todo.md)。
+本版交付管理者可在本機使用的正職舒適公平型月排班。各階段以同一月份、同一版輸入可交給下一階段驗收為交付條件。下列順序適用於剩餘開發。T 編號、原需求對照與既有實測結果見[移交前的實作證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)。
 
 | 階段與前置 | 依序交付的切片 | 進入下一階段的證據 |
 |---|---|---|
@@ -12,7 +12,7 @@
 
 ## 依交付項目開立的 OpenSpec changes
 
-每列是一份可開始實作、單獨驗收及封存的提案。依表中前置交付推進，各階段交付條件見上表。正式能力規格保留共用的政策；實作任務與此次提議補充的驗收情境由各 change 管理，完成後將測試證據回填原 T 任務。涉及重試、工作復原與報告交付的工程設計沿用原審閱狀態，新增情境須隨該 change 審查及驗收後才併入正式規格。[正式規格](openspec/specs/) · [首次規格移交紀錄](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/review.md)
+每列是一份可開始實作、單獨驗收及封存的提案。依表中前置交付推進，各階段交付條件見上表。正式能力規格保留共用的政策；實作任務與此次提議補充的驗收情境由各 change 管理，將測試證據與對應 T 編號記在該 change 的 tasks.md。涉及重試、工作復原與報告交付的工程設計沿用原審閱狀態，新增情境須隨該 change 審查及驗收後才併入正式規格。[正式規格](openspec/specs/) · [首次規格移交紀錄](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/review.md)
 
 | 順序 | Change | 前置 | 此次可獨立核對的結果 |
 |---|---|---|---|
@@ -27,8 +27,8 @@
 | 4.1 | [回看歷次月班表](openspec/changes/browse-version-schedules/proposal.md) | 3.2 | 兩個版本各自顯示當月日期、原員工、指派、職務色與缺額，兼職欄唯讀。 |
 | 4.2 | [產生指定版本報告](openspec/changes/render-version-reports/proposal.md) | 4.1、2.2 | 網頁與實際渲染的中文 PDF 引用同版，工時、週統計與缺額可交叉核對。 |
 | 5.1 | [寄送指定報告](openspec/changes/deliver-selected-report/proposal.md) | 4.2、2.2 | 受控郵件替身收到選定版的表格與附件，重試與結果不明可分辨。 |
-| 5.2 | [驗收本機診所流程](openspec/changes/accept-local-clinic-flow/proposal.md) | 5.1 與前述切片、核准診所資料 | 人工資料驗證故障復原；實際月份從設定到班表及附件有逐項驗收證據。 |
+| 5.2 | [驗收本機診所流程](openspec/changes/accept-local-clinic-flow/proposal.md) | 5.1 與前述切片、[核准診所資料](docs/clinic-profile.md) | 人工資料驗證故障復原；實際月份從設定到班表及附件有逐項驗收證據。 |
 
-**目前先做階段 1。** 已完成環境與有限候選驗證（T01、T01N、T01B、T02–03），設定保存與部分頁面（T04–09）可在後續階段直接回歸。T10–15 的部分測試保留為起點；完整月模型、十九順位與回補仍需合併驗收。跨階段切片按上表分工，在原 T 編號下累積證據。
+**目前先做階段 1。** 已完成環境與有限候選驗證（T01、T01N、T01B、T02–03），設定保存與部分頁面（T04–09）可在後續階段直接回歸。T10–15 的部分測試保留為起點；完整月模型、十九順位與回補仍需合併驗收。跨階段切片按上表分工，在各 change 的任務下記錄證據並保留 T 編號。
 
 **第一版之後。** 跨月延續排第二版。多診所網站、帳號與訪客、公開 HTTPS 及 Docker 依本機驗收後的網站里程碑處理；儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)

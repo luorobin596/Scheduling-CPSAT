@@ -21,6 +21,13 @@
 
 ## 建置與驗證
 
-Python 由 uv 依 [.python-version](.python-version)、[pyproject.toml](pyproject.toml) 與 [uv.lock](uv.lock) 重建；前端由 nvm 選用 [.nvmrc](.nvmrc) 指定的 Node.js，再由 npm 依 [套件宣告](web/package.json) 與 [鎖檔](web/package-lock.json) 建置。程式、環境、鎖檔的重建及測試命令集中於 [第一版切片計畫](tasks/plan.md#版本與規劃命令)。
+Python 由 uv 依 [.python-version](.python-version)、[pyproject.toml](pyproject.toml) 與 [uv.lock](uv.lock) 重建；前端由 nvm 選用 [.nvmrc](.nvmrc) 指定的 Node.js，再由 npm 依 [套件宣告](web/package.json) 與 [鎖檔](web/package-lock.json) 建置。正式應用從專案根目錄執行下列命令，validation/ 使用獨立環境。
 
-pytest 驗證契約、保存交易與求解規則，Playwright 驗證管理者從瀏覽器完成的操作。小型窮舉案例用來核對公平性順位；完整月份需另行驗證求解、版本及報告。診所端到端驗收使用已核准的實際輸入，個別切片的測試證據記在 [任務與驗收](tasks/todo.md)。
+pytest 驗證契約、保存交易與求解規則，Playwright 驗證管理者從瀏覽器完成的操作。小型窮舉案例用來核對公平性順位；完整月份需另行驗證求解、版本及報告。診所端到端驗收使用[已核准的實際參數](docs/clinic-profile.md)，執行結果記在對應 [OpenSpec change](openspec/changes/) 的 tasks.md。
+
+| 操作 | 根目錄命令 |
+|---|---|
+| 重建 Python 與前端環境 | 依序執行 `uv sync --locked`、`nvm use`、`npm --prefix web ci` |
+| 驗證公平性、完整應用或瀏覽器操作 | `uv run --locked python -m pytest tests/test_scoring.py -q`、`uv run --locked python -m pytest tests -q`、`uv run --locked python -m pytest tests/browser -q` |
+| 建置網頁、開啟同源服務 | `npm --prefix web run build`，再執行 `uv run --locked python -m uvicorn scheduling.api:app --app-dir src --host 127.0.0.1 --reload` |
+| 啟動前端開發服務 | `npm --prefix web run dev` |

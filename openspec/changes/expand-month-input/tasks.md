@@ -9,4 +9,4 @@
 
 - [ ] 2.1 依 CPF-REQ-001/012/021/022 計算制度容量，對照每節三小時、全天／半日／雙節扣量、特殊休診與零容量的人工期望。
 - [ ] 2.2 依 CPF-REQ-023/028 保留預排休缺額、候選與其排除原因；檢查本人指定、既有固定或代班占用、已確認未填意願與未滿一天的餘額。
-- [ ] 2.3 從純後端入口送入月份及政策，一次取得含容量的有效輸入；執行 uv run --locked python -m pytest tests/test_contracts.py tests/test_calendar.py tests/test_rest.py -q，將新增整月案例及命令結果列入原 T12–13。
+- [ ] 2.3 從純後端入口送入月份及政策，一次取得含容量的有效輸入；執行 uv run --locked python -m pytest tests/test_contracts.py tests/test_calendar.py tests/test_rest.py -q，在本 change 記錄 T12–13 的新增整月案例及命令結果。

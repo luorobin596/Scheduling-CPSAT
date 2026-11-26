@@ -1,6 +1,6 @@
 # 討論內容與規格文件的記錄規則
 
-適用於本專案的需求討論、規格整理與文件更新。全專案入口見 [AGENTS.md](../AGENTS.md)。現行需求以 [OpenSpec 正式規格](../openspec/specs/) 為準，能力入口見專案索引。舊稿保留作為首次移交的決策來源。
+適用於本專案的需求討論、規格整理與文件更新。全專案入口見 [AGENTS.md](../AGENTS.md)。現行需求以 [OpenSpec 正式規格](../openspec/specs/) 為準，能力入口見專案索引。首次移交的決策來源與驗收證據可從封存紀錄及 Git 歷史追溯。
 
 ## 基本原則
 
@@ -22,8 +22,8 @@
 | [版本邊界](../openspec/specs/release-scope/spec.md) | 時數達標型已定方向與待議政策、跨月及網站等未來項目。 |
 | [設定介面](../openspec/specs/configuration-ui/spec.md)、[班表與報告](../openspec/specs/schedule-view/spec.md) | 輸入、提示、結果呈現與使用者交付操作。 |
 | [後端服務](../openspec/specs/scheduling-service/spec.md)、[資料契約](../openspec/specs/schedule-data/spec.md) | 請求及工作、儲存版本、來源、報告與寄送。 |
-| [診所驗收參數](../openspec/specs/clinic-acceptance-profile/spec.md) | 本診所已確認、待核對及待填的實際資料。 |
-| [開發計畫](../PLAN.md)、[任務與驗收](../tasks/todo.md) | 跨階段依賴、原任務編號、驗收證據與完成狀態。 |
+| [診所參數表](clinic-profile.md)、[驗收情境](../openspec/specs/clinic-acceptance-profile/spec.md) | 本診所已確認、待核對及待填的實際資料。 |
+| [開發計畫](../PLAN.md)、[各 change 的任務與驗收](../openspec/changes/) | 跨階段依賴、原任務編號、驗收證據與完成狀態。 |
 
 需求變更先在 OpenSpec 提案。行為用 Requirement 與 WHEN／THEN Scenario，工程選型與未定事項在變更的設計稿中標明原狀態。首次移交的提案、設計、附件與覆核結果保存在 [變更封存](../openspec/changes/archive/)。
 

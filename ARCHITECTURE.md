@@ -58,7 +58,7 @@ flowchart TB
 ### 現有的執行與資料邊界
 
 - **設定讀寫。** FastAPI 提供建置後的網頁，瀏覽器從 `/settings` 操作，以 `GET /api/configuration` 讀取月份設定，以 `PUT /api/configuration` 保存。保存時展開日曆、檢查排休衝突，再由後端選定工作空間。SQLite 在同一筆交易保存設定版本、更新當月指標並記錄重試識別碼。預設資料庫為 `data/scheduling.sqlite3`，目錄可由 `SCHEDULING_DATA_DIR` 指定。[API 入口](src/scheduling/api.py) · [保存交易](src/scheduling/repository.py) · [現行資料表](src/scheduling/schema.sql)
-- **求解與獨立驗證。** 正常班可行性模型與獨立檢核器已能用人工案例驗證固定班、代班與職務停開。十九順位的精確比較另有有限候選與窮舉測試。把這兩部分接上正式月份、週目標、回補及執行 API，是本機版的下一段整合。[硬條件案例](tests/test_hard_constraints.py) · [有限候選對照](tests/test_solver_oracle.py) · [整合進度](tasks/todo.md#本機整合進度2026-11-18)
+- **求解與獨立驗證。** 正常班可行性模型與獨立檢核器已能用人工案例驗證固定班、代班與職務停開。十九順位的精確比較另有有限候選與窮舉測試。把這兩部分接上正式月份、週目標、回補及執行 API，是本機版的下一段整合。[硬條件案例](tests/test_hard_constraints.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
 
 ### 規劃中的執行與資料邊界
 
@@ -74,11 +74,9 @@ Scheduling-CPSAT/
 ├── ARCHITECTURE.md          架構圖、資料流與主要目錄
 ├── DESIGN.md                跨模組技術需求與選型
 ├── PLAN.md                  五階段開發順序與交付條件
-├── PLANS.md                 原有開發階段連結入口
 ├── docs/
-│   ├── specs/               首次能力移交的規格來源
+│   ├── clinic-profile.md    診所月排班驗收參數及填值狀態
 │   ├── spec-writing.md      規格撰寫與更新規則
-│   ├── future-development.md  後續版本與網站上線條件
 │   └── cp-sat-handoff/      本機舊系統參考資料，Git 已忽略
 ├── openspec/
 │   ├── config.yaml          OpenSpec 工作流程設定
@@ -103,9 +101,6 @@ Scheduling-CPSAT/
 │   ├── index.html           Vite 頁面入口
 │   ├── package.json         前端依賴與建置命令
 │   └── package-lock.json    前端依賴鎖檔
-├── tasks/
-│   ├── plan.md              第一版切片相依、風險與需求追溯
-│   └── todo.md              任務狀態與驗收證據
 ├── tests/                   契約、保存交易與求解的應用測試
 │   ├── browser/             瀏覽器操作驗收
 │   └── fixtures/            人工可核對的案例

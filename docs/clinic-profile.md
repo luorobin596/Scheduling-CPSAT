@@ -1,10 +1,10 @@
 # 目前診所輸入參數
 
-> 本文保留首次移交的決策來源。現行需求與驗收情境見[正式規格](../../openspec/specs/clinic-acceptance-profile/spec.md)。
+> 本表是排班引擎診所驗收的參數來源。正式驗收時，將已核對的設定與當月資料依[資料契約](../openspec/specs/schedule-data/spec.md)組成輸入。
 
 2026-11-18。設定草案。「對話確認」表示已確認的實際值，「舊文件待核對」表示仍需核對的來源值。
 
-本文件提供前端填值與後端輸入使用的診所資料。運算與驗收原則見 [舒適公平型運算規格](comfort-solver.md)，欄位與資料流程見 [資料契約](data-contract.md)，呈現操作見 [前端規格](frontend.md)。
+核對輸出的依據見[診所驗收情境](../openspec/specs/clinic-acceptance-profile/spec.md)、[舒適公平型算法](../openspec/specs/comfort-scheduling/spec.md)及[班表與報告](../openspec/specs/schedule-view/spec.md)。
 
 ## 營業設定
 

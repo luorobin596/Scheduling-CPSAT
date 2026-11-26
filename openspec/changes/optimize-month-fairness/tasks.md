@@ -9,4 +9,4 @@
 
 - [ ] 2.1 測試中途截止時已取得可行解的交付、無可行解的診斷、預排休與分層共用時限，以及模型整數超界；區別已證前綴與本層可行值（CPF-REQ-029）。
 - [ ] 2.2 在全數同分與先前分量不同的兩個人工案例核對週六同日配對，並驗證變更適用星期時早晚／AC 的統計（CPF-REQ-027）。
-- [ ] 2.3 從 solve-legal-normal-month 的入口取得完整月正常快照與獨立重算結果；執行 uv run --locked python -m pytest tests/test_scoring.py tests/test_solver_oracle.py -q，再執行新增整月及停止情境測試，回填 T16。
+- [ ] 2.3 從 solve-legal-normal-month 的入口取得完整月正常快照與獨立重算結果；執行 uv run --locked python -m pytest tests/test_scoring.py tests/test_solver_oracle.py -q，再執行新增整月及停止情境測試，在本 change 記錄 T16 的測試證據。
