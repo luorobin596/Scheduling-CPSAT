@@ -16,7 +16,7 @@
 
 | 順序 | Change | 前置 | 此次可獨立核對的結果 |
 |---|---|---|---|
-| 1.1 | [展開月份輸入](openspec/changes/expand-month-input/proposal.md) | 既有設定契約 | 人工月份能展開邊界週，產出本人指定班、制度容量、預排休候選及來源。 |
+| 1.1 | [展開月份輸入（已封存）](openspec/changes/archive/2026-11-27-expand-month-input/proposal.md) | 既有設定契約 | 人工月份能展開邊界週，產出本人指定班、制度容量、預排休候選及來源。 |
 | 1.2 | [產生合法正常班](openspec/changes/solve-legal-normal-month/proposal.md) | 1.1 | 從月輸入得到符合硬條件的正常班或可定位的原因，獨立驗證器能抓出竄改指派。 |
 | 1.3 | [最佳化完整月份公平性](openspec/changes/optimize-month-fairness/proposal.md) | 1.2 | 月模型給出十九順位及證明範圍；可窮舉案例能重現同一比較結果。 |
 | 1.4 | [完成回補與最終班表](openspec/changes/apply-month-backfill/proposal.md) | 1.3 | 雙節優先且逐次更新工時，能逐筆對回正常快照及未補休假。 |
