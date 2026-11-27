@@ -1,7 +1,88 @@
 from copy import deepcopy
 import pytest
+
+
 def uid(i):
     return f"00000000-0000-4000-8000-{i:012d}"
+
+
+def make_month_config(
+    artificial,
+    *,
+    month: str,
+    open_weekdays: list[int],
+    applicable_weekdays: list[int],
+    closed_dates: list[str] | tuple[str, ...] = (),
+    shift_ids: list[str] | None = None,
+    paid_minutes: int = 180,
+    ac_target: int = 1,
+    other_late_target: int = 2,
+    early_target: int = 2,
+):
+    cfg = deepcopy(artificial)
+    sids = list(shift_ids or [uid(1), uid(6), uid(7)])
+    times = [("08:00", "11:00"), ("13:00", "16:00"), ("17:30", "20:30")]
+    cfg["shifts"] = [
+        {
+            "shiftId": sid,
+            "name": f"人工班{idx}",
+            "startTime": times[idx][0],
+            "endTime": times[idx][1],
+            "paidMinutes": paid_minutes,
+        }
+        for idx, sid in enumerate(sids)
+    ]
+    weekly = [{"weekday": wd, "shiftIds": list(sids)} for wd in open_weekdays]
+    closed_weekdays = [wd for wd in range(7) if wd not in open_weekdays]
+    cfg["calendar"] = {"timezone": "Asia/Taipei", "closedWeekdays": closed_weekdays, "weeklyOpen": weekly}
+    r1, r2 = uid(2), uid(3)
+    cfg["roles"] = [
+        {"roleId": r1, "name": "人工職務0", "weeklyOpen": deepcopy(weekly)},
+        {"roleId": r2, "name": "人工職務1", "weeklyOpen": deepcopy(weekly)},
+    ]
+    cfg["coverage"] = {
+        "countingMode": "SHARED",
+        "slots": [
+            {
+                "weekday": wd,
+                "shiftId": sid,
+                "targetCount": 3,
+                "minimumFullTime": 1,
+                "maximumCount": 3,
+                "roleRequirements": [
+                    {"roleId": r1, "minimumCount": 0, "maximumCount": 3},
+                    {"roleId": r2, "minimumCount": 1, "maximumCount": 1},
+                ],
+            }
+            for wd in open_weekdays
+            for sid in sids
+        ],
+        "dailyDistinctMinimums": [],
+    }
+    cfg["staff"] = [
+        {
+            "staffId": uid(4),
+            "employeeNumber": None,
+            "employmentType": "FT",
+            "name": "人工甲",
+            "roleIds": [r1, r2],
+            "availableWeekly": deepcopy(weekly),
+        }
+    ]
+    cfg["period"] = {"month": month, "closedDates": list(closed_dates)}
+    cfg["comfortPolicy"] = {
+        "applicableWeekdays": list(applicable_weekdays),
+        "acTarget": ac_target,
+        "otherLateTarget": other_late_target,
+        "earlyTarget": early_target,
+        "patternMapping": {
+            "late": [[sids[0], sids[-1]]] if len(sids) >= 2 else [[sids[0]]],
+            "early": [[sids[0], sids[1]]] if len(sids) >= 3 else [],
+            "combination": [sids[0], sids[-1]] if len(sids) >= 2 else [],
+            "other": [],
+        },
+    }
+    return cfg
 
 
 @pytest.fixture
