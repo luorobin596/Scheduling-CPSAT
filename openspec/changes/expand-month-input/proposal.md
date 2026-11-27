@@ -7,6 +7,7 @@
 ## What Changes
 
 - 建立可在記憶體驗收的月份輸入，包含常態展開、月內標記、原始意願、指定班及欄位衝突。
+- 當某週因特殊休診使實際開診的適用星期數少於週目標總天數時，對該週常態開班的特殊休診日提供與邊界週一致的週班型虛擬展開，並與當月實際關閉及統計隔離。
 - 對每位正職計算制度容量、額度、已排休與整日不足，提供合法預排休候選及其來源。
 
 ## Capabilities
@@ -17,8 +18,8 @@
 
 ### Modified Capabilities
 
-- `comfort-scheduling` — CPF-REQ-016 增列月末在週中的月份與特殊休診並存的驗收，確認補週資料與月內容量相符。
+- `comfort-scheduling` — CPF-REQ-016 與 CPF-REQ-017 增列月末在週中的月份與特殊休診並存，以及特殊休診致當週實際開診適用星期數少於週目標總天數時的條件式虛擬展開與當月統計隔離驗收（依使用者已確認規則更新）。
 
 ## Impact
 
-無前置 change。承接 T04、T10–13 現有契約、月休與容量證據。交付給 solve-legal-normal-month 使用；涉及 calendar.py、rest.py 與有效政策。
+無前置 change。承接 T04、T10–13 現有契約、月休與容量證據。交付給 solve-legal-normal-month 與 optimize-month-fairness 使用；涉及 calendar.py、rest.py 與有效政策。
