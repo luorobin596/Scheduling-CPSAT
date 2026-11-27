@@ -20,12 +20,12 @@ flowchart TB
         API -->|"讀取或提交已檢核設定"| Repo
         Repo --> DB
     end
-    subgraph Core["現況 · 可單獨驗證的求解元件"]
-        Normal["個人容量、預排休與正常班可行性"]
-        Rank["有限候選的精確十九順位比較"]
-        Check["依原始設定獨立檢核指派"]
+    subgraph Core["現況 · 已整合的階段 1 後端排班計算"]
+        Normal["月份輸入展開、個人容量、預排休與正常班可行性"]
+        Rank["整月十九順位最佳化、週六配對與雙層動態回補"]
+        Check["依原始設定獨立檢核正常／最終指派與指標"]
     end
-    Tests["pytest · 人工案例與窮舉對照"]
+    Tests["pytest · 人工案例、窮舉對照與兩階段回補驗收"]
     User --> UI
     Tests --> Normal
     Tests --> Rank
@@ -58,7 +58,7 @@ flowchart TB
 ### 現有的執行與資料邊界
 
 - **設定讀寫。** FastAPI 提供建置後的網頁，瀏覽器從 `/settings` 操作，以 `GET /api/configuration` 讀取月份設定，以 `PUT /api/configuration` 保存。保存時展開日曆、檢查排休衝突，再由後端選定工作空間。SQLite 在同一筆交易保存設定版本、更新當月指標並記錄重試識別碼。預設資料庫為 `data/scheduling.sqlite3`，目錄可由 `SCHEDULING_DATA_DIR` 指定。[API 入口](src/scheduling/api.py) · [保存交易](src/scheduling/repository.py) · [現行資料表](src/scheduling/schema.sql)
-- **求解與獨立驗證。** 正常班可行性模型與獨立檢核器已能用人工案例驗證固定班、代班與職務停開。十九順位的精確比較另有有限候選與窮舉測試。把這兩部分接上正式月份、週目標、回補及執行 API，是本機版的下一段整合。[硬條件案例](tests/test_hard_constraints.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
+- **求解、回補與獨立驗證。** 階段 1 後端計算已可從純後端輸入展開完整月份與條件式虛擬週、求得合法正常班並依十九順位與週六配對最佳化，再凍結正常快照並執行雙層動態回補，最後由零 CP-SAT 依賴的獨立檢核器重算兩階段硬條件、工時、單節、週六與剩餘缺額。接下來階段 2–4 將把這份記憶體內的正常／最終快照接上 SQLite 版本保存、執行 API 與班表／報告頁面。[硬條件案例](tests/test_hard_constraints.py) · [整月最佳化](tests/test_month_optimization.py) · [動態回補與兩階段驗收](tests/test_extra_shifts.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
 
 ### 規劃中的執行與資料邊界
 
@@ -91,9 +91,10 @@ Scheduling-CPSAT/
 │   ├── rest.py              個人容量與預排休
 │   ├── normal.py            正常班可行性模型
 │   ├── solver.py            整月與有限候選的十九順位分層最佳化與週六配對
+│   ├── backfill.py          正常快照凍結、雙層動態回補與正常／最終統計
 │   ├── exact_ratio.py       精確比例的整數編碼
 │   ├── scoring.py           週目標推導、月指標抽取與十九分量獨立評分
-│   ├── validation.py        指派硬條件獨立檢核
+│   ├── validation.py        正常與回補兩階段指派之獨立硬條件與指標檢核
 │   ├── repository.py        工作空間與設定交易
 │   └── schema.sql           現行 SQLite 結構
 ├── web/

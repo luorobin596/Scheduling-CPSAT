@@ -19,7 +19,7 @@
 | 1.1 | [展開月份輸入（已封存）](openspec/changes/archive/2026-11-27-expand-month-input/proposal.md) | 既有設定契約 | 人工月份能展開邊界週，產出本人指定班、制度容量、預排休候選及來源。 |
 | 1.2 | [產生合法正常班（已封存）](openspec/changes/archive/2026-11-27-solve-legal-normal-month/proposal.md) | 1.1 | 從月輸入得到符合硬條件的正常班或可定位的原因，獨立驗證器能抓出竄改指派。 |
 | 1.3 | [最佳化完整月份公平性（已封存）](openspec/changes/archive/2026-11-27-optimize-month-fairness/proposal.md) | 1.2 | 月模型給出十九順位及證明範圍；可窮舉案例能重現同一比較結果。 |
-| 1.4 | [完成回補與最終班表](openspec/changes/apply-month-backfill/proposal.md) | 1.3 | 雙節優先且逐次更新工時，能逐筆對回正常快照及未補休假。 |
+| 1.4 | [完成回補與最終班表（已封存）](openspec/changes/archive/2026-11-27-apply-month-backfill/proposal.md) | 1.3 | 雙節優先且逐次更新工時，能逐筆對回正常快照及未補休假。 |
 | 2.1 | [保存工作與結果版本](openspec/changes/persist-run-versions/proposal.md) | 1.4 | 同月兩版在 SQLite 重啟後仍可還原，中斷交易不產生半份結果。 |
 | 2.2 | [保存報告與寄送關聯](openspec/changes/persist-report-deliveries/proposal.md) | 2.1 | 用預製報告及附件驗證版本歸屬、狀態與跨工作空間拒絕。 |
 | 3.1 | [提交月份設定](openspec/changes/submit-month-settings/proposal.md) | 階段 2 完成 | 瀏覽器一次保存、讀回排休與模式，衝突可定位；營業、人力、人員與固定班沿用既有回歸。 |
