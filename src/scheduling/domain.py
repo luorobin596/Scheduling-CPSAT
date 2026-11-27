@@ -17,6 +17,7 @@ class Metrics:
     late_targets: tuple[tuple[int, ...], ...]
     ac_targets: tuple[tuple[int, ...], ...]
     early_targets: tuple[tuple[int, ...], ...]
+    other_patterns: tuple[tuple[tuple[int, ...], ...], ...] | None = None
 
 
 @dataclass(frozen=True)
