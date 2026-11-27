@@ -90,9 +90,9 @@ Scheduling-CPSAT/
 │   ├── calendar.py          月曆、固定班與排休展開
 │   ├── rest.py              個人容量與預排休
 │   ├── normal.py            正常班可行性模型
-│   ├── solver.py            有限候選的分層最佳化
+│   ├── solver.py            整月與有限候選的十九順位分層最佳化與週六配對
 │   ├── exact_ratio.py       精確比例的整數編碼
-│   ├── scoring.py           十九分量評分
+│   ├── scoring.py           週目標推導、月指標抽取與十九分量獨立評分
 │   ├── validation.py        指派硬條件獨立檢核
 │   ├── repository.py        工作空間與設定交易
 │   └── schema.sql           現行 SQLite 結構

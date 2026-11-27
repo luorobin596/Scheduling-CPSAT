@@ -571,6 +571,7 @@ def solve_legal_normal_month(
     per_attempt_seconds: float = 5.0,
     candidate_rest_combinations: Sequence[Mapping[UUID, Sequence[date]]] | None = None,
     clock: Callable[[], float] = monotonic,
+    deadline: float | None = None,
 ) -> NormalMonthResult:
     """Solve legal normal-month feasibility across pre-rest combinations within a shared deadline."""
     if max_attempts <= 0:
@@ -583,8 +584,9 @@ def solve_legal_normal_month(
     ):
         raise ValueError("Time budgets must be finite and positive")
 
-    start_time = clock()
-    deadline = start_time + total_budget_seconds
+    if deadline is None:
+        start_time = clock()
+        deadline = start_time + total_budget_seconds
     validated = config if isinstance(config, Configuration) else Configuration.model_validate(config)
     resolved_policy = effective_policy(validated) if policy is None else dict(policy)
     max_shifts = resolved_policy["dailyRules"]["maxShifts"]
