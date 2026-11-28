@@ -1,5 +1,8 @@
 """Fixed version-1 comfort policy defaults and presentation source colors."""
 
+from copy import deepcopy
+from typing import Any
+
 POLICY_VERSION = "comfort-v1"
 
 DEFAULT_SOURCE_COLORS = {
@@ -15,12 +18,13 @@ def default_presentation() -> dict:
     return {"roleTextColors": {}, "sourceColors": dict(DEFAULT_SOURCE_COLORS)}
 
 
-def effective_policy(config: dict) -> dict:
+def effective_policy(config: Any) -> dict:
+    data = config.model_dump(by_alias=True, mode="json") if hasattr(config, "model_dump") else config
     return {
         "policyVersion": POLICY_VERSION,
         "dailyRules": {"maxShifts": 2, "capacityMinutes": 480, "halfDayLeaveMinutes": 240},
         "systemRestPolicy": {"wholeDayMinutes": 480},
-        "extraPolicy": {"roleIds": config["roleBindings"]["extraRoleIds"]},
-        "specialDayPolicy": {"weekday": 6, "roleId": config["roleBindings"]["specialPairRoleId"]},
-        "weeklyTargets": config["comfortPolicy"],
+        "extraPolicy": {"roleIds": list(data["roleBindings"]["extraRoleIds"])},
+        "specialDayPolicy": {"weekday": 6, "roleId": data["roleBindings"]["specialPairRoleId"]},
+        "weeklyTargets": deepcopy(data["comfortPolicy"]),
     }
