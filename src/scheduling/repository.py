@@ -1,4 +1,3 @@
-import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -11,6 +10,12 @@ from uuid import UUID, uuid4
 from .contracts import Configuration
 from .domain import FinalSnapshot, NormalSnapshot
 from .policy import POLICY_VERSION, effective_policy
+from .report_store import (
+    DEFAULT_REPORT_TEMPLATE_VERSION,
+    VALID_ARTIFACT_STATES,
+    VALID_DELIVERY_STATES,
+    ReportDeliveryMixin,
+)
 from .rest import MonthInput
 from .snapshots import (
     VALID_JOB_STATES,
@@ -23,42 +28,29 @@ from .snapshots import (
     verify_final_snapshot,
     verify_normal_snapshot,
 )
+from .storage_common import Conflict, NotFound, canon_uuid as _canon_uuid, digest, encoded
 
 LOCAL_WORKSPACE = str(UUID("d82717a7-af7c-456d-92d3-105747a54145"))
 MIGRATIONS = (
     (1, Path(__file__).with_name("schema.sql")),
     (2, Path(__file__).with_name("schema_v2.sql")),
+    (3, Path(__file__).with_name("schema_v3.sql")),
 )
 _ACTIVE_RUN_STATES = ("QUEUED", "RUNNING")
 _TERMINAL_RUN_STATES = frozenset({"COMPLETED", "FAILED", "INTERRUPTED"})
 
-
-class Conflict(ValueError):
-    def __init__(self, code: str, *, details: dict[str, Any] | None = None):
-        super().__init__(code)
-        self.code = code
-        self.details = details
-
-
-class NotFound(LookupError):
-    def __init__(self, code: str):
-        super().__init__(code)
-        self.code = code
-
-
-def encoded(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def digest(value):
-    return hashlib.sha256(encoded(value).encode()).hexdigest()
-
-
-def _canon_uuid(value: str | UUID) -> str:
-    try:
-        return str(UUID(str(value)))
-    except ValueError:
-        return str(value)
+__all__ = [
+    "Conflict",
+    "DEFAULT_REPORT_TEMPLATE_VERSION",
+    "LOCAL_WORKSPACE",
+    "MIGRATIONS",
+    "NotFound",
+    "Repository",
+    "VALID_ARTIFACT_STATES",
+    "VALID_DELIVERY_STATES",
+    "digest",
+    "encoded",
+]
 
 
 def _normal_core(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -160,7 +152,7 @@ def _merge_progress(
     return merged
 
 
-class Repository:
+class Repository(ReportDeliveryMixin):
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -214,7 +214,10 @@ def test_migrate_existing_v1_database_preserves_configs_staff_and_idempotency(tm
     assert repo.workspace() == scope
 
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [(1,), (2,)]
+        from scheduling.repository import MIGRATIONS
+        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [
+            (v,) for v, _ in MIGRATIONS
+        ]
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"runs", "run_results"} <= tables
 
@@ -252,7 +255,10 @@ def test_fresh_database_migrates_to_v2_and_supports_t04_t05_roundtrip(tmp_path, 
     assert reopened.save(scope, config, None, "fresh-k1") == saved
 
     with sqlite3.connect(path) as db:
-        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [(1,), (2,)]
+        from scheduling.repository import MIGRATIONS
+        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [
+            (v,) for v, _ in MIGRATIONS
+        ]
 
 
 # ---------------------------------------------------------------------------
