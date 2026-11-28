@@ -1,0 +1,391 @@
+"""Application-layer background run coordinator (D-API-01 / D-API-09).
+
+Runs inside the parent web process (zero OR-Tools imports). Responsible for:
+- Startup recovery (stale RUNNING -> INTERRUPTED, re-queue QUEUED)
+- FIFO conditional claiming from SQLite
+- Spawning isolated worker processes with serialized input snapshots
+- Receiving progress/checkpoint/result messages and running independent verification
+  before every checkpoint save or atomic final publish
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import logging
+import multiprocessing
+import pickle
+from queue import Empty
+import threading
+from time import monotonic
+from typing import Any
+
+from .repository import Conflict, NotFound, Repository
+from .snapshots import (
+    SnapshotValidationError,
+    deserialize_final_snapshot,
+    deserialize_normal_snapshot,
+    reconstruct_month_input,
+)
+
+logger = logging.getLogger(__name__)
+
+_BENIGN_STATE_CONFLICTS = frozenset({"RUN_STATE_CONFLICT", "RESULT_ALREADY_FINALIZED"})
+
+
+def _default_worker_entry(payload: Mapping[str, Any], event_queue: Any) -> None:
+    """Lazy spawn entrypoint so importing scheduling.runner never imports ortools in the parent process."""
+    from .worker import solve_run_worker
+
+    solve_run_worker(payload, event_queue)
+
+
+def _terminate_process(proc: Any, *, term_timeout: float = 2.0, kill_timeout: float = 1.0) -> None:
+    """Terminate a child process and fall back to SIGKILL if it does not exit promptly."""
+    if not proc.is_alive():
+        return
+    try:
+        proc.terminate()
+        proc.join(timeout=term_timeout)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=kill_timeout)
+    except Exception:
+        logger.debug("Failed terminating worker process cleanly", exc_info=True)
+
+
+class RunExecutor:
+    """Single-worker local background run coordinator."""
+
+    def __init__(
+        self,
+        repository: Repository,
+        *,
+        worker_target: Callable[[Mapping[str, Any], Any], None] | None = None,
+        poll_interval: float = 0.05,
+    ) -> None:
+        self.repository = repository
+        self.worker_target = worker_target or _default_worker_entry
+        self.poll_interval = poll_interval
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active_lock = threading.Lock()
+        self._active_process: Any = None
+        self._started = False
+        self.last_recovery: dict[str, Any] | None = None
+
+    def start(self) -> dict[str, Any]:
+        """Run startup recovery and launch the background dispatcher thread."""
+        if self._started:
+            return self.last_recovery or {"interruptedRunIds": [], "queuedRuns": []}
+        self._stop_event.clear()
+        self.last_recovery = self.repository.recover_runs_on_startup()
+        self._thread = threading.Thread(target=self._dispatch_loop, name="scheduling-run-executor", daemon=True)
+        self._started = True
+        self._thread.start()
+        if self.last_recovery["queuedRuns"]:
+            self._wake_event.set()
+        return self.last_recovery
+
+    def notify(self) -> None:
+        """Wake dispatcher immediately when a new run is enqueued."""
+        self._wake_event.set()
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Gracefully stop dispatcher and terminate any active child solver process."""
+        if not self._started:
+            return
+        with self._active_lock:
+            self._stop_event.set()
+            proc = self._active_process
+        self._wake_event.set()
+        if proc is not None and proc.is_alive():
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+        with self._active_lock:
+            proc = self._active_process
+        if proc is not None and proc.is_alive():
+            _terminate_process(proc, term_timeout=0.5, kill_timeout=1.0)
+        self._started = False
+
+    def _dispatch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            claimed_scope: str | None = None
+            claimed_run_id: str | None = None
+            try:
+                self._wake_event.clear()
+                claimed = self.repository.claim_next_queued_run()
+                if claimed is None:
+                    self._wake_event.wait(timeout=self.poll_interval)
+                    continue
+                claimed_scope, run = claimed
+                claimed_run_id = str(run["runId"])
+                self._execute_claimed_run(claimed_scope, run)
+            except Exception as exc:
+                logger.exception("Unhandled error in run executor dispatch loop")
+                if claimed_scope is not None and claimed_run_id is not None and not self._stop_event.is_set():
+                    try:
+                        self.repository.transition_run_state(
+                            claimed_scope,
+                            claimed_run_id,
+                            expected_states=("RUNNING",),
+                            new_state="FAILED",
+                            outcome="INTERNAL_ERROR",
+                            progress={"phase": "FAILED", "stopReason": "DISPATCHER_ERROR"},
+                            error={
+                                "code": "INTERNAL_ERROR",
+                                "message": f"排班排程器發生非預期錯誤：{exc}",
+                                "details": [{"type": type(exc).__name__, "message": str(exc)}],
+                            },
+                        )
+                    except Exception:
+                        logger.debug("Best-effort transition to FAILED after dispatcher error failed", exc_info=True)
+                self._stop_event.wait(timeout=self.poll_interval)
+
+    def _execute_claimed_run(self, scope: str, run: Mapping[str, Any]) -> None:
+        run_id = str(run["runId"])
+        input_snapshot = run["inputSnapshot"]
+        payload = {
+            "runId": run_id,
+            "inputSnapshot": input_snapshot,
+            "seed": run["seed"],
+            "budgetMs": run["budgetMs"],
+        }
+
+        ctx = multiprocessing.get_context("spawn")
+        event_queue = ctx.Queue()
+        proc = ctx.Process(target=self.worker_target, args=(payload, event_queue), daemon=True)
+
+        started = monotonic()
+        terminal_recorded = False
+
+        def _handle_event(event: Mapping[str, Any]) -> bool:
+            """Process one worker message; returns True if the run reached a terminal state."""
+            nonlocal terminal_recorded
+            etype = event.get("type")
+
+            if etype == "progress":
+                progress_update = dict(event.get("progress") or {})
+                progress_update.setdefault("elapsedMs", int((monotonic() - started) * 1000))
+                self.repository.update_run_progress(scope, run_id, progress=progress_update)
+                return False
+
+            if etype == "normal_checkpoint":
+                try:
+                    normal_payload = event["normalPayload"]
+                    month_input = reconstruct_month_input(input_snapshot, normal_payload)
+                    normal_snapshot = deserialize_normal_snapshot(normal_payload)
+                    solver_info = event.get("solverInfo")
+                    progress_update = dict(event.get("progress") or {})
+                    progress_update.setdefault("elapsedMs", int((monotonic() - started) * 1000))
+                    if solver_info is not None:
+                        progress_update["solverInfo"] = solver_info
+                    self.repository.save_normal_checkpoint(
+                        scope,
+                        run_id,
+                        month_input,
+                        normal_snapshot,
+                        solver_info=solver_info,
+                        progress=progress_update,
+                    )
+                    return False
+                except Conflict as exc:
+                    if exc.code in _BENIGN_STATE_CONFLICTS:
+                        terminal_recorded = True
+                        return True
+                    self._record_validation_failure(scope, run_id, started, exc)
+                    terminal_recorded = True
+                    return True
+                except NotFound:
+                    terminal_recorded = True
+                    return True
+                except (SnapshotValidationError, KeyError, ValueError, TypeError) as exc:
+                    self._record_validation_failure(scope, run_id, started, exc)
+                    terminal_recorded = True
+                    return True
+
+            if etype == "final_result":
+                try:
+                    incoming_progress = dict(event.get("progress") or {})
+                    incoming_stage = incoming_progress.get("objectiveStage")
+                    verifying_progress = dict(incoming_progress)
+                    verifying_progress["phase"] = "VERIFYING"
+                    verifying_progress["objectiveStage"] = "VERIFYING"
+                    verifying_progress.setdefault("elapsedMs", int((monotonic() - started) * 1000))
+                    self.repository.update_run_progress(scope, run_id, progress=verifying_progress)
+
+                    normal_payload = event["normalPayload"]
+                    final_payload = event["finalPayload"]
+                    month_input = reconstruct_month_input(input_snapshot, normal_payload)
+                    normal_snapshot = deserialize_normal_snapshot(normal_payload)
+                    final_snapshot = deserialize_final_snapshot(final_payload)
+                    solver_info = event.get("solverInfo")
+
+                    done_progress = dict(incoming_progress)
+                    done_progress["phase"] = "COMPLETED"
+                    done_progress["objectiveStage"] = (
+                        incoming_stage if incoming_stage and incoming_stage != "VERIFYING" else "COMPLETED"
+                    )
+                    done_progress["elapsedMs"] = int((monotonic() - started) * 1000)
+                    if solver_info is not None:
+                        done_progress["solverInfo"] = solver_info
+                    self.repository.publish_final_result(
+                        scope,
+                        run_id,
+                        month_input,
+                        normal_snapshot,
+                        final_snapshot,
+                        solver_info=solver_info,
+                        progress=done_progress,
+                    )
+                    terminal_recorded = True
+                    return True
+                except Conflict as exc:
+                    if exc.code in _BENIGN_STATE_CONFLICTS:
+                        terminal_recorded = True
+                        return True
+                    self._record_validation_failure(scope, run_id, started, exc)
+                    terminal_recorded = True
+                    return True
+                except NotFound:
+                    terminal_recorded = True
+                    return True
+                except (SnapshotValidationError, KeyError, ValueError, TypeError) as exc:
+                    self._record_validation_failure(scope, run_id, started, exc)
+                    terminal_recorded = True
+                    return True
+
+            if etype == "terminal_outcome":
+                job_state = str(event.get("jobState", "COMPLETED"))
+                outcome = event.get("outcome")
+                progress_update = dict(event.get("progress") or {})
+                progress_update.setdefault("elapsedMs", int((monotonic() - started) * 1000))
+                if event.get("solverInfo") is not None:
+                    progress_update["solverInfo"] = event["solverInfo"]
+                if event.get("diagnostics") is not None:
+                    progress_update["diagnostics"] = list(event["diagnostics"])
+                err_obj = event.get("error")
+                try:
+                    self.repository.transition_run_state(
+                        scope,
+                        run_id,
+                        expected_states=("RUNNING",),
+                        new_state=job_state,
+                        outcome=outcome,
+                        progress=progress_update,
+                        error=err_obj,
+                    )
+                except Conflict as exc:
+                    if exc.code not in _BENIGN_STATE_CONFLICTS:
+                        self._record_validation_failure(scope, run_id, started, exc)
+                except NotFound:
+                    pass
+                except (ValueError, TypeError) as exc:
+                    self._record_validation_failure(scope, run_id, started, exc)
+                terminal_recorded = True
+                return True
+
+            return False
+
+        try:
+            with self._active_lock:
+                if self._stop_event.is_set():
+                    return
+                self._active_process = proc
+            proc.start()
+
+            while not self._stop_event.is_set():
+                try:
+                    event = event_queue.get(timeout=self.poll_interval)
+                except Empty:
+                    if not proc.is_alive():
+                        break
+                    continue
+                except (EOFError, OSError, ValueError, pickle.UnpicklingError):
+                    break
+                if _handle_event(event):
+                    if proc.is_alive():
+                        proc.join(timeout=1.0)
+                        _terminate_process(proc, term_timeout=1.0, kill_timeout=1.0)
+                    break
+
+            # Drain any events enqueued immediately before process exit (unless stopping).
+            if not self._stop_event.is_set() and not terminal_recorded:
+                while True:
+                    try:
+                        event = event_queue.get_nowait()
+                    except (Empty, EOFError, OSError, ValueError, pickle.UnpicklingError):
+                        break
+                    if _handle_event(event):
+                        break
+
+            if self._stop_event.is_set():
+                _terminate_process(proc, term_timeout=2.0, kill_timeout=1.0)
+                return
+
+            proc.join(timeout=2.0)
+            if proc.is_alive():
+                _terminate_process(proc, term_timeout=1.0, kill_timeout=1.0)
+
+            if not terminal_recorded:
+                exit_code = proc.exitcode
+                try:
+                    self.repository.transition_run_state(
+                        scope,
+                        run_id,
+                        expected_states=("RUNNING",),
+                        new_state="FAILED",
+                        outcome="INTERNAL_ERROR",
+                        progress={
+                            "phase": "FAILED",
+                            "elapsedMs": int((monotonic() - started) * 1000),
+                            "stopReason": "WORKER_EXITED",
+                        },
+                        error={
+                            "code": "WORKER_EXITED",
+                            "message": "求解工作行程異常終止",
+                            "details": [{"exitCode": exit_code}],
+                        },
+                    )
+                except (Conflict, NotFound):
+                    pass
+        finally:
+            with self._active_lock:
+                self._active_process = None
+            try:
+                event_queue.cancel_join_thread()
+                event_queue.close()
+            except Exception:
+                pass
+
+    def _record_validation_failure(self, scope: str, run_id: str, started: float, exc: Exception) -> None:
+        details = (
+            [{"message": err} for err in exc.errors]
+            if isinstance(exc, SnapshotValidationError)
+            else [{"message": str(exc)}]
+        )
+        try:
+            self.repository.transition_run_state(
+                scope,
+                run_id,
+                expected_states=("RUNNING",),
+                new_state="FAILED",
+                outcome="INTERNAL_ERROR",
+                progress={
+                    "phase": "FAILED",
+                    "elapsedMs": int((monotonic() - started) * 1000),
+                    "objectiveStage": "VERIFYING",
+                    "stopReason": "VALIDATION_FAILED",
+                },
+                error={
+                    "code": "VALIDATION_FAILED",
+                    "message": "獨立驗證器拒絕此排班結果，已取消發布",
+                    "details": details,
+                },
+            )
+        except (Conflict, NotFound):
+            pass

@@ -553,6 +553,7 @@ def solve_legal_normal_month(
     candidate_rest_combinations: Sequence[Mapping[UUID, Sequence[date]]] | None = None,
     clock: Callable[[], float] = monotonic,
     deadline: float | None = None,
+    on_attempt: Callable[[int], None] | None = None,
 ) -> NormalMonthResult:
     """Solve legal normal-month feasibility across pre-rest combinations within a shared deadline."""
     if max_attempts <= 0:
@@ -619,6 +620,8 @@ def solve_legal_normal_month(
         if remaining <= 0:
             timed_out = True
             break
+        if on_attempt is not None:
+            on_attempt(attempt_idx + 1)
 
         last_input = attempt_input
         built = build_normal_month(attempt_input)

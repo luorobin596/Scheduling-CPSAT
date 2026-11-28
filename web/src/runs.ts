@@ -1,0 +1,177 @@
+export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED";
+
+export type SolveOutcome =
+  | "SOLVED"
+  | "NO_SOLUTION_FOUND"
+  | "INFEASIBLE"
+  | "INVALID_INPUT"
+  | "MODEL_ERROR"
+  | "INTERNAL_ERROR";
+
+export type MissingStaffItem = {
+  staffId: string;
+  employeeNumber: number | null;
+  name: string;
+};
+
+export type MissingConfirmationDetail = {
+  configurationId: string;
+  month: string;
+  missingStaffIds: string[];
+  missingStaff: MissingStaffItem[];
+};
+
+export type CreateRunAccepted = {
+  runId: string;
+  configurationId: string;
+  month: string;
+  jobState: JobState;
+  statusUrl: string;
+};
+
+export type SolverInfo = {
+  status?: string;
+  stopReason?: string | null;
+  proofScope?: string | null;
+  provenPrefix?: number;
+  saturdayPairProven?: boolean;
+  layers?: {layer: number; name: string; status: string; elapsedSeconds: number}[];
+};
+
+export type RunDiagnostic = {
+  code?: string;
+  ruleId?: string;
+  message?: string;
+  date?: string;
+  shiftId?: string;
+  roleId?: string;
+  staffId?: string;
+};
+
+export type RunError = {
+  code?: string;
+  message?: string;
+  details?: Record<string, unknown>[];
+};
+
+export type RunSummary = {
+  runId: string;
+  configurationId: string;
+  month: string;
+  mode: string;
+  seed: number;
+  budgetMs: number;
+  jobState: JobState;
+  outcome: SolveOutcome | null;
+  phase: string;
+  elapsedMs: number;
+  attemptNumber: number;
+  objectiveStage: string | null;
+  provenPrefixLength: number;
+  stopReason: string | null;
+  solverInfo: SolverInfo | null;
+  hasNormalCheckpoint: boolean;
+  hasFinalSolution: boolean;
+  resultId: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  statusUrl: string;
+};
+
+export type RunView = RunSummary & {
+  inputHash: string;
+  normalHash: string | null;
+  finalHash: string | null;
+  finalizedAt: string | null;
+  error: RunError | null;
+  diagnostics: RunDiagnostic[];
+  missingRequestsConfirmation: {
+    acceptMissingRequests: boolean;
+    confirmedMissingStaffIds: string[];
+    missingStaffIds: string[];
+  } | null;
+  solution: {
+    normal: unknown;
+    final: unknown;
+    validation: unknown;
+  } | null;
+  report: {
+    reportId: string;
+    templateVersion: string;
+    dataState: string;
+    htmlState: string;
+    pdfState: string;
+    htmlUrl: string;
+    pdfUrl: string;
+  } | null;
+};
+
+export function isTerminalJobState(state: JobState): boolean {
+  return state === "COMPLETED" || state === "FAILED" || state === "INTERRUPTED";
+}
+
+export function jobStateLabel(state: JobState): string {
+  switch (state) {
+    case "QUEUED":
+      return "排隊中（QUEUED）";
+    case "RUNNING":
+      return "計算中（RUNNING）";
+    case "COMPLETED":
+      return "已完成（COMPLETED）";
+    case "FAILED":
+      return "執行失敗（FAILED）";
+    case "INTERRUPTED":
+      return "服務中斷（INTERRUPTED）";
+  }
+}
+
+export function outcomeLabel(outcome: SolveOutcome | null, solverStatus?: string): string {
+  if (!outcome) return "尚未產生求解結果";
+  if (outcome === "SOLVED") {
+    if (solverStatus === "OPTIMAL") return "已證明最優（OPTIMAL）";
+    if (solverStatus === "FEASIBLE") return "合法可行解（FEASIBLE，未完全證明最優）";
+    return "已求得合法班表（SOLVED）";
+  }
+  switch (outcome) {
+    case "INFEASIBLE":
+      return "已證明無解（INFEASIBLE）";
+    case "NO_SOLUTION_FOUND":
+      return "限時內未取得解（NO_SOLUTION_FOUND）";
+    case "INVALID_INPUT":
+      return "輸入不合法（INVALID_INPUT）";
+    case "MODEL_ERROR":
+      return "模型錯誤（MODEL_ERROR）";
+    case "INTERNAL_ERROR":
+      return "系統內部錯誤（INTERNAL_ERROR）";
+  }
+}
+
+export function phaseLabel(phase: string): string {
+  switch (phase) {
+    case "QUEUED":
+      return "排隊等待（QUEUED）";
+    case "NORMAL":
+      return "正常班求解（NORMAL）";
+    case "EXTRA":
+      return "回補計算（EXTRA）";
+    case "VERIFYING":
+      return "獨立驗證中（VERIFYING）";
+    case "REPORTING":
+      return "報告處理中（REPORTING）";
+    case "COMPLETED":
+      return "已完成（COMPLETED）";
+    case "FAILED":
+      return "執行失敗（FAILED）";
+    case "INTERRUPTED":
+      return "服務中斷（INTERRUPTED）";
+    default:
+      return phase;
+  }
+}
+
+export function formatElapsedMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0 ms";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} 秒`;
+}
