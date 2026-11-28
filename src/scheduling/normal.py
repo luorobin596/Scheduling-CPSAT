@@ -17,32 +17,13 @@ from ortools.sat.python import cp_model
 
 from .calendar import Day, expand
 from .contracts import Configuration, Fixed, IndependentSlot
-from .domain import Assignment
+from .domain import Assignment, RoleClosureRecord, SubstitutionNeed
 from .policy import effective_policy
 from .rest import MonthInput, build_month_input
 from .validation import violations
 
 LegalStatus = Literal["FEASIBLE", "INFEASIBLE", "NO_SOLUTION_FOUND", "MODEL_INVALID"]
 AttemptStatus = Literal["FEASIBLE", "INFEASIBLE", "TIMEOUT", "MODEL_INVALID"]
-
-
-@dataclass(frozen=True)
-class RoleClosureRecord:
-    date: date
-    shift_id: UUID
-    role_id: UUID
-    original_staff_id: UUID
-    reason: Literal["FIXED_STAFF_UNAVAILABLE_NO_SUBSTITUTION"] = "FIXED_STAFF_UNAVAILABLE_NO_SUBSTITUTION"
-
-
-@dataclass(frozen=True)
-class SubstitutionNeed:
-    date: date
-    shift_id: UUID
-    role_id: UUID
-    original_staff_id: UUID
-    eligible_candidates: tuple[UUID, ...]
-    excluded_reasons: dict[UUID, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

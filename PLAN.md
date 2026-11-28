@@ -20,7 +20,7 @@
 | 1.2 | [產生合法正常班（已封存）](openspec/changes/archive/2026-11-27-solve-legal-normal-month/proposal.md) | 1.1 | 從月輸入得到符合硬條件的正常班或可定位的原因，獨立驗證器能抓出竄改指派。 |
 | 1.3 | [最佳化完整月份公平性（已封存）](openspec/changes/archive/2026-11-27-optimize-month-fairness/proposal.md) | 1.2 | 月模型給出十九順位及證明範圍；可窮舉案例能重現同一比較結果。 |
 | 1.4 | [完成回補與最終班表（已封存）](openspec/changes/archive/2026-11-27-apply-month-backfill/proposal.md) | 1.3 | 雙節優先且逐次更新工時，能逐筆對回正常快照及未補休假。 |
-| 2.1 | [保存工作與結果版本](openspec/changes/persist-run-versions/proposal.md) | 1.4 | 同月兩版在 SQLite 重啟後仍可還原，中斷交易不產生半份結果。 |
+| 2.1 | [保存工作與結果版本（已封存）](openspec/changes/archive/2026-11-28-persist-run-versions/proposal.md) | 1.4 | 同月兩版在 SQLite 重啟後仍可還原，中斷交易不產生半份結果。 |
 | 2.2 | [保存報告與寄送關聯](openspec/changes/persist-report-deliveries/proposal.md) | 2.1 | 用預製報告及附件驗證版本歸屬、狀態與跨工作空間拒絕。 |
 | 3.1 | [提交月份設定](openspec/changes/submit-month-settings/proposal.md) | 階段 2 完成 | 瀏覽器一次保存、讀回排休與模式，衝突可定位；營業、人力、人員與固定班沿用既有回歸。 |
 | 3.2 | [執行已保存月份](openspec/changes/execute-saved-month/proposal.md) | 3.1、2.1 | 缺漏名單綁定版本，確認後建立單一工作，可查進度、停止原因及中斷狀態。 |
@@ -29,6 +29,6 @@
 | 5.1 | [寄送指定報告](openspec/changes/deliver-selected-report/proposal.md) | 4.2、2.2 | 受控郵件替身收到選定版的表格與附件，重試與結果不明可分辨。 |
 | 5.2 | [驗收本機診所流程](openspec/changes/accept-local-clinic-flow/proposal.md) | 5.1 與前述切片、[核准診所資料](docs/clinic-profile.md) | 人工資料驗證故障復原；實際月份從設定到班表及附件有逐項驗收證據。 |
 
-**目前先做階段 1。** 已完成環境與有限候選驗證（T01、T01N、T01B、T02–03），設定保存與部分頁面（T04–09）可在後續階段直接回歸。T10–15 的部分測試保留為起點；完整月模型、十九順位與回補仍需合併驗收。跨階段切片按上表分工，在各 change 的任務下記錄證據並保留 T 編號。
+**目前進行階段 2。** 階段 1（1.1–1.4）與 2.1（T18 儲存部分）已完成驗收並封存；下一步為 2.2（T20–23 的報告、PDF 與寄送儲存關聯）。跨階段切片按上表分工，在各 change 的任務下記錄證據並保留 T 編號。
 
 **第一版之後。** 跨月延續排第二版。多診所網站、帳號與訪客、公開 HTTPS 及 Docker 依本機驗收後的網站里程碑處理；儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)

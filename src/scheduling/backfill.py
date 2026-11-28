@@ -14,129 +14,35 @@ from typing import Any, Literal
 from uuid import UUID
 
 from .contracts import Configuration, IndependentSlot
-from .domain import Assignment, Metrics
+from .domain import (
+    Assignment,
+    AssignmentSource,
+    AssignmentStage,
+    BackfillStep,
+    BackfillTier,
+    FinalSnapshot,
+    Metrics,
+    NormalSnapshot,
+    PreRestDayStatus,
+    PreRestTrace,
+    RemainingShortfall,
+    RoleClosureRecord,
+    StageStaffSummary,
+    SubstitutionNeed,
+    TracedAssignment,
+    WeeklyTargets,
+)
 from .normal import (
     InfeasibilityDiagnostic,
     PreRestAttempt,
-    RoleClosureRecord,
-    SubstitutionNeed,
 )
 from .rest import MonthInput
 from .scoring import (
-    WeeklyTargets,
     compute_weekly_targets,
     extract_month_metrics,
     score as independent_score,
 )
 from .validation import final_violations, violations
-
-AssignmentSource = Literal[
-    "PERSONAL_REQUIRED",
-    "FIXED",
-    "SUBSTITUTE",
-    "NORMAL_SYSTEM",
-    "EXTRA_BACKFILL",
-]
-AssignmentStage = Literal["NORMAL", "FINAL_EXTRA"]
-PreRestDayStatus = Literal["UNFILLED", "PARTIALLY_FILLED", "FULLY_FILLED"]
-BackfillTier = Literal["DOUBLE", "SINGLE"]
-
-
-@dataclass(frozen=True)
-class TracedAssignment:
-    staff_id: UUID
-    date: date
-    shift_id: UUID
-    role_id: UUID
-    stage: AssignmentStage
-    source: AssignmentSource
-    pre_rest_date: date | None = None
-    backfill_round: int | None = None
-
-
-@dataclass(frozen=True)
-class PreRestTrace:
-    staff_id: UUID
-    date: date
-    status: PreRestDayStatus
-    filled_shifts: tuple[Assignment, ...]
-    source: Literal["SYSTEM_PRE_REST"] = "SYSTEM_PRE_REST"
-
-
-@dataclass(frozen=True)
-class RemainingShortfall:
-    date: date
-    weekday: int
-    shift_id: UUID
-    role_id: UUID | None
-    counting_mode: Literal["INDEPENDENT", "SHARED"]
-    target_count: int
-    assigned_count: int
-    shortfall: int
-    closed_roles: tuple[UUID, ...] = ()
-
-
-@dataclass(frozen=True)
-class StageStaffSummary:
-    staff_id: UUID
-    capacity_minutes: int
-    normal_minutes: int
-    backfill_minutes: int
-    final_minutes: int
-    normal_ratio: Fraction | None
-    normal_singles: int
-    final_singles: int
-    normal_saturday_shifts: int
-    final_saturday_shifts: int
-    normal_saturday_pairs: int
-    final_saturday_pairs: int
-
-
-@dataclass(frozen=True)
-class BackfillStep:
-    round_index: int
-    staff_id: UUID
-    date: date
-    assignments: tuple[Assignment, ...]
-    current_minutes_before: int
-    added_minutes: int
-    current_minutes_after: int
-    tier: BackfillTier
-
-
-@dataclass(frozen=True)
-class NormalSnapshot:
-    actual_assignments: tuple[Assignment, ...]
-    virtual_assignments: tuple[Assignment, ...]
-    traced_assignments: tuple[TracedAssignment, ...]
-    weekly_targets: WeeklyTargets
-    metrics: Metrics
-    score: tuple[int | Fraction, ...]
-    proven_prefix: int
-    saturday_pair_count: int
-    saturday_pair_proven: bool
-    role_closures: tuple[RoleClosureRecord, ...]
-    substitution_needs: tuple[SubstitutionNeed, ...]
-
-
-@dataclass(frozen=True)
-class FinalSnapshot:
-    assignments: tuple[Assignment, ...]
-    backfill_assignments: tuple[Assignment, ...]
-    traced_assignments: tuple[TracedAssignment, ...]
-    backfill_steps: tuple[BackfillStep, ...]
-    pre_rest_traces: tuple[PreRestTrace, ...]
-    remaining_shortfalls: tuple[RemainingShortfall, ...]
-    staff_summaries: tuple[StageStaffSummary, ...]
-    final_saturday_pair_count: int
-
-    @property
-    def normal_singles_by_staff(self) -> Mapping[UUID, int]:
-        return {s.staff_id: s.normal_singles for s in self.staff_summaries}
-
-    @property
-    def final_singles_by_staff(self) -> Mapping[UUID, int]:
-        return {s.staff_id: s.final_singles for s in self.staff_summaries}
 
 
 @dataclass(frozen=True)

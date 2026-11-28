@@ -98,7 +98,7 @@ def test_workspace_restrict_prevents_deleting_referenced_workspace(tmp_path, art
         db.execute("PRAGMA foreign_keys=ON")
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("DELETE FROM workspaces WHERE id=?", (scope,))
-        assert db.execute("SELECT version FROM schema_migrations").fetchall() == [(1,)]
+        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [(1,), (2,)]
 
 
 def test_http_structured_domain_error_locates_fixed_assignment(tmp_path, artificial):

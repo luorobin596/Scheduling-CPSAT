@@ -27,6 +27,7 @@ from .normal import (
 )
 from .rest import MonthInput
 from .scoring import (
+    OBJECTIVE_NAMES as LAYER_NAMES,
     WeeklyTargets,
     compute_weekly_targets,
     extract_month_metrics,
@@ -34,28 +35,6 @@ from .scoring import (
     score as independent_score,
 )
 from .validation import violations
-
-LAYER_NAMES: tuple[str, ...] = (
-    "monthly_singles_spread",
-    "monthly_singles_dispersion",
-    "normal_ratio_spread",
-    "normal_ratio_dispersion",
-    "weekly_singles_max",
-    "weekly_singles_squares",
-    "late_deficit_sum",
-    "late_deficit_squares",
-    "ac_deficit_sum",
-    "ac_deficit_squares",
-    "ac_weekly_spread_max",
-    "ac_weekly_spread_sum",
-    "ac_weekly_dispersion_sum",
-    "early_deficit_sum",
-    "early_deficit_squares",
-    "other_weekly_spread_max",
-    "other_weekly_spread_sum",
-    "other_weekly_dispersion_sum",
-    "monthly_singles_total",
-)
 
 OptimizationStatus = Literal[
     "OPTIMAL",

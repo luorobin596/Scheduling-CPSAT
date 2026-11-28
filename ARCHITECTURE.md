@@ -57,8 +57,8 @@ flowchart TB
 
 ### 現有的執行與資料邊界
 
-- **設定讀寫。** FastAPI 提供建置後的網頁，瀏覽器從 `/settings` 操作，以 `GET /api/configuration` 讀取月份設定，以 `PUT /api/configuration` 保存。保存時展開日曆、檢查排休衝突，再由後端選定工作空間。SQLite 在同一筆交易保存設定版本、更新當月指標並記錄重試識別碼。預設資料庫為 `data/scheduling.sqlite3`，目錄可由 `SCHEDULING_DATA_DIR` 指定。[API 入口](src/scheduling/api.py) · [保存交易](src/scheduling/repository.py) · [現行資料表](src/scheduling/schema.sql)
-- **求解、回補與獨立驗證。** 階段 1 後端計算已可從純後端輸入展開完整月份與條件式虛擬週、求得合法正常班並依十九順位與週六配對最佳化，再凍結正常快照並執行雙層動態回補，最後由零 CP-SAT 依賴的獨立檢核器重算兩階段硬條件、工時、單節、週六與剩餘缺額。接下來階段 2–4 將把這份記憶體內的正常／最終快照接上 SQLite 版本保存、執行 API 與班表／報告頁面。[硬條件案例](tests/test_hard_constraints.py) · [整月最佳化](tests/test_month_optimization.py) · [動態回補與兩階段驗收](tests/test_extra_shifts.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
+- **設定與工作版本讀寫。** FastAPI 提供建置後的網頁，瀏覽器從 `/settings` 操作，以 `GET /api/configuration` 讀取月份設定，以 `PUT /api/configuration` 保存。保存時展開日曆、檢查排休衝突，再由後端選定工作空間。SQLite 透過版本化 migration（v1 設定與員工編號、v2 `runs` 與 `run_results`）在短交易內保存設定版本、不可變工作輸入、冪等紀錄、已驗證正常檢查點，以及與完成狀態同交易發布的最終班表，並嚴格維持 `domain`／`storage` 零 OR-Tools 依賴邊界。預設資料庫為 `data/scheduling.sqlite3`，目錄可由 `SCHEDULING_DATA_DIR` 指定。[API 入口](src/scheduling/api.py) · [保存交易](src/scheduling/repository.py) · [快照序列化與獨立驗證](src/scheduling/snapshots.py) · [資料表 v1](src/scheduling/schema.sql) · [資料表 v2](src/scheduling/schema_v2.sql) · [工作版本測試](tests/test_run_versions.py)
+- **求解、回補與獨立驗證。** 階段 1 後端計算已可從純後端輸入展開完整月份與條件式虛擬週、求得合法正常班並依十九順位與週六配對最佳化，再凍結正常快照並執行雙層動態回補，最後由零 CP-SAT 依賴的獨立檢核器重算兩階段硬條件、工時、單節、週六與剩餘缺額。接下來階段 2.2 與階段 3–4 將補上報告／寄送持久化、執行 API 與班表／報告頁面。[硬條件案例](tests/test_hard_constraints.py) · [整月最佳化](tests/test_month_optimization.py) · [動態回補與兩階段驗收](tests/test_extra_shifts.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
 
 ### 規劃中的執行與資料邊界
 
@@ -85,7 +85,7 @@ Scheduling-CPSAT/
 ├── src/scheduling/
 │   ├── api.py               HTTP 與前端靜態檔入口
 │   ├── contracts.py         設定資料與輸入檢核
-│   ├── domain.py            指派與計分資料型別
+│   ├── domain.py            純資料指派、計分、正常／最終快照與追蹤型別（零內部依賴）
 │   ├── policy.py            有效政策與呈現預設
 │   ├── calendar.py          月曆、固定班與排休展開
 │   ├── rest.py              個人容量與預排休
@@ -95,8 +95,10 @@ Scheduling-CPSAT/
 │   ├── exact_ratio.py       精確比例的整數編碼
 │   ├── scoring.py           週目標推導、月指標抽取與十九分量獨立評分
 │   ├── validation.py        正常與回補兩階段指派之獨立硬條件與指標檢核
-│   ├── repository.py        工作空間與設定交易
-│   └── schema.sql           現行 SQLite 結構
+│   ├── snapshots.py         不可變輸入快照、兩輪快照無損序列化與純 Python 獨立驗證
+│   ├── repository.py        工作空間、設定、工作與結果版本的 SQLite 短交易儲存
+│   ├── schema.sql           SQLite 結構 migration v1（工作空間、設定、員工與冪等）
+│   └── schema_v2.sql        SQLite 結構 migration v2（runs 與 run_results）
 ├── web/
 │   ├── src/                 React 入口、設定元件與 API 存取
 │   ├── index.html           Vite 頁面入口
