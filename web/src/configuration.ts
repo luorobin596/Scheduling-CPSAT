@@ -208,6 +208,38 @@ export function inferShiftSlotRoles(mapping: PatternMapping, shifts: Shift[]): S
       }
     }
   }
+  const twoShiftPairs = [...mapping.early, ...mapping.late, ...mapping.other].filter(
+    p => p.length === 2 && p.every(id => valid.has(id)),
+  );
+  if (!roles.B) {
+    for (const pair of twoShiftPairs) {
+      if (roles.A && pair.includes(roles.A)) {
+        const candidate = pair.find(id => id !== roles.A && id !== roles.C);
+        if (candidate) {
+          roles.B = candidate;
+          break;
+        }
+      }
+      if (roles.C && pair.includes(roles.C)) {
+        const candidate = pair.find(id => id !== roles.C && id !== roles.A);
+        if (candidate) {
+          roles.B = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (!roles.A) {
+    for (const pair of mapping.early.filter(p => p.length === 2 && p.every(id => valid.has(id)))) {
+      if (roles.B && pair.includes(roles.B)) {
+        const candidate = pair.find(id => id !== roles.B && id !== roles.C);
+        if (candidate) {
+          roles.A = candidate;
+          break;
+        }
+      }
+    }
+  }
   return roles;
 }
 
@@ -436,16 +468,42 @@ export function validateDraft(config: Configuration): FormattedError[] {
       errors.push({ sectionId: "section-mode", sectionLabel: "排班模式與週目標", message: `${label}須為非負整數` });
     }
   }
+  const closedSet = new Set(config.period.closedDates);
+  for (const req of config.requests) {
+    const staffName = config.staff.find(s => s.staffId === req.staffId)?.name ?? req.staffId;
+    for (const day of req.days) {
+      if (day.date.slice(0, 7) !== config.period.month || closedSet.has(day.date)) {
+        errors.push({
+          sectionId: "section-requests",
+          sectionLabel: "每月排休",
+          message: `員工：${staffName}、日期：${day.date} — 排休日期超出月份或為特殊休診日`,
+        });
+        continue;
+      }
+      if (day.kind === "PARTIAL_OFF") {
+        const weekday = new Date(`${day.date}T12:00:00Z`).getUTCDay();
+        const open = config.calendar.weeklyOpen.find(w => w.weekday === weekday)?.shiftIds ?? [];
+        if (day.offShiftIds.length === 0 || day.offShiftIds.length >= open.length) {
+          errors.push({
+            sectionId: "section-requests",
+            sectionLabel: "每月排休",
+            message: `員工：${staffName}、日期：${day.date} — 部分排休須選取當日營業班別的真子集`,
+          });
+        }
+      }
+    }
+  }
   return errors;
 }
 
 function sectionForPath(path: string): { id: string; label: string } {
-  if (path.includes("fixedAssignments")) return { id: "section-fixed", label: "每週固定班" };
-  if (path.includes("staff")) return { id: "section-staff", label: "員工與固定班" };
-  if (path.includes("roles") || path.includes("coverage")) return { id: "section-roles", label: "職務與需求" };
-  if (path.includes("roleBindings")) return { id: "section-bindings", label: "職務用途" };
-  if (path.includes("requests") || path.includes("period")) return { id: "section-requests", label: "每月排休" };
-  if (path.includes("comfortPolicy") || path.includes("mode")) return { id: "section-mode", label: "排班模式與週目標" };
+  const top = path.replace(/^body\./, "").replace(/^configuration\./, "").split(".")[0];
+  if (top === "fixedAssignments") return { id: "section-fixed", label: "每週固定班" };
+  if (top === "staff") return { id: "section-staff", label: "員工與固定班" };
+  if (top === "roles" || top === "coverage") return { id: "section-roles", label: "職務與需求" };
+  if (top === "roleBindings") return { id: "section-bindings", label: "職務用途" };
+  if (top === "requests" || top === "period") return { id: "section-requests", label: "每月排休" };
+  if (top === "comfortPolicy" || top === "mode") return { id: "section-mode", label: "排班模式與週目標" };
   return { id: "section-business", label: "營業設定" };
 }
 

@@ -7,6 +7,7 @@ import {ModeSettings} from "./ModeSettings";
 import {
   formatApiErrors,
   validateDraft,
+  type ApiErrorDetail,
   type Configuration,
   type EffectivePolicy,
   type FormattedError,
@@ -16,6 +17,15 @@ type Saved = {
   configurationId: string | null;
   configuration: Configuration;
   effectivePolicy: EffectivePolicy | null;
+};
+
+type ApiResponse = {
+  data?: Saved;
+  error?: {
+    code?: string;
+    message?: string;
+    details?: ApiErrorDetail[];
+  };
 };
 
 const SECTIONS = [
@@ -30,12 +40,17 @@ const SECTIONS = [
 
 export function Settings() {
   const [month, setMonth] = useState(new URLSearchParams(location.search).get("month") ?? "");
+  const [reloadToken, setReloadToken] = useState(0);
   const [saved, setSaved] = useState<Saved | null>(null);
   const [draft, setDraft] = useState<Configuration | null>(null);
   const [status, setStatus] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const [errors, setErrors] = useState<FormattedError[]>([]);
+  const [conflictDetected, setConflictDetected] = useState(false);
   const [busy, setBusy] = useState(false);
   const requestKey = useRef("");
+  const loadedMonthRef = useRef("");
+  const errorSummaryRef = useRef<HTMLDivElement>(null);
   const dirty = draft !== saved?.configuration && draft !== null;
 
   useEffect(() => {
@@ -48,30 +63,53 @@ export function Settings() {
 
   useEffect(() => {
     const abort = new AbortController();
-    setSaved(null);
-    setDraft(null);
-    setErrors([]);
-    if (month) {
-      fetch("/api/configuration?month=" + encodeURIComponent(month), {signal: abort.signal})
-        .then(async response => {
-          if (!response.ok) throw Error("讀取設定失敗");
-          const {data} = await response.json();
-          if (!abort.signal.aborted) {
-            setSaved(data);
-            setDraft(data.configuration);
-          }
-        })
-        .catch(error => {
-          if (!abort.signal.aborted) setStatus(error.message);
-        });
+    const switchingMonth = loadedMonthRef.current !== month;
+    if (switchingMonth) {
+      setSaved(null);
+      setDraft(null);
+      setErrors([]);
+      setConflictDetected(false);
     }
+    setLoadFailed(false);
+    requestKey.current = "";
+    if (!month) {
+      loadedMonthRef.current = "";
+      return () => abort.abort();
+    }
+    fetch("/api/configuration?month=" + encodeURIComponent(month), {signal: abort.signal})
+      .then(async response => {
+        if (!response.ok) throw Error("讀取設定失敗");
+        const body = (await response.json()) as ApiResponse;
+        if (!body?.data) throw Error("讀取設定失敗");
+        if (!abort.signal.aborted) {
+          loadedMonthRef.current = month;
+          setSaved(body.data);
+          setDraft(body.data.configuration);
+          setErrors([]);
+          setConflictDetected(false);
+          setLoadFailed(false);
+        }
+      })
+      .catch(error => {
+        if (!abort.signal.aborted) {
+          setLoadFailed(true);
+          setStatus(error instanceof Error && error.message === "讀取設定失敗" ? "讀取設定失敗" : "讀取設定失敗，請重試");
+        }
+      });
     return () => abort.abort();
-  }, [month]);
+  }, [month, reloadToken]);
+
+  useEffect(() => {
+    if (errors.length > 0) {
+      errorSummaryRef.current?.focus();
+    }
+  }, [errors]);
 
   function edit(next: Configuration) {
     requestKey.current = "";
     setStatus("有未儲存的變更");
     setErrors([]);
+    setConflictDetected(false);
     setDraft(next);
   }
 
@@ -85,6 +123,7 @@ export function Settings() {
     }
     setBusy(true);
     setErrors([]);
+    setConflictDetected(false);
     requestKey.current ||= crypto.randomUUID();
     try {
       const response = await fetch("/api/configuration", {
@@ -92,20 +131,33 @@ export function Settings() {
         headers: {"Content-Type": "application/json", "Idempotency-Key": requestKey.current},
         body: JSON.stringify({baseConfigurationId: saved.configurationId, configuration: draft}),
       });
-      const result = await response.json();
-      if (!response.ok) {
-        const formatted = formatApiErrors(draft, result.error.message, result.error.details ?? []);
+      let result: ApiResponse | null = null;
+      try {
+        result = (await response.json()) as ApiResponse;
+      } catch {
+        result = null;
+      }
+      if (!response.ok || !result?.data) {
+        const code = result?.error?.code;
+        if (response.status === 409 && code === "IDEMPOTENCY_CONFLICT") {
+          requestKey.current = "";
+        }
+        setConflictDetected(response.status === 409 && code === "CONFIGURATION_CONFLICT");
+        const fallback = result?.error?.message ?? "儲存失敗，請重試";
+        const details = Array.isArray(result?.error?.details) ? result.error.details : [];
+        const formatted = formatApiErrors(draft, fallback, details);
         setErrors(formatted);
-        setStatus([result.error.message, ...formatted.map(e => e.message)].join(" · "));
+        setStatus(details.length > 0 ? [fallback, ...formatted.map(e => e.message)].join(" · ") : fallback);
         return;
       }
       setSaved(result.data);
       setDraft(result.data.configuration);
       requestKey.current = "";
       setErrors([]);
+      setConflictDetected(false);
       setStatus("已儲存全部設定");
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : "儲存失敗，請重試";
+    } catch {
+      const msg = "儲存失敗，請重試";
       setStatus(msg);
       setErrors([{sectionId: "section-business", sectionLabel: "排班設定", message: msg}]);
     } finally {
@@ -114,6 +166,7 @@ export function Settings() {
   }
 
   const policy = saved?.effectivePolicy;
+  const formKey = `${month}-${reloadToken}`;
 
   return (
     <>
@@ -127,14 +180,30 @@ export function Settings() {
           onChange={event => {
             if (dirty && !confirm("放棄未儲存的設定並切換月份？")) return;
             const next = event.target.value;
-            history.replaceState(null, "", "/settings" + (next ? "?month=" + next : ""));
+            history.replaceState(null, "", "/settings" + (next ? "?month=" + encodeURIComponent(next) : ""));
             setMonth(next);
             setStatus("");
             setErrors([]);
+            setConflictDetected(false);
             requestKey.current = "";
           }}
         />
       </label>
+      {saved && <p>目前設定版本：{saved.configurationId ?? "尚未儲存"}</p>}
+      {month && loadFailed && !draft && (
+        <p role="alert">
+          無法載入此月份設定。{" "}
+          <button
+            type="button"
+            onClick={() => {
+              setStatus("");
+              setReloadToken(t => t + 1);
+            }}
+          >
+            重新載入
+          </button>
+        </p>
+      )}
       {draft && (
         <>
           <nav className="section-nav" aria-label="設定段落">
@@ -145,7 +214,13 @@ export function Settings() {
             ))}
           </nav>
           {errors.length > 0 && (
-            <div className="error-summary" role="alert" aria-label="設定錯誤摘要">
+            <div
+              ref={errorSummaryRef}
+              tabIndex={-1}
+              className="error-summary"
+              role="alert"
+              aria-label="設定錯誤摘要"
+            >
               <strong>請修正以下設定問題：</strong>
               <ul>
                 {errors.map((err, i) => (
@@ -155,11 +230,25 @@ export function Settings() {
                   </li>
                 ))}
               </ul>
+              {conflictDetected && (
+                <p>
+                  此月份已有較新的已儲存版本；您的草稿已保留，可檢視後再決定是否載入最新版。{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatus("");
+                      setReloadToken(t => t + 1);
+                    }}
+                  >
+                    重新載入最新版
+                  </button>
+                </p>
+              )}
             </div>
           )}
           <fieldset disabled={busy}>
             <legend>排班設定</legend>
-            <BusinessSettings key={month} config={draft} change={edit} />
+            <BusinessSettings key={formKey} config={draft} change={edit} />
             <RoleSettings config={draft} change={edit} />
             <StaffSettings config={draft} change={edit} />
             <section id="section-bindings" aria-label="職務用途">
@@ -203,7 +292,7 @@ export function Settings() {
               </fieldset>
             </section>
             <div id="section-requests">
-              <MonthlyRequests key={month} config={draft} change={edit} />
+              <MonthlyRequests key={formKey} config={draft} change={edit} />
             </div>
             <div id="section-mode">
               <ModeSettings
