@@ -527,6 +527,7 @@ def _run_lexicographic_layers(
     deadline: float,
     stop_after_layer: int | None,
     clock: Callable[[], float],
+    on_layer_progress: Callable[[int, str, int], None] | None = None,
 ) -> tuple[int, list[LayerOutcome], bool]:
     model = encoded.built.model
     proven_prefix = 0
@@ -614,6 +615,8 @@ def _run_lexicographic_layers(
                     f"{incumbent.score[layer_idx - 1]}"
                 )
             proven_prefix += 1
+            if on_layer_progress is not None:
+                on_layer_progress(layer_idx, LAYER_NAMES[layer_idx - 1], proven_prefix)
             layer_outcomes.append(
                 LayerOutcome(
                     layer=layer_idx,
@@ -717,6 +720,7 @@ def optimize_normal_month(
     candidate_rest_combinations: Sequence[Mapping[UUID, Sequence[date]]] | None = None,
     stop_after_layer: int | None = None,
     clock: Callable[[], float] = monotonic,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> NormalMonthOptimizationResult:
     """Solve full-month normal schedule optimizing exact 19-component lexicographic fairness and Saturday pairing."""
     if (
@@ -732,6 +736,18 @@ def optimize_normal_month(
     start_time = clock()
     deadline = start_time + total_budget_seconds
 
+    def _emit_attempt(attempt_num: int) -> None:
+        if on_progress is not None:
+            on_progress(
+                {
+                    "phase": "NORMAL",
+                    "elapsedMs": int(max(0.0, clock() - start_time) * 1000),
+                    "attemptNumber": attempt_num,
+                    "objectiveStage": "FEASIBILITY",
+                    "provenPrefix": 0,
+                }
+            )
+
     legal = solve_legal_normal_month(
         config,
         policy=policy,
@@ -743,6 +759,7 @@ def optimize_normal_month(
         candidate_rest_combinations=candidate_rest_combinations,
         clock=clock,
         deadline=deadline,
+        on_attempt=_emit_attempt if on_progress is not None else None,
     )
     if legal.status != "FEASIBLE":
         scope = (
@@ -815,6 +832,19 @@ def optimize_normal_month(
     solver = cp_model.CpSolver()
     solver.parameters.num_search_workers = 1
     solver.parameters.random_seed = 20261118 ^ seed
+    attempt_count = len(legal.attempts)
+
+    def _emit_layer(layer_idx: int, layer_name: str, proven: int) -> None:
+        if on_progress is not None:
+            on_progress(
+                {
+                    "phase": "NORMAL",
+                    "elapsedMs": int(max(0.0, clock() - start_time) * 1000),
+                    "attemptNumber": attempt_count,
+                    "objectiveStage": f"LAYER_{layer_idx}_{layer_name}",
+                    "provenPrefix": proven,
+                }
+            )
 
     proven_prefix, layer_outcomes, stopped_by_budget = _run_lexicographic_layers(
         solver,
@@ -827,10 +857,21 @@ def optimize_normal_month(
         deadline=deadline,
         stop_after_layer=stop_after_layer,
         clock=clock,
+        on_layer_progress=_emit_layer if on_progress is not None else None,
     )
 
     saturday_pair_proven = False
     if proven_prefix == 19:
+        if on_progress is not None:
+            on_progress(
+                {
+                    "phase": "NORMAL",
+                    "elapsedMs": int(max(0.0, clock() - start_time) * 1000),
+                    "attemptNumber": attempt_count,
+                    "objectiveStage": "SATURDAY_PAIRING",
+                    "provenPrefix": proven_prefix,
+                }
+            )
         saturday_pair_proven, sat_stopped = _run_saturday_pairing(
             solver,
             encoded,

@@ -7,7 +7,8 @@ main {max-width: 72rem; margin: 2rem auto; padding: 0 1rem;}
 h1 {font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: .04em;}
 nav a {display: inline-block; padding: .6rem 1rem; background: white; border: 1px solid #aac2b8; border-radius: .5rem; color: #164b41; text-decoration: none;}
 .section-nav {display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; position: sticky; top: 0; background: #f6f8f5; padding: .5rem 0; z-index: 2;}
-a:focus-visible {outline: 3px solid #da9937; outline-offset: 3px;}
+[id^="section-"] {scroll-margin-top: 4rem;}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, .error-summary:focus, #section-requests:focus {outline: 3px solid #da9937; outline-offset: 3px;}
 fieldset {border: 1px solid #c5d2ca; border-radius: .5rem; margin: 1rem 0; padding: 1rem;}
 label {display: inline-flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin: .4rem .7rem .4rem 0;}
 input, select, button {font: inherit; border: 1px solid #879d94; border-radius: .3rem; padding: .45rem;}
@@ -22,3 +23,16 @@ th,td {padding: .5rem; border: 1px solid #c5d2ca; text-align: center; vertical-a
 .error-summary a {color: #7a1c1c; font-weight: 600;}
 [role="alert"] {color: #9b1c1c;}
 .policy-defaults {background: #eef3f0; border: 1px solid #c5d2ca; border-radius: .5rem; padding: .8rem 1rem; margin: 1rem 0;}
+.action-bar {display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 1rem 0;}
+.confirm-panel {background: #fff8e6; border: 2px solid #c78b1b; border-radius: .5rem; padding: 1rem 1.2rem; margin: 1rem 0; color: #5c3d00;}
+.confirm-panel:focus {outline: 3px solid #da9937; outline-offset: 3px;}
+.warning-banner {background: #fff8e6; border: 1px solid #d49b2a; border-radius: .5rem; padding: .75rem 1rem; margin: 1rem 0; color: #664300;}
+.recent-runs {background: white; border: 1px solid #c5d2ca; border-radius: .5rem; padding: .75rem 1rem; margin: 1rem 0;}
+.recent-runs h2 {margin: 0 0 .5rem; font-size: 1.05rem;}
+.run-card {background: white; border: 1px solid #c5d2ca; border-radius: .5rem; padding: 1rem 1.25rem; margin: 1rem 0;}
+.run-headline {font-size: 1.05rem; margin-top: 0;}
+.run-details {display: grid; grid-template-columns: max-content 1fr; gap: .45rem 1.25rem; margin: 1rem 0;}
+.run-details dt {font-weight: 600; color: #2d554d;}
+.run-details dd {margin: 0; word-break: break-all;}
+.confirm-note {background: #eef6f3; border: 1px solid #a9c7bc; border-radius: .4rem; padding: .6rem .9rem;}
+

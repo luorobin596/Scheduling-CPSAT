@@ -780,3 +780,130 @@ class Repository(ReportDeliveryMixin):
         page_size: int = 20,
     ) -> dict[str, Any]:
         return self.list_runs(scope, month, published_only=True, page=page, page_size=page_size)
+
+    def claim_run(self, scope: str, run_id: str | UUID) -> dict[str, Any] | None:
+        """Conditionally claim a specific QUEUED run for execution (atomic single-claim guard)."""
+        run_id_str = _canon_uuid(run_id)
+        now = datetime.now(UTC).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT progress_json FROM runs WHERE workspace_id=? AND id=? AND job_state='QUEUED'",
+                (scope, run_id_str),
+            ).fetchone()
+            if existing is None:
+                return None
+            merged = json.loads(existing["progress_json"])
+            merged.update({"phase": "NORMAL", "elapsedMs": merged.get("elapsedMs", 0)})
+            cursor = db.execute(
+                """UPDATE runs
+                SET job_state='RUNNING', started_at=COALESCE(started_at, ?), progress_json=?
+                WHERE workspace_id=? AND id=? AND job_state='QUEUED'""",
+                (now, encoded(merged), scope, run_id_str),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = self._fetch_run_joined(db, scope, run_id_str)
+            return _format_run_row(row, include_snapshots=True)
+
+    def claim_next_queued_run(self) -> tuple[str, dict[str, Any]] | None:
+        """Atomically claim the oldest QUEUED run across workspaces (FIFO by created_at, id)."""
+        now = datetime.now(UTC).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            candidate = db.execute(
+                """SELECT workspace_id, id, progress_json
+                FROM runs
+                WHERE job_state='QUEUED'
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1"""
+            ).fetchone()
+            if candidate is None:
+                return None
+            scope = candidate["workspace_id"]
+            run_id_str = candidate["id"]
+            merged = json.loads(candidate["progress_json"])
+            merged.update({"phase": "NORMAL", "elapsedMs": merged.get("elapsedMs", 0)})
+            cursor = db.execute(
+                """UPDATE runs
+                SET job_state='RUNNING', started_at=COALESCE(started_at, ?), progress_json=?
+                WHERE workspace_id=? AND id=? AND job_state='QUEUED'""",
+                (now, encoded(merged), scope, run_id_str),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = self._fetch_run_joined(db, scope, run_id_str)
+            return scope, _format_run_row(row, include_snapshots=True)
+
+    def update_run_progress(
+        self,
+        scope: str,
+        run_id: str | UUID,
+        *,
+        progress: Mapping[str, Any],
+    ) -> bool:
+        """Update progress_json in a short transaction only while the run is RUNNING."""
+        run_id_str = _canon_uuid(run_id)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT progress_json FROM runs WHERE workspace_id=? AND id=? AND job_state='RUNNING'",
+                (scope, run_id_str),
+            ).fetchone()
+            if existing is None:
+                return False
+            merged = json.loads(existing["progress_json"])
+            merged.update(dict(progress))
+            cursor = db.execute(
+                """UPDATE runs
+                SET progress_json=?
+                WHERE workspace_id=? AND id=? AND job_state='RUNNING'""",
+                (encoded(merged), scope, run_id_str),
+            )
+            return cursor.rowcount == 1
+
+    def recover_runs_on_startup(self) -> dict[str, Any]:
+        """Mark stale RUNNING runs as INTERRUPTED (preserving checkpoints) and return QUEUED runs to resume."""
+        now = datetime.now(UTC).isoformat()
+        interrupted_error = {
+            "code": "RUN_INTERRUPTED",
+            "message": "服務重啟，排班工作已中斷",
+            "details": [],
+        }
+        interrupted_ids: list[str] = []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stale_rows = db.execute(
+                "SELECT workspace_id, id, progress_json FROM runs WHERE job_state='RUNNING' ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            for row in stale_rows:
+                merged = json.loads(row["progress_json"])
+                merged["phase"] = "INTERRUPTED"
+                merged["stopReason"] = "SERVER_RESTARTED"
+                cursor = db.execute(
+                    """UPDATE runs
+                    SET job_state='INTERRUPTED',
+                        outcome=NULL,
+                        progress_json=?,
+                        finished_at=?,
+                        error_json=?
+                    WHERE workspace_id=? AND id=? AND job_state='RUNNING'""",
+                    (
+                        encoded(merged),
+                        now,
+                        encoded(interrupted_error),
+                        row["workspace_id"],
+                        row["id"],
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    interrupted_ids.append(row["id"])
+
+            queued_rows = db.execute(
+                """SELECT workspace_id, id
+                FROM runs
+                WHERE job_state='QUEUED'
+                ORDER BY created_at ASC, id ASC"""
+            ).fetchall()
+            queued_runs = [{"workspaceId": r["workspace_id"], "runId": r["id"]} for r in queued_rows]
+        return {"interruptedRunIds": interrupted_ids, "queuedRuns": queued_runs}

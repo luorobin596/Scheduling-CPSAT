@@ -1,10 +1,13 @@
+import os
 from pathlib import Path
 import socket
-from threading import Thread
+import subprocess
+import sys
 from time import monotonic, sleep
+from urllib.error import URLError
+from urllib.request import urlopen
 
 import pytest
-import uvicorn
 
 
 def _ensure_fresh_dist():
@@ -19,38 +22,76 @@ def _ensure_fresh_dist():
         raise RuntimeError("web/dist is older than web/src; run 'npm --prefix web run build' before browser tests")
 
 
+def _reserve_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 @pytest.fixture(scope="session")
 def live_url(tmp_path_factory):
     _ensure_fresh_dist()
-    from scheduling.api import create_app
-
-    app = create_app(tmp_path_factory.mktemp("local") / "clinic.db")
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        sock.listen()
-        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
-        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-        thread.start()
+    root = Path(__file__).resolve().parents[2]
+    data_dir = tmp_path_factory.mktemp("local")
+    port = _reserve_port()
+    url = f"http://127.0.0.1:{port}"
+    env = {
+        **os.environ,
+        "SCHEDULING_DATA_DIR": str(data_dir),
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "scheduling.api:app",
+            "--app-dir",
+            str(root / "src"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "error",
+        ],
+        cwd=str(root),
+        env=env,
+    )
+    try:
+        deadline = monotonic() + 15
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Local API exited prematurely with code {proc.returncode}")
+            try:
+                with urlopen(f"{url}/api/configuration?month=2026-11", timeout=1) as resp:
+                    if resp.status == 200:
+                        break
+            except (URLError, OSError):
+                pass
+            if monotonic() > deadline:
+                raise RuntimeError("Local API did not start in time")
+            sleep(0.05)
+        yield url
+    finally:
+        proc.terminate()
         try:
-            deadline = monotonic() + 10
-            while not server.started:
-                if monotonic() > deadline or not thread.is_alive():
-                    raise RuntimeError("Local API did not start")
-                sleep(0.01)
-            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
-        finally:
-            server.should_exit = True
-            thread.join(timeout=5)
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
-@pytest.fixture
-def page():
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as driver:
-        browser = driver.chromium.launch(channel="chrome")
-        try:
-            yield browser.new_page()
-        finally:
-            browser.close()
+@pytest.fixture(scope="session")
+def browser_type_launch_args(browser_type_launch_args):
+    launch_args = {
+        **browser_type_launch_args,
+        "channel": "chrome",
+        "args": [
+            *browser_type_launch_args.get("args", []),
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ],
+    }
+    if sys.platform == "linux":
+        launch_args["chromium_sandbox"] = False
+    return launch_args

@@ -250,6 +250,57 @@ def _compute_remaining_shortfalls(
     return tuple(shortfalls)
 
 
+def freeze_normal_snapshot(
+    month_input: MonthInput,
+    actual_assignments: Sequence[Assignment],
+    virtual_assignments: Sequence[Assignment] = (),
+    *,
+    weekly_targets: WeeklyTargets | None = None,
+    role_closures: Sequence[RoleClosureRecord] | None = None,
+    substitution_needs: Sequence[SubstitutionNeed] = (),
+    proven_prefix: int = 0,
+    saturday_pair_proven: bool = False,
+) -> NormalSnapshot:
+    """Validate and freeze an immutable Round-1 NormalSnapshot before any backfill mutates working counters."""
+    config = month_input.config
+    max_shifts = month_input.policy["dailyRules"]["maxShifts"]
+    rests_map = {sid: plan.rest_dates for sid, plan in month_input.rest_plans.items()}
+
+    normal_actual = tuple(sorted(actual_assignments, key=_sort_key))
+    normal_virtual = tuple(sorted(virtual_assignments, key=_sort_key))
+    normal_errors = violations(
+        config,
+        month_input.in_month_days,
+        rests_map,
+        normal_actual,
+        virtual_assignments=normal_virtual,
+        max_shifts=max_shifts,
+    )
+    if normal_errors:
+        raise ValueError(f"Cannot freeze invalid normal snapshot: {normal_errors}")
+
+    wt = weekly_targets if weekly_targets is not None else compute_weekly_targets(month_input)
+    normal_metrics, normal_sat_pairs = extract_month_metrics(
+        month_input, normal_actual, normal_virtual, weekly_targets=wt
+    )
+    normal_score = independent_score(normal_metrics)
+    normal_traced = _trace_normal_assignments(month_input, normal_actual)
+    resolved_closures = _derive_role_closures(month_input) if role_closures is None else tuple(role_closures)
+    return NormalSnapshot(
+        actual_assignments=normal_actual,
+        virtual_assignments=normal_virtual,
+        traced_assignments=normal_traced,
+        weekly_targets=wt,
+        metrics=normal_metrics,
+        score=normal_score,
+        proven_prefix=proven_prefix,
+        saturday_pair_count=normal_sat_pairs,
+        saturday_pair_proven=saturday_pair_proven,
+        role_closures=resolved_closures,
+        substitution_needs=tuple(substitution_needs),
+    )
+
+
 def backfill_normal_snapshot(
     month_input: MonthInput,
     actual_assignments: Sequence[Assignment],
@@ -267,40 +318,22 @@ def backfill_normal_snapshot(
     max_shifts = month_input.policy["dailyRules"]["maxShifts"]
     rests_map = {sid: plan.rest_dates for sid, plan in month_input.rest_plans.items()}
 
-    normal_actual = tuple(sorted(actual_assignments, key=_sort_key))
-    normal_virtual = tuple(sorted(virtual_assignments, key=_sort_key))
-    normal_errors = violations(
-        config,
-        month_input.in_month_days,
-        rests_map,
-        normal_actual,
-        virtual_assignments=normal_virtual,
-        max_shifts=max_shifts,
-    )
-    if normal_errors:
-        raise ValueError(f"Cannot backfill invalid normal snapshot: {normal_errors}")
-
     # Freeze normal snapshot before any backfill mutates working counters (CPF-REQ-024).
-    wt = weekly_targets if weekly_targets is not None else compute_weekly_targets(month_input)
-    normal_metrics, normal_sat_pairs = extract_month_metrics(
-        month_input, normal_actual, normal_virtual, weekly_targets=wt
-    )
-    normal_score = independent_score(normal_metrics)
-    normal_traced = _trace_normal_assignments(month_input, normal_actual)
-    resolved_closures = _derive_role_closures(month_input) if role_closures is None else tuple(role_closures)
-    normal_snapshot = NormalSnapshot(
-        actual_assignments=normal_actual,
-        virtual_assignments=normal_virtual,
-        traced_assignments=normal_traced,
-        weekly_targets=wt,
-        metrics=normal_metrics,
-        score=normal_score,
+    normal_snapshot = freeze_normal_snapshot(
+        month_input,
+        actual_assignments,
+        virtual_assignments,
+        weekly_targets=weekly_targets,
+        role_closures=role_closures,
+        substitution_needs=substitution_needs,
         proven_prefix=proven_prefix,
-        saturday_pair_count=normal_sat_pairs,
         saturday_pair_proven=saturday_pair_proven,
-        role_closures=resolved_closures,
-        substitution_needs=tuple(substitution_needs),
     )
+    normal_actual = normal_snapshot.actual_assignments
+    normal_virtual = normal_snapshot.virtual_assignments
+    normal_traced = normal_snapshot.traced_assignments
+    wt = normal_snapshot.weekly_targets
+    normal_metrics = normal_snapshot.metrics
 
     effective_seed = month_input.seed if seed is None else seed
     shifts = {s.shift_id: s for s in config.shifts}
