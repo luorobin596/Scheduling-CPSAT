@@ -230,6 +230,27 @@ export type RunSummary = {
   statusUrl: string;
 };
 
+export type ReportArtifactState = "PENDING" | "BUILDING" | "READY" | "FAILED";
+
+export type ReportSummary = {
+  reportId: string;
+  resultId: string;
+  runId?: string;
+  configurationId?: string;
+  month?: string;
+  templateVersion: string;
+  dataState: ReportArtifactState;
+  htmlState: ReportArtifactState;
+  pdfState: ReportArtifactState;
+  hasHtml?: boolean;
+  hasPdf?: boolean;
+  pdfSize?: number | null;
+  error?: Record<string, {code?: string; message?: string}> | null;
+  createdAt?: string | null;
+  htmlUrl: string;
+  pdfUrl: string;
+};
+
 export type RunView = RunSummary & {
   inputHash: string;
   normalHash: string | null;
@@ -248,16 +269,23 @@ export type RunView = RunSummary & {
     final: FinalSnapshotData | null;
     validation: unknown;
   } | null;
-  report: {
-    reportId: string;
-    templateVersion: string;
-    dataState: string;
-    htmlState: string;
-    pdfState: string;
-    htmlUrl: string;
-    pdfUrl: string;
-  } | null;
+  report: ReportSummary | null;
 };
+
+export function artifactStateLabel(state: string): string {
+  switch (state) {
+    case "PENDING":
+      return "準備中（PENDING）";
+    case "BUILDING":
+      return "產生中（BUILDING）";
+    case "READY":
+      return "已就緒（READY）";
+    case "FAILED":
+      return "產生失敗（FAILED）";
+    default:
+      return state;
+  }
+}
 
 export function isTerminalJobState(state: JobState): boolean {
   return state === "COMPLETED" || state === "FAILED" || state === "INTERRUPTED";

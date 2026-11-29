@@ -440,6 +440,48 @@ class ReportDeliveryMixin:
             ).fetchall()
         return [_format_report_row(row, include_html=False, include_pdf=False) for row in rows]
 
+    def get_report_by_result(
+        self,
+        scope: str,
+        result_id: str | UUID,
+        *,
+        template_version: str = DEFAULT_REPORT_TEMPLATE_VERSION,
+        include_html: bool = False,
+        include_pdf: bool = False,
+    ) -> dict[str, Any] | None:
+        extra_cols = (", rep.html" if include_html else "") + (", rep.pdf_bytes" if include_pdf else "")
+        with self.connect() as db:
+            row = db.execute(
+                f"""{_REPORT_META_SELECT.format(extra_cols=extra_cols)}
+                WHERE rep.workspace_id=? AND rep.result_id=? AND rep.template_version=?""",
+                (scope, canon_uuid(result_id), template_version),
+            ).fetchone()
+        if row is None:
+            return None
+        return _format_report_row(row, include_html=include_html, include_pdf=include_pdf)
+
+    def recover_reports_on_startup(self) -> dict[str, list[str]]:
+        """Reset any interrupted BUILDING HTML/PDF artifacts to PENDING on startup without touching READY or FAILED."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            html_ids = [
+                row["id"]
+                for row in db.execute(
+                    "SELECT id FROM reports WHERE html_state='BUILDING' ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            ]
+            if html_ids:
+                db.execute("UPDATE reports SET html_state='PENDING' WHERE html_state='BUILDING'")
+            pdf_ids = [
+                row["id"]
+                for row in db.execute(
+                    "SELECT id FROM reports WHERE pdf_state='BUILDING' ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            ]
+            if pdf_ids:
+                db.execute("UPDATE reports SET pdf_state='PENDING' WHERE pdf_state='BUILDING'")
+        return {"resetHtmlReportIds": html_ids, "resetPdfReportIds": pdf_ids}
+
     def create_delivery(
         self,
         scope: str,

@@ -69,5 +69,14 @@ th,td {padding: .5rem; border: 1px solid #c5d2ca; text-align: center; vertical-a
 .schedule-table .shift-token {display: inline-block; letter-spacing: .04em;}
 .schedule-table .pt-cell {background-color: #f8fafc;}
 .shortfalls-section, .weekly-stats-section {margin: 1.5rem 0;}
+.report-panel {background: white; border: 1px solid #b5c7be; border-radius: .5rem; padding: .9rem 1.2rem; margin: 1rem 0;}
+.report-panel h3 {margin: 0 0 .45rem; font-size: 1.05rem; color: #0f2942;}
+.report-status-row {display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; align-items: center; margin: .4rem 0 .7rem; font-size: .92rem;}
+.report-badge {display: inline-block; padding: .18rem .55rem; border-radius: .3rem; font-weight: 600; font-size: .88rem; border: 1px solid transparent;}
+.report-badge-READY {background: #dcfce7; color: #14532d; border-color: #86efac;}
+.report-badge-PENDING, .report-badge-BUILDING {background: #fef9c3; color: #713f12; border-color: #fde047;}
+.report-badge-FAILED {background: #fee2e2; color: #7f1d1d; border-color: #fca5a5;}
+.btn-link {display: inline-block; padding: .48rem .95rem; background: #1e4b40; color: white; border: 1px solid #163b32; border-radius: .35rem; text-decoration: none; font-weight: 600;}
+.btn-link:hover {background: #163b32;}
 
 

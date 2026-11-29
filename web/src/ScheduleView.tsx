@@ -1,7 +1,9 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import {
+  artifactStateLabel,
   jobStateLabel,
   outcomeLabel,
+  type ReportSummary,
   type RunSummary,
   type RunView,
 } from "./runs";
@@ -19,6 +21,11 @@ type RunListEnvelope = {
 
 type RunDetailEnvelope = {
   data?: RunView;
+  error?: {code?: string; message?: string};
+};
+
+type ReportEnvelope = {
+  data?: ReportSummary;
   error?: {code?: string; message?: string};
 };
 
@@ -51,8 +58,14 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
   const [runDetail, setRunDetail] = useState<RunView | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [reportBusy, setReportBusy] = useState(false);
+  const [reportError, setReportError] = useState("");
   const initialRunIdRef = useRef(initialRunId);
   initialRunIdRef.current = initialRunId;
+  const selectedRunIdRef = useRef<string | null>(selectedRunId);
+  selectedRunIdRef.current = selectedRunId;
+  const actionAbortRef = useRef<AbortController | null>(null);
+  const autoRequestedRunsRef = useRef<Set<string>>(new Set());
 
   // Sync URL navigation / Back-Forward changes cleanly
   useEffect(() => {
@@ -67,6 +80,18 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       setPage(1);
     }
   }, [initialRunId, urlMonth]);
+
+  // Abort any in-flight report action and reset transient error when switching versions or unmounting
+  useEffect(() => {
+    actionAbortRef.current?.abort();
+    actionAbortRef.current = null;
+    setReportError("");
+    setReportBusy(false);
+    return () => {
+      actionAbortRef.current?.abort();
+      actionAbortRef.current = null;
+    };
+  }, [selectedRunId]);
 
   // Fetch version list whenever month or page changes (never re-fetch just for clicking a version in same month!)
   useEffect(() => {
@@ -175,8 +200,202 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
 
   // Strictly gate detail display against selectedRunId so stale cross-version snapshots never flash!
   const activeDetail = runDetail && runDetail.runId === selectedRunId ? runDetail : null;
-  const model = useMemo(() => (activeDetail ? buildScheduleViewModel(activeDetail) : null), [activeDetail]);
+  const model = useMemo(
+    () => (activeDetail ? buildScheduleViewModel(activeDetail) : null),
+    [activeDetail?.runId, activeDetail?.hasFinalSolution, activeDetail?.solution, activeDetail?.inputSnapshot],
+  );
   const totalPages = Math.max(1, Math.ceil(totalVersions / PAGE_SIZE));
+
+  // Detect whether the selected version has a missing report or a post-restart resumable PENDING artifact
+  const hasResumablePendingReport = Boolean(
+    activeDetail?.hasFinalSolution &&
+      activeDetail.report &&
+      (activeDetail.report.htmlState === "PENDING" ||
+        (activeDetail.report.htmlState === "READY" && activeDetail.report.pdfState === "PENDING")),
+  );
+
+  // Auto-ensure or auto-resume report once for a published version with missing or post-restart PENDING artifacts
+  useEffect(() => {
+    if (!activeDetail || !activeDetail.hasFinalSolution) {
+      return;
+    }
+    if (activeDetail.report !== null && !hasResumablePendingReport) {
+      return;
+    }
+    const targetRunId = activeDetail.runId;
+    if (autoRequestedRunsRef.current.has(targetRunId)) {
+      return;
+    }
+    autoRequestedRunsRef.current.add(targetRunId);
+    const abort = new AbortController();
+    setReportBusy(true);
+    setReportError("");
+
+    fetch(`/api/runs/${encodeURIComponent(targetRunId)}/report`, {
+      method: "POST",
+      signal: abort.signal,
+    })
+      .then(async response => {
+        let body: ReportEnvelope | null = null;
+        try {
+          body = (await response.json()) as ReportEnvelope;
+        } catch {
+          body = null;
+        }
+        if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
+        if (!response.ok || !body?.data) {
+          setReportError(body?.error?.message ?? "建立本版報告失敗，請手動重試");
+          return;
+        }
+        const report = body.data;
+        setRunDetail(prev => (prev && prev.runId === targetRunId ? {...prev, report} : prev));
+      })
+      .catch(() => {
+        if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
+          setReportError("建立本版報告時連線失敗，請手動重試");
+        }
+      })
+      .finally(() => {
+        if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
+          setReportBusy(false);
+        }
+      });
+
+    return () => abort.abort();
+  }, [activeDetail?.runId, activeDetail?.hasFinalSolution, activeDetail?.report, hasResumablePendingReport]);
+
+  // Poll selected version's report state ONLY while actively BUILDING (never loop forever on FAILED HTML or idle PENDING)
+  const reportInProgress = Boolean(
+    activeDetail?.hasFinalSolution &&
+      activeDetail.report &&
+      (activeDetail.report.htmlState === "BUILDING" ||
+        (activeDetail.report.htmlState === "READY" && activeDetail.report.pdfState === "BUILDING")),
+  );
+
+  useEffect(() => {
+    if (!reportInProgress || !activeDetail) {
+      return;
+    }
+    const targetRunId = activeDetail.runId;
+    let active = true;
+    let timer: number | undefined;
+    let currentAbort: AbortController | null = null;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      timer = window.setTimeout(() => {
+        if (!active) return;
+        currentAbort = new AbortController();
+        fetch(`/api/runs/${encodeURIComponent(targetRunId)}`, {signal: currentAbort.signal})
+          .then(async response => {
+            if (!active) return;
+            if (response.status === 404) return;
+            if (!response.ok) {
+              scheduleNext();
+              return;
+            }
+            let body: RunDetailEnvelope | null = null;
+            try {
+              body = (await response.json()) as RunDetailEnvelope;
+            } catch {
+              body = null;
+            }
+            if (!active || !body?.data) {
+              if (active) scheduleNext();
+              return;
+            }
+            const nextReport = body.data.report;
+            setRunDetail(prev => (prev && prev.runId === targetRunId ? {...prev, report: nextReport} : prev));
+            const stillRunning = Boolean(
+              nextReport &&
+                (nextReport.htmlState === "BUILDING" ||
+                  (nextReport.htmlState === "READY" && nextReport.pdfState === "BUILDING")),
+            );
+            if (stillRunning) {
+              scheduleNext();
+            }
+          })
+          .catch(() => {
+            if (active) {
+              scheduleNext();
+            }
+          });
+      }, 500);
+    };
+
+    scheduleNext();
+
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      currentAbort?.abort();
+    };
+  }, [reportInProgress, activeDetail?.runId]);
+
+  async function handleCreateReport() {
+    if (!activeDetail) return;
+    const targetRunId = activeDetail.runId;
+    actionAbortRef.current?.abort();
+    const abort = new AbortController();
+    actionAbortRef.current = abort;
+    setReportBusy(true);
+    setReportError("");
+    try {
+      const response = await fetch(`/api/runs/${encodeURIComponent(targetRunId)}/report`, {
+        method: "POST",
+        signal: abort.signal,
+      });
+      const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
+      if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
+      if (!response.ok || !body?.data) {
+        setReportError(body?.error?.message ?? "建立本版報告失敗，請重試");
+        return;
+      }
+      const report = body.data;
+      setRunDetail(prev => (prev && prev.runId === targetRunId ? {...prev, report} : prev));
+    } catch {
+      if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
+        setReportError("建立本版報告時連線失敗，請重試");
+      }
+    } finally {
+      if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
+        setReportBusy(false);
+      }
+    }
+  }
+
+  async function handleRetryReport() {
+    if (!activeDetail?.report) return;
+    const targetRunId = activeDetail.runId;
+    const targetReportId = activeDetail.report.reportId;
+    actionAbortRef.current?.abort();
+    const abort = new AbortController();
+    actionAbortRef.current = abort;
+    setReportBusy(true);
+    setReportError("");
+    try {
+      const response = await fetch(`/api/reports/${encodeURIComponent(targetReportId)}/retry`, {
+        method: "POST",
+        signal: abort.signal,
+      });
+      const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
+      if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
+      if (!response.ok || !body?.data) {
+        setReportError(body?.error?.message ?? "重試產生本版報告失敗，請稍後再試");
+        return;
+      }
+      const report = body.data;
+      setRunDetail(prev => (prev && prev.runId === targetRunId ? {...prev, report} : prev));
+    } catch {
+      if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
+        setReportError("重試產生本版報告時連線失敗，請稍後再試");
+      }
+    } finally {
+      if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
+        setReportBusy(false);
+      }
+    }
+  }
 
   function handleMonthChange(nextMonth: string) {
     setMonth(nextMonth);
@@ -387,6 +606,96 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
               </span>
             </div>
           </div>
+
+          <section className="report-panel" aria-label="本版報告與下載">
+            <h3>本版報告與下載</h3>
+            {activeDetail.report ? (
+              <>
+                <p className="schedule-meta">
+                  對應結果：<code>{activeDetail.report.resultId.slice(0, 8)}</code> · 範本版本：
+                  <code>{activeDetail.report.templateVersion}</code>
+                  {activeDetail.report.pdfState === "READY" && activeDetail.report.pdfSize
+                    ? ` · PDF 大小約 ${Math.max(1, Math.round(activeDetail.report.pdfSize / 1024))} KB`
+                    : ""}
+                </p>
+                <div className="report-status-row" role="status">
+                  <span>
+                    網頁報告：{" "}
+                    <span className={`report-badge report-badge-${activeDetail.report.htmlState}`}>
+                      {artifactStateLabel(activeDetail.report.htmlState)}
+                    </span>
+                  </span>
+                  <span>
+                    PDF 報告：{" "}
+                    <span className={`report-badge report-badge-${activeDetail.report.pdfState}`}>
+                      {artifactStateLabel(activeDetail.report.pdfState)}
+                    </span>
+                  </span>
+                </div>
+                {(activeDetail.report.htmlState === "FAILED" || activeDetail.report.pdfState === "FAILED") && (
+                  <div role="alert" className="error-summary">
+                    <strong>本版報告部分產物失敗</strong>：
+                    {[
+                      activeDetail.report.error?.html?.message
+                        ? `網頁報告（${activeDetail.report.error.html.message}）`
+                        : activeDetail.report.htmlState === "FAILED"
+                          ? "網頁報告產生失敗"
+                          : "",
+                      activeDetail.report.error?.pdf?.message
+                        ? `PDF（${activeDetail.report.error.pdf.message}）`
+                        : activeDetail.report.pdfState === "FAILED"
+                          ? "PDF 產生失敗"
+                          : "",
+                    ]
+                      .filter(Boolean)
+                      .join("；")}
+                    。可從本版凍結快照直接重試，不會重新排班。
+                  </div>
+                )}
+                <div className="action-bar">
+                  {activeDetail.report.htmlState === "READY" && (
+                    <a
+                      className="btn-link"
+                      href={activeDetail.report.htmlUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      開啟本版網頁報告
+                    </a>
+                  )}
+                  {activeDetail.report.pdfState === "READY" && (
+                    <a className="btn-link" href={activeDetail.report.pdfUrl} download>
+                      下載本版 PDF
+                    </a>
+                  )}
+                  {(activeDetail.report.htmlState === "FAILED" || activeDetail.report.pdfState === "FAILED") && (
+                    <button type="button" onClick={handleRetryReport} disabled={reportBusy}>
+                      {reportBusy ? "正在重試本版報告…" : "重試產生本版報告"}
+                    </button>
+                  )}
+                  {hasResumablePendingReport && (
+                    <button type="button" onClick={handleCreateReport} disabled={reportBusy}>
+                      {reportBusy ? "正在繼續產生本版報告…" : "繼續產生本版報告"}
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="action-bar">
+                <span role="status">
+                  {reportBusy ? "正在從本版凍結快照產生報告…" : "此版本尚未產生報告檔案。"}
+                </span>
+                <button type="button" onClick={handleCreateReport} disabled={reportBusy}>
+                  {reportBusy ? "產生中…" : "產生本版報告"}
+                </button>
+              </div>
+            )}
+            {reportError && (
+              <p role="alert" className="error-summary">
+                {reportError}
+              </p>
+            )}
+          </section>
 
           <div
             className="schedule-table-wrap"

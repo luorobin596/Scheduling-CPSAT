@@ -8,13 +8,15 @@ from uuid import UUID
 
 from fastapi import FastAPI, Header, Query
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from .calendar import RequestConflict, expand
 from .contracts import Configuration, Month, Payload
 from .policy import default_presentation
+from .report_service import ReportService
+from .report_store import DEFAULT_REPORT_TEMPLATE_VERSION
 from .repository import Conflict, NotFound, Repository
 from .runner import RunExecutor
 
@@ -33,6 +35,14 @@ class CreateRun(Payload):
     seed: int = Field(default=0, strict=True)
     budget_ms: int = Field(default=60_000, strict=True, gt=0, le=600_000)
     mode: Literal["COMFORT"] | None = None
+
+
+class CreateReportRequest(Payload):
+    template_version: Literal["report-1"] = DEFAULT_REPORT_TEMPLATE_VERSION
+
+
+class RetryReportRequest(Payload):
+    artifacts: list[Literal["html", "pdf"]] = Field(default_factory=lambda: ["html", "pdf"], min_length=1)
 
 
 def draft(month):
@@ -61,6 +71,28 @@ def draft(month):
 
 def error(status, code, message, details=()):
     return JSONResponse({"error": {"code": code, "message": message, "details": list(details)}}, status_code=status)
+
+
+def _format_report_summary(report: dict[str, Any]) -> dict[str, Any]:
+    rid = report["reportId"]
+    return {
+        "reportId": rid,
+        "resultId": report["resultId"],
+        "runId": report["runId"],
+        "configurationId": report["configurationId"],
+        "month": report["month"],
+        "templateVersion": report["templateVersion"],
+        "dataState": report["dataState"],
+        "htmlState": report["htmlState"],
+        "pdfState": report["pdfState"],
+        "hasHtml": bool(report.get("hasHtml", report["htmlState"] == "READY")),
+        "hasPdf": bool(report.get("hasPdf", report["pdfState"] == "READY")),
+        "pdfSize": report.get("pdfSize"),
+        "error": report.get("error"),
+        "createdAt": report.get("createdAt"),
+        "htmlUrl": f"/api/reports/{rid}",
+        "pdfUrl": f"/api/reports/{rid}/pdf",
+    }
 
 
 def _compute_elapsed_ms(run: dict[str, Any], progress: dict[str, Any]) -> int:
@@ -134,19 +166,15 @@ def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> di
     )
     report_summary = None
     if has_final and run.get("resultId"):
-        reports = repo.list_reports_for_result(scope, run["resultId"])
-        if reports:
-            latest = reports[0]
-            rid = latest["reportId"]
-            report_summary = {
-                "reportId": rid,
-                "templateVersion": latest["templateVersion"],
-                "dataState": latest["dataState"],
-                "htmlState": latest["htmlState"],
-                "pdfState": latest["pdfState"],
-                "htmlUrl": f"/api/reports/{rid}",
-                "pdfUrl": f"/api/reports/{rid}/pdf",
-            }
+        default_rep = repo.get_report_by_result(
+            scope, run["resultId"], template_version=DEFAULT_REPORT_TEMPLATE_VERSION
+        )
+        chosen = default_rep
+        if chosen is None:
+            reports = repo.list_reports_for_result(scope, run["resultId"])
+            chosen = reports[-1] if reports else None
+        if chosen is not None:
+            report_summary = _format_report_summary(chosen)
 
     return {
         **summary,
@@ -163,9 +191,10 @@ def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> di
     }
 
 
-def create_app(database=None, *, worker_target=None, start_executor: bool = True):
+def create_app(database=None, *, worker_target=None, start_executor: bool = True, pdf_renderer=None):
     storage: Repository | None = None
     executor_ref: RunExecutor | None = None
+    report_service_ref: ReportService | None = None
 
     def repository() -> Repository:
         nonlocal storage
@@ -176,19 +205,33 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
             app.state.repository = storage
         return storage
 
+    def reports() -> ReportService:
+        nonlocal report_service_ref
+        if report_service_ref is None:
+            report_service_ref = ReportService(repository(), pdf_renderer=pdf_renderer)
+            app.state.report_service = report_service_ref
+        return report_service_ref
+
     def executor() -> RunExecutor:
         nonlocal executor_ref
         if executor_ref is None:
-            executor_ref = RunExecutor(repository(), worker_target=worker_target)
+            executor_ref = RunExecutor(
+                repository(),
+                worker_target=worker_target,
+                on_run_published=lambda scope, run_id: reports().ensure_report_for_run(scope, run_id),
+            )
             app.state.executor = executor_ref
         return executor_ref
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         repo = repository()
+        rep_svc = reports()
         runner = executor()
         _app.state.repository = repo
+        _app.state.report_service = rep_svc
         _app.state.executor = runner
+        rep_svc.start()
         if start_executor:
             runner.start()
         try:
@@ -196,6 +239,7 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
         finally:
             if start_executor:
                 runner.stop()
+            rep_svc.stop()
 
     app = FastAPI(title="診所排班", lifespan=lifespan)
 
@@ -352,6 +396,123 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
         if run is None:
             raise NotFound("RUN_NOT_FOUND")
         return {"data": _format_run_view(run, repo=repo, scope=scope)}
+
+    @app.post("/api/runs/{run_id}/report")
+    def create_or_get_run_report(
+        run_id: UUID,
+        body: CreateReportRequest | None = None,
+    ):
+        repo = repository()
+        scope = repo.workspace()
+        template_version = body.template_version if body is not None else DEFAULT_REPORT_TEMPLATE_VERSION
+        try:
+            report = reports().ensure_report_for_run(
+                scope, run_id, template_version=template_version, background_pdf=True
+            )
+        except (Conflict, NotFound):
+            raise
+        except ValueError as exc:
+            return error(422, "INVALID_REPORT_REQUEST", str(exc))
+        summary = _format_report_summary(report)
+        if report["htmlState"] == "READY" and report["pdfState"] == "READY":
+            return JSONResponse({"data": summary}, status_code=200)
+        work_in_flight = report["htmlState"] in ("PENDING", "BUILDING") or (
+            report["htmlState"] == "READY" and report["pdfState"] in ("PENDING", "BUILDING")
+        )
+        if work_in_flight:
+            return JSONResponse({"data": summary}, status_code=202)
+        return error(409, "REPORT_NOT_READY", "報告部分產物產生失敗，請呼叫重試以從凍結快照重建", [summary])
+
+    @app.post("/api/reports/{report_id}/retry")
+    def retry_report(
+        report_id: UUID,
+        body: RetryReportRequest | None = None,
+    ):
+        repo = repository()
+        scope = repo.workspace()
+        artifacts = tuple(body.artifacts) if body is not None else ("html", "pdf")
+        try:
+            report = reports().retry_report_artifacts(
+                scope, report_id, artifacts=artifacts, background_pdf=True
+            )
+        except (Conflict, NotFound):
+            raise
+        except ValueError as exc:
+            return error(422, "INVALID_REPORT_REQUEST", str(exc))
+        summary = _format_report_summary(report)
+        if "pdf" in artifacts and "html" not in artifacts and report["htmlState"] == "FAILED":
+            return error(409, "REPORT_NOT_READY", "網頁報告尚未就緒，請先重試產生網頁報告", [summary])
+        all_ready = all(
+            report["htmlState"] == "READY" if art == "html" else report["pdfState"] == "READY"
+            for art in artifacts
+        )
+        if all_ready:
+            return JSONResponse({"data": summary}, status_code=200)
+        any_in_flight = any(
+            (report["htmlState"] in ("PENDING", "BUILDING"))
+            if art == "html"
+            else (report["htmlState"] == "READY" and report["pdfState"] in ("PENDING", "BUILDING"))
+            for art in artifacts
+        )
+        if any_in_flight:
+            return JSONResponse({"data": summary}, status_code=202)
+        return error(409, "REPORT_NOT_READY", "報告產物重試失敗，請查看錯誤詳情", [summary])
+
+    @app.get("/api/reports/{report_id}")
+    def get_report_html(report_id: UUID):
+        repo = repository()
+        scope = repo.workspace()
+        report = repo.get_report(scope, report_id, include_html=True)
+        if report is None:
+            raise NotFound("REPORT_NOT_FOUND")
+        if report["htmlState"] == "READY" and report.get("html"):
+            return HTMLResponse(
+                content=report["html"],
+                status_code=200,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline';",
+                },
+            )
+        if report["htmlState"] == "FAILED":
+            details = [report["error"]["html"]] if isinstance(report.get("error"), dict) and "html" in report["error"] else []
+            return error(409, "REPORT_NOT_READY", "網頁報告產生失敗，請重試", details)
+        return JSONResponse(
+            {"data": _format_report_summary(report)},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/reports/{report_id}/pdf")
+    def get_report_pdf(report_id: UUID):
+        repo = repository()
+        scope = repo.workspace()
+        report = repo.get_report(scope, report_id, include_pdf=True)
+        if report is None:
+            raise NotFound("REPORT_NOT_FOUND")
+        if report["pdfState"] == "READY" and report.get("pdfBytes"):
+            safe_month = "".join(ch for ch in str(report["month"]) if ch.isdigit() or ch == "-")
+            safe_run = "".join(ch for ch in str(report["runId"])[:8] if ch.isalnum())
+            filename = f"schedule-{safe_month}-{safe_run}.pdf"
+            return Response(
+                content=report["pdfBytes"],
+                media_type="application/pdf",
+                status_code=200,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        if report["pdfState"] == "FAILED":
+            details = [report["error"]["pdf"]] if isinstance(report.get("error"), dict) and "pdf" in report["error"] else []
+            return error(409, "REPORT_NOT_READY", "PDF 報告產生失敗，請重試", details)
+        return JSONResponse(
+            {"data": _format_report_summary(report)},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/settings", include_in_schema=False)
     def settings():
