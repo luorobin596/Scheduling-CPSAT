@@ -1,6 +1,6 @@
 # 診所排班系統架構
 
-目前可從瀏覽器操作的流程已涵蓋「編輯每月設定 → 檢核與保存 → 缺漏排休確認 → 發起背景排班工作 → 查詢進度與經驗證發布結果」。後續階段將接通歷次班表檢視、網頁／中文 PDF 報告渲染與受控 SMTP 寄送。
+目前可從瀏覽器操作的流程已涵蓋「編輯每月設定 → 檢核與保存 → 缺漏排休確認 → 發起背景排班工作 → 查詢進度與經驗證發布結果 → 依月份與版本回看歷次唯讀月班表」。後續切片將接通網頁／中文 PDF 報告渲染與受控 SMTP 寄送。
 
 ## 整體架構圖
 
@@ -9,17 +9,17 @@
 ```mermaid
 flowchart TB
     User["排班管理者"]
-    subgraph Local["現況 · 本機應用（階段 1–3 已接通）"]
-        UI["React 設定頁與工作進度頁（/settings、/runs/:runId）"]
+    subgraph Local["現況 · 本機應用（階段 1–3 及 4.1 已接通）"]
+        UI["React 設定、工作進度與歷次月班表頁（/settings、/runs/:runId、/schedules/:runId）"]
         API["FastAPI 設定與工作 API（/api/configuration、/api/runs）"]
         Input["Pydantic 契約、日曆衝突檢核與缺漏確認"]
         Runner["RunExecutor · 啟動復原、條件認領與獨立驗證"]
         Worker["Spawn 子行程 · 整月十九順位最佳化與雙層動態回補"]
         Repo["Repository · LOCAL 工作空間短交易"]
         DB[("SQLite · 設定、工作、檢查點、結果、報告與寄送表")]
-        UI -->|"讀取／保存設定、確認並發起工作、輪詢進度"| API
+        UI -->|"保存設定、發起與查詢工作、回看指定版本快照"| API
         API -->|"保存與發起前檢核"| Input
-        API -->|"讀寫設定與建立 QUEUED 工作"| Repo
+        API -->|"讀寫設定、建立工作與讀回歷史快照"| Repo
         API -->|"喚醒排程器"| Runner
         Runner -->|"條件認領與保存已驗證快照"| Repo
         Runner -->|"序列化輸入／進度佇列"| Worker
@@ -34,13 +34,13 @@ flowchart TB
     Worker --> Normal
     Worker --> Rank
     Runner --> Check
-    subgraph V1["本機第一版 · 後續交付（階段 4–5）"]
-        View["歷史班表、網頁報告與中文 PDF"]
+    subgraph V1["本機第一版 · 後續交付（4.2 與階段 5）"]
+        View["同版網頁報告與中文 PDF 渲染"]
         Mail["管理者選擇寄送 · SMTP"]
         View -.-> Mail
     end
     DB -.->|"已發布的選定版本"| View
-    User -.->|"查看選定版本"| View
+    User -.->|"產生與寄送選定版本報告"| View
     subgraph Site["網站階段 · 規劃"]
         Proxy["公開 HTTPS 入口與反向代理"]
         Scope["帳號所屬診所或訪客暫存工作空間"]
@@ -52,12 +52,12 @@ flowchart TB
 
 ### 現有的執行與資料邊界
 
-- **設定、工作、報告與寄送讀寫。** FastAPI 提供建置後的網頁，瀏覽器可從 `/settings` 以 `GET`/`PUT /api/configuration` 讀取與一次保存月份設定，並在已保存版本上經 `POST /api/runs`（含 `UI-REQ-015`／`API-REQ-009` 未填排休確認與 `Idempotency-Key` 重放）發起排班工作，再於 `/runs/:runId` 透過 `GET /api/runs/{runId}` 輪詢 `RunView` 進度與結果。SQLite 透過版本化 migration（v1 設定與員工編號、v2 `runs` 與 `run_results`、v3 `reports` 與 `deliveries`）在短交易內保存設定版本、不可變工作輸入、已驗證正常檢查點、原子發布的最終班表，以及同版報告與寄送資料，並嚴格維持 `domain`／`storage`／`api`／`runner` 在父行程零 OR-Tools 依賴邊界。預設資料庫為 `data/scheduling.sqlite3`，目錄可由 `SCHEDULING_DATA_DIR` 指定。[API 入口](src/scheduling/api.py) · [背景排程器](src/scheduling/runner.py) · [獨立求解子行程](src/scheduling/worker.py) · [保存交易](src/scheduling/repository.py) · [報告與寄送儲存](src/scheduling/report_store.py) · [快照序列化與獨立驗證](src/scheduling/snapshots.py) · [資料表 v1](src/scheduling/schema.sql) · [資料表 v2](src/scheduling/schema_v2.sql) · [資料表 v3](src/scheduling/schema_v3.sql) · [工作版本測試](tests/test_run_versions.py) · [工作執行與復原測試](tests/test_execute_saved_month.py) · [報告與寄送測試](tests/test_report_deliveries.py)
-- **求解、回補與獨立驗證。** 背景排程器 `RunExecutor` 於服務啟動時將殘留 `RUNNING` 標為 `INTERRUPTED`（保留正常檢查點且不視為已發布）並重排 `QUEUED` 工作，單一背景執行緒依建立時間條件認領工作，以 `multiprocessing` `spawn` 啟動純計算子行程 `worker.py`（不持有資料庫連線），由父行程接收進度與快照，並在每次保存正常檢查點與原子發布最終班表前執行零 CP-SAT 依賴的獨立驗證。接下來階段 4–5 將接通歷次月班表檢視、網頁與中文 PDF 報告渲染、受控 SMTP 寄送與診所端到端驗收。[硬條件案例](tests/test_hard_constraints.py) · [整月最佳化](tests/test_month_optimization.py) · [動態回補與兩階段驗收](tests/test_extra_shifts.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
+- **設定、工作、歷次班表、報告與寄送讀寫。** FastAPI 提供建置後的網頁，瀏覽器可從 `/settings` 以 `GET`/`PUT /api/configuration` 讀取與一次保存月份設定，經 `POST /api/runs`（含 `UI-REQ-015`／`API-REQ-009` 未填排休確認與 `Idempotency-Key` 重放）發起排班工作，於 `/runs/:runId` 輪詢進度，並於 `/schedules`／`/schedules/:runId` 透過工作空間限定的 `GET /api/runs` 與 `GET /api/runs/{runId}`（含不可變 `inputSnapshot` 與已發布 `solution`）回看同月歷次版本之唯讀月班表（固定雙向表頭／日期欄、預設黑字配指定職務字色、來源底色、停開、兼職缺額與完整週班型統計）。SQLite 透過版本化 migration（v1–v3）在短交易內保存設定、工作、檢查點、最終班表、報告與寄送資料，並嚴格維持父行程零 OR-Tools 依賴與子行程零 SQLite 依賴。預設資料庫為 `data/scheduling.sqlite3`，目錄可由 `SCHEDULING_DATA_DIR` 指定。[API 入口](src/scheduling/api.py) · [背景排程器](src/scheduling/runner.py) · [獨立求解子行程](src/scheduling/worker.py) · [保存交易](src/scheduling/repository.py) · [報告與寄送儲存](src/scheduling/report_store.py) · [快照序列化與獨立驗證](src/scheduling/snapshots.py) · [資料表 v1](src/scheduling/schema.sql) · [資料表 v2](src/scheduling/schema_v2.sql) · [資料表 v3](src/scheduling/schema_v3.sql) · [工作版本測試](tests/test_run_versions.py) · [工作執行與復原測試](tests/test_execute_saved_month.py) · [歷次班表測試](tests/test_browse_version_schedules.py) · [報告與寄送測試](tests/test_report_deliveries.py)
+- **求解、回補與獨立驗證。** 背景排程器 `RunExecutor` 於服務啟動時將殘留 `RUNNING` 標為 `INTERRUPTED`（保留正常檢查點且不視為已發布）並重排 `QUEUED` 工作，單一背景執行緒依建立時間條件認領工作，以 `multiprocessing` `spawn` 啟動純計算子行程 `worker.py`（不持有資料庫連線），由父行程接收進度與快照，並在每次保存正常檢查點與原子發布最終班表前執行零 CP-SAT 依賴的獨立驗證。接下來 4.2 與階段 5 將接通同版網頁／中文 PDF 報告渲染、受控 SMTP 寄送與診所端到端驗收。[硬條件案例](tests/test_hard_constraints.py) · [整月最佳化](tests/test_month_optimization.py) · [動態回補與兩階段驗收](tests/test_extra_shifts.py) · [有限候選對照](tests/test_solver_oracle.py) · [既有驗收證據](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/implementation-evidence.md)
 
 ### 規劃中的執行與資料邊界
 
-階段 4–5 將依選定版本串接歷史班表檢視、Jinja2 HTML 與 Chromium 中文 PDF 報告渲染，以及受控 SMTP 寄送（含 `UNKNOWN` 狀態與重試）。[模組分工與工作設計](openspec/specs/scheduling-service/spec.md) · [快照與資料契約](openspec/specs/schedule-data/spec.md)
+4.2 與階段 5 將依選定版本串接 Jinja2 HTML 與 Chromium 中文 PDF 報告渲染，以及受控 SMTP 寄送（含 `UNKNOWN` 狀態與重試）。[模組分工與工作設計](openspec/specs/scheduling-service/spec.md) · [快照與資料契約](openspec/specs/schedule-data/spec.md)
 
 網站階段將由後端根據登入帳號或訪客工作階段決定資料歸屬，並延伸到工作、歷史班表與報告。公開入口及 HTTPS 驗收依 FUT-005，帳號、訪客及資料保存依 FUT-007。[網站開發範圍](openspec/specs/release-scope/spec.md)
 
@@ -100,7 +100,7 @@ Scheduling-CPSAT/
 │   ├── schema_v2.sql        SQLite 結構 migration v2（runs 與 run_results）
 │   └── schema_v3.sql        SQLite 結構 migration v3（reports 與 deliveries）
 ├── web/
-│   ├── src/                 React 入口、設定元件、工作進度頁（RunStatus）與 API 存取
+│   ├── src/                 React 入口、設定元件、工作進度頁（RunStatus）、歷次班表頁（ScheduleView）與視圖模型
 │   ├── index.html           Vite 頁面入口
 │   ├── package.json         前端依賴與建置命令
 │   └── package-lock.json    前端依賴鎖檔

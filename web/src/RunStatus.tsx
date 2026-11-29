@@ -120,6 +120,20 @@ export function RunStatus({runId, onNavigate}: Props) {
         >
           返回排班設定
         </a>
+        {run?.hasFinalSolution && (
+          <>
+            {" "}
+            <a
+              href={`/schedules/${encodeURIComponent(run.runId)}?month=${encodeURIComponent(run.month)}`}
+              onClick={event => {
+                event.preventDefault();
+                onNavigate(`/schedules/${encodeURIComponent(run.runId)}?month=${encodeURIComponent(run.month)}`);
+              }}
+            >
+              查看本版月班表
+            </a>
+          </>
+        )}
       </nav>
 
       {terminalError && (

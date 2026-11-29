@@ -157,6 +157,7 @@ def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> di
         "error": run["error"],
         "diagnostics": list(progress.get("diagnostics") or []),
         "missingRequestsConfirmation": input_snapshot.get("missingRequestsConfirmation"),
+        "inputSnapshot": input_snapshot,
         "solution": solution,
         "report": report_summary,
     }
@@ -320,13 +321,20 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
         month: Month,
         page: Annotated[int, Query(ge=1)] = 1,
         page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
+        published_only: Annotated[bool, Query(alias="publishedOnly")] = False,
     ):
         try:
             date.fromisoformat(month + "-01")
         except ValueError:
             return error(422, "INVALID_MONTH", "月份無效")
         repo = repository()
-        result = repo.list_runs(repo.workspace(), month, page=page, page_size=page_size)
+        result = repo.list_runs(
+            repo.workspace(),
+            month,
+            published_only=published_only,
+            page=page,
+            page_size=page_size,
+        )
         return {
             "data": {
                 "items": [_format_run_summary(item) for item in result["items"]],
@@ -352,6 +360,11 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
     @app.get("/runs", include_in_schema=False)
     @app.get("/runs/{run_id}", include_in_schema=False)
     def runs_page(run_id: str | None = None):
+        return FileResponse(ROOT / "web/dist/index.html")
+
+    @app.get("/schedules", include_in_schema=False)
+    @app.get("/schedules/{run_id}", include_in_schema=False)
+    def schedules_page(run_id: str | None = None):
         return FileResponse(ROOT / "web/dist/index.html")
 
     app.mount("/", StaticFiles(directory=ROOT / "web/dist", html=True, check_dir=False), name="web")

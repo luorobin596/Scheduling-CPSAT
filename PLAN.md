@@ -24,11 +24,11 @@
 | 2.2 | [保存報告與寄送關聯（已封存）](openspec/changes/archive/2026-11-28-persist-report-deliveries/proposal.md) | 2.1 | 用預製報告及附件驗證版本歸屬、狀態與跨工作空間拒絕。 |
 | 3.1 | [提交月份設定（已封存）](openspec/changes/archive/2026-11-28-submit-month-settings/proposal.md) | 階段 2 完成 | 瀏覽器一次保存、讀回排休與模式，衝突可定位；營業、人力、人員與固定班沿用既有回歸。 |
 | 3.2 | [執行已保存月份（已封存）](openspec/changes/archive/2026-11-28-execute-saved-month/proposal.md) | 3.1、2.1 | 缺漏名單綁定版本，確認後建立單一工作，可查進度、停止原因及中斷狀態。 |
-| 4.1 | [回看歷次月班表](openspec/changes/browse-version-schedules/proposal.md) | 3.2 | 兩個版本各自顯示當月日期、原員工、指派、職務色與缺額，兼職欄唯讀。 |
+| 4.1 | [回看歷次月班表（已封存）](openspec/changes/archive/2026-11-29-browse-version-schedules/proposal.md) | 3.2 | 兩個版本各自顯示當月日期、原員工、指派、職務色與缺額，兼職欄唯讀。 |
 | 4.2 | [產生指定版本報告](openspec/changes/render-version-reports/proposal.md) | 4.1、2.2 | 網頁與實際渲染的中文 PDF 引用同版，工時、週統計與缺額可交叉核對。 |
 | 5.1 | [寄送指定報告](openspec/changes/deliver-selected-report/proposal.md) | 4.2、2.2 | 受控郵件替身收到選定版的表格與附件，重試與結果不明可分辨。 |
 | 5.2 | [驗收本機診所流程](openspec/changes/accept-local-clinic-flow/proposal.md) | 5.1 與前述切片、[核准診所資料](docs/clinic-profile.md) | 人工資料驗證故障復原；實際月份從設定到班表及附件有逐項驗收證據。 |
 
-**目前進入階段 4。** 階段 1（1.1–1.4）、階段 2（2.1–2.2）與階段 3（3.1–3.2，含 T05–11 前端設定提交、缺漏確認及 T18 執行／HTTP／復原）皆已完成驗收並封存；下一步為 4.1（回看歷次月班表，T19）。跨階段切片按上表分工，在各 change 的任務下記錄證據並保留 T 編號。
+**目前進行階段 4。** 階段 1（1.1–1.4）、階段 2（2.1–2.2）、階段 3（3.1–3.2）與 4.1（回看歷次月班表，T19／T23 班表部分）皆已完成驗收並封存；下一步為 4.2（產生指定版本報告，T20–21／T23 報告與中文 PDF 部分）。跨階段切片按上表分工，在各 change 的任務下記錄證據並保留 T 編號。
 
 **第一版之後。** 跨月延續排第二版。多診所網站、帳號與訪客、公開 HTTPS 及 Docker 依本機驗收後的網站里程碑處理；儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)
