@@ -2,10 +2,12 @@ import {useEffect, useState} from "react";
 import {createRoot} from "react-dom/client";
 import {Settings} from "./Settings";
 import {RunStatus} from "./RunStatus";
+import {ScheduleView} from "./ScheduleView";
 import "./style.css";
 
-function matchRunId(pathname: string): string | null {
-  const match = /^\/runs\/([^/]+)\/?$/.exec(pathname);
+function matchParam(pathname: string, prefix: string): string | null {
+  const regex = new RegExp(`^/${prefix}/([^/]+)/?$`);
+  const match = regex.exec(pathname);
   if (!match) return null;
   try {
     return decodeURIComponent(match[1]);
@@ -14,22 +16,31 @@ function matchRunId(pathname: string): string | null {
   }
 }
 
+function readLocation(): {pathname: string; search: string} {
+  return {pathname: location.pathname, search: location.search};
+}
+
 function App() {
-  const [pathname, setPathname] = useState(location.pathname);
+  const [loc, setLoc] = useState(readLocation);
 
   useEffect(() => {
-    const onPopState = () => setPathname(location.pathname);
+    const onPopState = () => setLoc(readLocation());
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
   function navigate(to: string) {
     history.pushState(null, "", to);
-    setPathname(new URL(to, location.origin).pathname);
+    const parsed = new URL(to, location.origin);
+    setLoc({pathname: parsed.pathname, search: parsed.search});
     window.scrollTo(0, 0);
   }
 
-  const runId = matchRunId(pathname);
+  const {pathname, search} = loc;
+  const runId = matchParam(pathname, "runs");
+  const scheduleRunId = matchParam(pathname, "schedules");
+  const isSchedules = pathname === "/schedules" || pathname === "/schedules/" || scheduleRunId !== null;
+  const urlMonth = new URLSearchParams(search).get("month");
 
   return (
     <>
@@ -43,6 +54,28 @@ function App() {
         >
           診所排班
         </a>
+        <nav className="header-nav" aria-label="主要導覽">
+          <a
+            href="/settings"
+            aria-current={pathname === "/settings" ? "page" : undefined}
+            onClick={event => {
+              event.preventDefault();
+              navigate("/settings");
+            }}
+          >
+            排班設定
+          </a>
+          <a
+            href="/schedules"
+            aria-current={isSchedules ? "page" : undefined}
+            onClick={event => {
+              event.preventDefault();
+              navigate("/schedules");
+            }}
+          >
+            月班表與版本
+          </a>
+        </nav>
         <span>本機工作空間</span>
       </header>
       <main>
@@ -50,6 +83,8 @@ function App() {
           <Settings onNavigate={navigate} />
         ) : runId ? (
           <RunStatus runId={runId} onNavigate={navigate} />
+        ) : isSchedules ? (
+          <ScheduleView initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
         ) : (
           <>
             <h1>診所排班</h1>
@@ -62,6 +97,15 @@ function App() {
                 }}
               >
                 營業設定
+              </a>{" "}
+              <a
+                href="/schedules"
+                onClick={event => {
+                  event.preventDefault();
+                  navigate("/schedules");
+                }}
+              >
+                歷次月班表
               </a>
             </nav>
           </>

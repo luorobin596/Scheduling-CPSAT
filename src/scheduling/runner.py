@@ -62,10 +62,12 @@ class RunExecutor:
         *,
         worker_target: Callable[[Mapping[str, Any], Any], None] | None = None,
         poll_interval: float = 0.05,
+        on_run_published: Callable[[str, str], None] | None = None,
     ) -> None:
         self.repository = repository
         self.worker_target = worker_target or _default_worker_entry
         self.poll_interval = poll_interval
+        self.on_run_published = on_run_published
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -242,6 +244,15 @@ class RunExecutor:
                         solver_info=solver_info,
                         progress=done_progress,
                     )
+                    if self.on_run_published is not None:
+                        try:
+                            self.on_run_published(scope, run_id)
+                        except Exception:
+                            logger.warning(
+                                "Post-publish report hook failed for run %s; published schedule unaffected",
+                                run_id,
+                                exc_info=True,
+                            )
                     terminal_recorded = True
                     return True
                 except Conflict as exc:

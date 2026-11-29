@@ -1,3 +1,5 @@
+import type {Configuration, EffectivePolicy} from "./configuration";
+
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED";
 
 export type SolveOutcome =
@@ -54,6 +56,155 @@ export type RunError = {
   details?: Record<string, unknown>[];
 };
 
+export type NormalizedDay = {
+  date: string;
+  weekday: number;
+  weekIndex: number;
+  inMonth: boolean;
+  countsForMonthMetrics: boolean;
+  specialClosed: boolean;
+  regularClosed: boolean;
+  openShifts: string[];
+  virtualWeeklyReason: string | null;
+};
+
+export type RoleClosureRecord = {
+  date: string;
+  shiftId: string;
+  roleId: string;
+  originalStaffId: string;
+  reason: string;
+};
+
+export type TracedAssignment = {
+  staffId: string;
+  date: string;
+  shiftId: string;
+  roleId: string;
+  stage: "NORMAL" | "FINAL_EXTRA";
+  source: "PERSONAL_REQUIRED" | "FIXED" | "SUBSTITUTE" | "NORMAL_SYSTEM" | "EXTRA_BACKFILL";
+  preRestDate: string | null;
+  backfillRound: number | null;
+};
+
+export type PreRestTrace = {
+  staffId: string;
+  date: string;
+  status: "UNFILLED" | "PARTIALLY_FILLED" | "FULLY_FILLED";
+  filledShifts: {staffId: string; date: string; shiftId: string; roleId: string}[];
+  source: "SYSTEM_PRE_REST";
+};
+
+export type RemainingShortfall = {
+  date: string;
+  weekday: number;
+  shiftId: string;
+  roleId: string | null;
+  countingMode: "INDEPENDENT" | "SHARED";
+  targetCount: number;
+  assignedCount: number;
+  shortfall: number;
+  closedRoles: string[];
+};
+
+export type WeeklyTargetsData = {
+  weeks: number[];
+  staffIds: string[];
+  lateTargets: number[][];
+  acTargets: number[][];
+  earlyTargets: number[][];
+  lateOpportunities: number[][];
+  acOpportunities: number[][];
+  earlyOpportunities: number[][];
+};
+
+export type NormalMetricsData = {
+  staffIds: string[];
+  singles: number[];
+  hours: number[];
+  capacities: number[];
+  weeklySingles: number[][];
+  late: number[][];
+  ac: number[][];
+  early: number[][];
+  bc: number[][];
+  ab: number[][];
+  lateTargets: number[][];
+  acTargets: number[][];
+  earlyTargets: number[][];
+};
+
+export type NormalSnapshotData = {
+  normalization: {
+    seed: number;
+    weekendDayCount: number;
+    regularClosureDayCount: number;
+    days: NormalizedDay[];
+    restPlans: Record<
+      string,
+      {
+        allowanceMinutes: number;
+        personalMinutes: number;
+        shortfallMinutes: number;
+        remainderMinutes: number;
+        restDates: string[];
+        capacityMinutes: number;
+        submissionState: string;
+      }
+    >;
+  };
+  tracedAssignments: TracedAssignment[];
+  weeklyTargets: WeeklyTargetsData;
+  metrics: NormalMetricsData;
+  provenPrefix: number;
+  saturdayPairCount: number;
+  saturdayPairProven: boolean;
+  roleClosures: RoleClosureRecord[];
+  solverInfo: SolverInfo | null;
+};
+
+export type FinalSnapshotData = {
+  tracedAssignments: TracedAssignment[];
+  preRestTraces: PreRestTrace[];
+  remainingShortfalls: RemainingShortfall[];
+  staffSummaries: {
+    staffId: string;
+    capacityMinutes: number;
+    normalMinutes: number;
+    backfillMinutes: number;
+    finalMinutes: number;
+    normalRatio: {numerator: string; denominator: string} | null;
+    normalSingles: number;
+    finalSingles: number;
+    normalSaturdayShifts: number;
+    finalSaturdayShifts: number;
+    normalSaturdayPairs: number;
+    finalSaturdayPairs: number;
+  }[];
+  finalSaturdayPairCount: number;
+  solverInfo: SolverInfo | null;
+};
+
+export type InputSnapshotData = {
+  schemaVersion: number;
+  policyVersion: string;
+  modelVersion: string;
+  configurationId: string;
+  month: string;
+  mode: string;
+  configuration: Configuration;
+  effectivePolicy: EffectivePolicy;
+  missingRequestsConfirmation?: {
+    acceptMissingRequests: boolean;
+    confirmedMissingStaffIds: string[];
+    missingStaffIds: string[];
+  };
+  solverConfig?: {
+    seed: number;
+    budgetMs: number;
+  };
+};
+
 export type RunSummary = {
   runId: string;
   configurationId: string;
@@ -79,6 +230,27 @@ export type RunSummary = {
   statusUrl: string;
 };
 
+export type ReportArtifactState = "PENDING" | "BUILDING" | "READY" | "FAILED";
+
+export type ReportSummary = {
+  reportId: string;
+  resultId: string;
+  runId?: string;
+  configurationId?: string;
+  month?: string;
+  templateVersion: string;
+  dataState: ReportArtifactState;
+  htmlState: ReportArtifactState;
+  pdfState: ReportArtifactState;
+  hasHtml?: boolean;
+  hasPdf?: boolean;
+  pdfSize?: number | null;
+  error?: Record<string, {code?: string; message?: string}> | null;
+  createdAt?: string | null;
+  htmlUrl: string;
+  pdfUrl: string;
+};
+
 export type RunView = RunSummary & {
   inputHash: string;
   normalHash: string | null;
@@ -91,21 +263,29 @@ export type RunView = RunSummary & {
     confirmedMissingStaffIds: string[];
     missingStaffIds: string[];
   } | null;
+  inputSnapshot: InputSnapshotData | null;
   solution: {
-    normal: unknown;
-    final: unknown;
+    normal: NormalSnapshotData | null;
+    final: FinalSnapshotData | null;
     validation: unknown;
   } | null;
-  report: {
-    reportId: string;
-    templateVersion: string;
-    dataState: string;
-    htmlState: string;
-    pdfState: string;
-    htmlUrl: string;
-    pdfUrl: string;
-  } | null;
+  report: ReportSummary | null;
 };
+
+export function artifactStateLabel(state: string): string {
+  switch (state) {
+    case "PENDING":
+      return "準備中（PENDING）";
+    case "BUILDING":
+      return "產生中（BUILDING）";
+    case "READY":
+      return "已就緒（READY）";
+    case "FAILED":
+      return "產生失敗（FAILED）";
+    default:
+      return state;
+  }
+}
 
 export function isTerminalJobState(state: JobState): boolean {
   return state === "COMPLETED" || state === "FAILED" || state === "INTERRUPTED";

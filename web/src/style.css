@@ -8,7 +8,7 @@ h1 {font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: .04em;}
 nav a {display: inline-block; padding: .6rem 1rem; background: white; border: 1px solid #aac2b8; border-radius: .5rem; color: #164b41; text-decoration: none;}
 .section-nav {display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0; position: sticky; top: 0; background: #f6f8f5; padding: .5rem 0; z-index: 2;}
 [id^="section-"] {scroll-margin-top: 4rem;}
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, .error-summary:focus, #section-requests:focus {outline: 3px solid #da9937; outline-offset: 3px;}
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, .error-summary:focus, #section-requests:focus, .schedule-table-wrap:focus-visible {outline: 3px solid #da9937; outline-offset: 3px;}
 fieldset {border: 1px solid #c5d2ca; border-radius: .5rem; margin: 1rem 0; padding: 1rem;}
 label {display: inline-flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin: .4rem .7rem .4rem 0;}
 input, select, button {font: inherit; border: 1px solid #879d94; border-radius: .3rem; padding: .45rem;}
@@ -35,4 +35,48 @@ th,td {padding: .5rem; border: 1px solid #c5d2ca; text-align: center; vertical-a
 .run-details dt {font-weight: 600; color: #2d554d;}
 .run-details dd {margin: 0; word-break: break-all;}
 .confirm-note {background: #eef6f3; border: 1px solid #a9c7bc; border-radius: .4rem; padding: .6rem .9rem;}
+.header-nav {display: flex; gap: 1rem; margin-right: auto;}
+.header-nav a {background: transparent; border: none; color: white; padding: .25rem .4rem; font-weight: 600;}
+.header-nav a:hover {text-decoration: underline;}
+.schedule-toolbar {display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; margin: 1rem 0;}
+.version-picker {background: white; border: 1px solid #c5d2ca; border-radius: .5rem; padding: .85rem 1rem; margin: 1rem 0;}
+.version-picker h2 {margin: 0 0 .6rem; font-size: 1.05rem;}
+.version-list {list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: .45rem;}
+.version-btn {width: 100%; text-align: left; background: #f8faf9; color: #193e39; border: 1px solid #b5c7be; padding: .55rem .8rem;}
+.version-btn-active {background: #dbeafe; border: 2px solid #1e3a5f; color: #0f2942;}
+.version-time {font-size: .88rem; color: #475569;}
+.schedule-header-card {background: white; border: 1px solid #c5d2ca; border-radius: .5rem; padding: 1rem 1.2rem; margin: 1rem 0;}
+.schedule-header-card h2 {margin: 0 0 .4rem;}
+.schedule-meta {margin: .35rem 0; font-size: .92rem; color: #334155;}
+.readonly-notice {margin: .4rem 0 .7rem; font-size: .9rem; color: #1e3a5f; font-weight: 600;}
+.schedule-legend {display: flex; flex-wrap: wrap; gap: .8rem 1.2rem; align-items: center; font-size: .9rem;}
+.legend-item {display: inline-flex; align-items: center; gap: .35rem;}
+.legend-swatch {display: inline-block; width: 1rem; height: 1rem; border: 1px solid #94a3b8; border-radius: .2rem;}
+.schedule-table-wrap {overflow: auto; max-height: 68vh; max-width: 100%; border: 1px solid #94a3b8; border-radius: .4rem; background: white; margin: 1rem 0;}
+.schedule-table {--schedule-group-row-h: 2.5rem; border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; color: #111827;}
+.schedule-table th, .schedule-table td {border: 0; border-right: 1px solid #cbd5e1; border-bottom: 1px solid #cbd5e1; padding: .45rem .6rem; white-space: nowrap; text-align: center; vertical-align: middle;}
+.schedule-table thead tr.schedule-group-row th {position: sticky; top: 0; z-index: 3; background: #dbeafe; color: #0f2942; height: var(--schedule-group-row-h); line-height: 1.25; box-sizing: border-box;}
+.schedule-table thead tr.schedule-staff-row th {position: sticky; top: var(--schedule-group-row-h); z-index: 3; background: #e8f1fd; color: #0f2942; line-height: 1.25; box-sizing: border-box;}
+.schedule-table .sticky-corner {position: sticky; left: 0; top: 0; z-index: 5 !important; background: #dbeafe; box-sizing: border-box;}
+.schedule-table .sticky-col-date {position: sticky; left: 0; z-index: 2; width: 5.5rem; min-width: 5.5rem; max-width: 5.5rem; box-sizing: border-box; background: #ffffff; font-weight: 600;}
+.schedule-table .sticky-col-weekday {position: sticky; left: 5.5rem; z-index: 2; width: 3.5rem; min-width: 3.5rem; max-width: 3.5rem; box-sizing: border-box; background: #ffffff; border-right: 2px solid #94a3b8;}
+.schedule-table thead .sticky-corner-sub {z-index: 5 !important; background: #e8f1fd;}
+.schedule-table .staff-col-header {min-width: 6.5rem;}
+.schedule-table .group-divider {border-left: 3px solid #1e3a5f !important;}
+.schedule-table tbody tr.row-sunday, .schedule-table tbody tr.row-sunday th, .schedule-table tbody tr.row-sunday td {background-color: #e5e7eb;}
+.schedule-table tbody tr.row-closed, .schedule-table tbody tr.row-closed th, .schedule-table tbody tr.row-closed td {background-color: #d9d9d9;}
+.schedule-table .schedule-cell {color: #111827; font-weight: 600;}
+.schedule-table .shift-token {display: inline-block; letter-spacing: .04em;}
+.schedule-table .pt-cell {background-color: #f8fafc;}
+.shortfalls-section, .weekly-stats-section {margin: 1.5rem 0;}
+.report-panel {background: white; border: 1px solid #b5c7be; border-radius: .5rem; padding: .9rem 1.2rem; margin: 1rem 0;}
+.report-panel h3 {margin: 0 0 .45rem; font-size: 1.05rem; color: #0f2942;}
+.report-status-row {display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; align-items: center; margin: .4rem 0 .7rem; font-size: .92rem;}
+.report-badge {display: inline-block; padding: .18rem .55rem; border-radius: .3rem; font-weight: 600; font-size: .88rem; border: 1px solid transparent;}
+.report-badge-READY {background: #dcfce7; color: #14532d; border-color: #86efac;}
+.report-badge-PENDING, .report-badge-BUILDING {background: #fef9c3; color: #713f12; border-color: #fde047;}
+.report-badge-FAILED {background: #fee2e2; color: #7f1d1d; border-color: #fca5a5;}
+.btn-link {display: inline-block; padding: .48rem .95rem; background: #1e4b40; color: white; border: 1px solid #163b32; border-radius: .35rem; text-decoration: none; font-weight: 600;}
+.btn-link:hover {background: #163b32;}
+
 
