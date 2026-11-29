@@ -272,6 +272,23 @@ export type RunView = RunSummary & {
   report: ReportSummary | null;
 };
 
+export type DeliveryState = "QUEUED" | "SENDING" | "SENT" | "FAILED" | "UNKNOWN";
+
+export type DeliveryItem = {
+  deliveryId: string;
+  reportId: string;
+  resultId: string;
+  runId: string;
+  configurationId: string;
+  month: string;
+  recipient: string;
+  state: DeliveryState;
+  error: {code?: string; message?: string} | null;
+  createdAt: string;
+  sentAt: string | null;
+  statusUrl: string;
+};
+
 export function artifactStateLabel(state: string): string {
   switch (state) {
     case "PENDING":
@@ -282,6 +299,23 @@ export function artifactStateLabel(state: string): string {
       return "已就緒（READY）";
     case "FAILED":
       return "產生失敗（FAILED）";
+    default:
+      return state;
+  }
+}
+
+export function deliveryStateLabel(state: string): string {
+  switch (state) {
+    case "QUEUED":
+      return "排隊中（QUEUED）";
+    case "SENDING":
+      return "寄送中（SENDING）";
+    case "SENT":
+      return "已寄出（SENT）";
+    case "FAILED":
+      return "寄送失敗（FAILED）";
+    case "UNKNOWN":
+      return "結果不明（UNKNOWN）";
     default:
       return state;
   }
