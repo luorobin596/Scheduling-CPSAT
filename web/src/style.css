@@ -78,5 +78,14 @@ th,td {padding: .5rem; border: 1px solid #c5d2ca; text-align: center; vertical-a
 .report-badge-FAILED {background: #fee2e2; color: #7f1d1d; border-color: #fca5a5;}
 .btn-link {display: inline-block; padding: .48rem .95rem; background: #1e4b40; color: white; border: 1px solid #163b32; border-radius: .35rem; text-decoration: none; font-weight: 600;}
 .btn-link:hover {background: #163b32;}
+.delivery-box {margin-top: .85rem; padding-top: .75rem; border-top: 1px solid #d5e0da;}
+.delivery-box h4, .delivery-history h4 {margin: 0 0 .4rem; font-size: .96rem; color: #0f2942;}
+.delivery-history {margin-top: .75rem; padding-top: .65rem; border-top: 1px dashed #cbd5e1;}
+.delivery-list {list-style: none; padding: 0; margin: .4rem 0 0; display: flex; flex-direction: column; gap: .45rem;}
+.delivery-item {background: #f8fafc; border: 1px solid #cbd5e1; border-radius: .4rem; padding: .5rem .75rem; font-size: .9rem;}
+.delivery-badge-SENT {background: #dcfce7; color: #14532d; border-color: #86efac;}
+.delivery-badge-QUEUED, .delivery-badge-SENDING {background: #fef9c3; color: #713f12; border-color: #fde047;}
+.delivery-badge-FAILED {background: #fee2e2; color: #7f1d1d; border-color: #fca5a5;}
+.delivery-badge-UNKNOWN {background: #ffedd5; color: #7c2d12; border-color: #fdba74;}
 
 

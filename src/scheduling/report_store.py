@@ -482,6 +482,36 @@ class ReportDeliveryMixin:
                 db.execute("UPDATE reports SET pdf_state='PENDING' WHERE pdf_state='BUILDING'")
         return {"resetHtmlReportIds": html_ids, "resetPdfReportIds": pdf_ids}
 
+    def lookup_delivery_idempotency(
+        self,
+        scope: str,
+        *,
+        report_id: str | UUID,
+        recipient: str,
+        key: str,
+    ) -> dict[str, Any] | None:
+        """Return canonical 202 receipt if key was already recorded; raise IDEMPOTENCY_CONFLICT on payload mismatch."""
+        if not isinstance(key, str) or not key:
+            raise ValueError("Idempotency key must be a non-empty string")
+        recipient_clean = _validate_recipient(recipient)
+        report_id_str = canon_uuid(report_id)
+        request_hash = digest({"reportId": report_id_str, "recipient": recipient_clean})
+        with self.connect() as db:
+            replay = db.execute(
+                """SELECT request_hash, response_json FROM idempotency_requests
+                WHERE workspace_id=? AND operation='delivery_create' AND request_key=?""",
+                (scope, key),
+            ).fetchone()
+            if replay is None:
+                return None
+            if replay["request_hash"] != request_hash:
+                raise Conflict("IDEMPOTENCY_CONFLICT")
+            receipt = json.loads(replay["response_json"])
+            row = self._fetch_delivery_joined(db, scope, receipt["deliveryId"])
+            if row is None:
+                raise NotFound("DELIVERY_NOT_FOUND")
+            return _format_delivery_creation_receipt(row)
+
     def create_delivery(
         self,
         scope: str,
@@ -604,3 +634,43 @@ class ReportDeliveryMixin:
                 (scope, canon_uuid(report_id)),
             ).fetchall()
         return [_format_delivery_row(row) for row in rows]
+
+    def recover_deliveries_on_startup(self) -> dict[str, list[str]]:
+        """Mark interrupted SENDING deliveries as UNKNOWN and stale QUEUED as FAILED; never auto-resend on restart."""
+        unknown_err = encoded(
+            {
+                "code": "DELIVERY_INTERRUPTED_UNKNOWN",
+                "message": "寄送途中服務中斷，無法確認郵件伺服器是否已接受此封信件，請先確認收件匣後再決定是否重新寄送",
+            }
+        )
+        failed_err = encoded(
+            {
+                "code": "DELIVERY_INTERRUPTED_BEFORE_SEND",
+                "message": "服務重啟時此筆寄送尚未送出，已取消自動補寄，請由管理者明確重新發起",
+            }
+        )
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            unknown_ids = [
+                row["id"]
+                for row in db.execute(
+                    "SELECT id FROM deliveries WHERE state='SENDING' ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            ]
+            if unknown_ids:
+                db.execute(
+                    "UPDATE deliveries SET state='UNKNOWN', error_json=? WHERE state='SENDING'",
+                    (unknown_err,),
+                )
+            failed_ids = [
+                row["id"]
+                for row in db.execute(
+                    "SELECT id FROM deliveries WHERE state='QUEUED' ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            ]
+            if failed_ids:
+                db.execute(
+                    "UPDATE deliveries SET state='FAILED', error_json=? WHERE state='QUEUED'",
+                    (failed_err,),
+                )
+        return {"unknownDeliveryIds": unknown_ids, "failedDeliveryIds": failed_ids}

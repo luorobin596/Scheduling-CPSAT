@@ -1,4 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from "react";
+import {ReportDeliveryPanel} from "./ReportDeliveryPanel";
 import {
   artifactStateLabel,
   jobStateLabel,
@@ -679,6 +680,12 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
                     </button>
                   )}
                 </div>
+
+                <ReportDeliveryPanel
+                  key={activeDetail.report.reportId}
+                  report={activeDetail.report}
+                  formatCreatedAt={formatCreatedAt}
+                />
               </>
             ) : (
               <div className="action-bar">

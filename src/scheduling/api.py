@@ -14,6 +14,7 @@ from pydantic import Field
 
 from .calendar import RequestConflict, expand
 from .contracts import Configuration, Month, Payload
+from .delivery_service import DeliveryService
 from .policy import default_presentation
 from .report_service import ReportService
 from .report_store import DEFAULT_REPORT_TEMPLATE_VERSION
@@ -43,6 +44,10 @@ class CreateReportRequest(Payload):
 
 class RetryReportRequest(Payload):
     artifacts: list[Literal["html", "pdf"]] = Field(default_factory=lambda: ["html", "pdf"], min_length=1)
+
+
+class CreateDeliveryRequest(Payload):
+    recipient: str = Field(min_length=1, max_length=320)
 
 
 def draft(month):
@@ -191,10 +196,25 @@ def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> di
     }
 
 
-def create_app(database=None, *, worker_target=None, start_executor: bool = True, pdf_renderer=None):
+def _format_delivery_view(delivery: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **delivery,
+        "statusUrl": f"/api/deliveries/{delivery['deliveryId']}",
+    }
+
+
+def create_app(
+    database=None,
+    *,
+    worker_target=None,
+    start_executor: bool = True,
+    pdf_renderer=None,
+    mail_sender=None,
+):
     storage: Repository | None = None
     executor_ref: RunExecutor | None = None
     report_service_ref: ReportService | None = None
+    delivery_service_ref: DeliveryService | None = None
 
     def repository() -> Repository:
         nonlocal storage
@@ -212,6 +232,13 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
             app.state.report_service = report_service_ref
         return report_service_ref
 
+    def deliveries() -> DeliveryService:
+        nonlocal delivery_service_ref
+        if delivery_service_ref is None:
+            delivery_service_ref = DeliveryService(repository(), mail_sender=mail_sender)
+            app.state.delivery_service = delivery_service_ref
+        return delivery_service_ref
+
     def executor() -> RunExecutor:
         nonlocal executor_ref
         if executor_ref is None:
@@ -227,11 +254,14 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
     async def lifespan(_app: FastAPI):
         repo = repository()
         rep_svc = reports()
+        deliv_svc = deliveries()
         runner = executor()
         _app.state.repository = repo
         _app.state.report_service = rep_svc
+        _app.state.delivery_service = deliv_svc
         _app.state.executor = runner
         rep_svc.start()
+        deliv_svc.start()
         if start_executor:
             runner.start()
         try:
@@ -239,6 +269,7 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
         finally:
             if start_executor:
                 runner.stop()
+            deliv_svc.stop()
             rep_svc.stop()
 
     app = FastAPI(title="診所排班", lifespan=lifespan)
@@ -513,6 +544,57 @@ def create_app(database=None, *, worker_target=None, start_executor: bool = True
             status_code=202,
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.post("/api/reports/{report_id}/deliveries", status_code=202)
+    def create_report_delivery(
+        report_id: UUID,
+        body: CreateDeliveryRequest,
+        idempotency_key: Annotated[str, Header(min_length=1)],
+    ):
+        if not idempotency_key.strip():
+            return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
+        repo = repository()
+        scope = repo.workspace()
+        try:
+            receipt = deliveries().create_and_dispatch(
+                scope,
+                report_id,
+                recipient=body.recipient,
+                idempotency_key=idempotency_key,
+            )
+        except Conflict as exc:
+            if exc.code == "MAIL_NOT_CONFIGURED":
+                return error(409, "MAIL_NOT_CONFIGURED", "尚未設定 SMTP 郵件伺服器，仍可檢視網頁報告與下載 PDF")
+            if exc.code == "REPORT_NOT_READY":
+                return error(409, "REPORT_NOT_READY", "本版網頁報告或 PDF 尚未就緒，請稍後再寄送")
+            raise
+        except NotFound:
+            raise
+        except ValueError as exc:
+            return error(422, "INVALID_RECIPIENT", str(exc))
+        return JSONResponse(
+            {"data": _format_delivery_view(receipt)},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/reports/{report_id}/deliveries")
+    def list_report_deliveries(report_id: UUID):
+        repo = repository()
+        scope = repo.workspace()
+        if repo.get_report(scope, report_id) is None:
+            raise NotFound("REPORT_NOT_FOUND")
+        items = [_format_delivery_view(d) for d in repo.list_deliveries(scope, report_id)]
+        return JSONResponse({"data": {"items": items}}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/deliveries/{delivery_id}")
+    def get_delivery(delivery_id: UUID):
+        repo = repository()
+        scope = repo.workspace()
+        item = repo.get_delivery(scope, delivery_id)
+        if item is None:
+            raise NotFound("DELIVERY_NOT_FOUND")
+        return JSONResponse({"data": _format_delivery_view(item)}, headers={"Cache-Control": "no-store"})
 
     @app.get("/settings", include_in_schema=False)
     def settings():
