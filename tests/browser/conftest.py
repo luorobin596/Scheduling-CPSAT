@@ -51,6 +51,8 @@ def live_url(tmp_path_factory):
             "127.0.0.1",
             "--port",
             str(port),
+            "--timeout-keep-alive",
+            "65",
             "--log-level",
             "error",
         ],
@@ -85,7 +87,6 @@ def live_url(tmp_path_factory):
 def browser_type_launch_args(browser_type_launch_args):
     launch_args = {
         **browser_type_launch_args,
-        "channel": "chrome",
         "args": [
             *browser_type_launch_args.get("args", []),
             "--disable-dev-shm-usage",
@@ -95,3 +96,33 @@ def browser_type_launch_args(browser_type_launch_args):
     if sys.platform == "linux":
         launch_args["chromium_sandbox"] = False
     return launch_args
+
+
+@pytest.fixture(scope="session")
+def _shared_browser_context(browser, browser_context_args):
+    ctx = browser.new_context(**browser_context_args)
+    try:
+        yield ctx
+    finally:
+        ctx.close()
+
+
+@pytest.fixture
+def context(_shared_browser_context):
+    try:
+        yield _shared_browser_context
+    finally:
+        _shared_browser_context.unroute_all()
+        _shared_browser_context.clear_cookies()
+        for pg in list(_shared_browser_context.pages):
+            pg.close()
+
+
+@pytest.fixture
+def page(context):
+    pg = context.new_page()
+    try:
+        yield pg
+    finally:
+        if not pg.is_closed():
+            pg.close()

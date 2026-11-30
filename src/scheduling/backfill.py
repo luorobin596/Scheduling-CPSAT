@@ -40,6 +40,7 @@ from .rest import MonthInput
 from .scoring import (
     compute_weekly_targets,
     extract_month_metrics,
+    pattern_sets,
     score as independent_score,
 )
 from .validation import final_violations, violations
@@ -362,6 +363,69 @@ def backfill_normal_snapshot(
     shift_counts: Counter[tuple[date, UUID]] = Counter((r.date, r.shift_id) for r in normal_actual)
     filled_on_rest: dict[tuple[UUID, date], list[Assignment]] = defaultdict(list)
 
+    # Weekly-target upper-bound guardrail (CPF-REQ-024/025/026):
+    # Backfill on applicable weekdays may not push any staff's weekly late/AC/early counts
+    # above configured mode targets (or above an already-exceeded normal count).
+    cp = config.comfort_policy
+    applicable_weekdays = frozenset(cp.applicable_weekdays)
+    late_sets, early_sets, comb_set, _ = pattern_sets(config)
+    cap_late = cp.ac_target + cp.other_late_target
+    cap_ac = cp.ac_target
+    cap_early = cp.early_target
+    week_idx_by_week = {w: i for i, w in enumerate(wt.weeks)}
+    staff_idx_by_id = {sid: i for i, sid in enumerate(ft_ids)}
+    cur_late = [list(row) for row in normal_metrics.late]
+    cur_ac = [list(row) for row in normal_metrics.ac]
+    cur_early = [list(row) for row in normal_metrics.early]
+    limit_late = [[max(cap_late, v) for v in row] for row in normal_metrics.late]
+    limit_ac = [[max(cap_ac, v) for v in row] for row in normal_metrics.ac]
+    limit_early = [[max(cap_early, v) for v in row] for row in normal_metrics.early]
+
+    def _weekly_pattern_deltas(
+        sid: UUID, day_date: date, cand_rows: Sequence[Assignment]
+    ) -> tuple[int, int, int, int, int] | None:
+        day = days_by_date[day_date]
+        if day.weekday not in applicable_weekdays:
+            return None
+        wi = week_idx_by_week[day.week_index]
+        pi = staff_idx_by_id[sid]
+        prev_shifts = frozenset(a.shift_id for a in filled_on_rest[sid, day_date])
+        new_shifts = prev_shifts | frozenset(a.shift_id for a in cand_rows)
+        d_late = int(new_shifts in late_sets) - int(prev_shifts in late_sets)
+        d_ac = int(comb_set is not None and new_shifts == comb_set) - int(
+            comb_set is not None and prev_shifts == comb_set
+        )
+        d_early = int(new_shifts in early_sets) - int(prev_shifts in early_sets)
+        return wi, pi, d_late, d_ac, d_early
+
+    def _weekly_candidate_check(
+        sid: UUID, day_date: date, cand_rows: Sequence[Assignment]
+    ) -> tuple[bool, int]:
+        deltas = _weekly_pattern_deltas(sid, day_date, cand_rows)
+        if deltas is None:
+            return True, 0
+        wi, pi, d_late, d_ac, d_early = deltas
+        next_late = cur_late[wi][pi] + d_late
+        next_ac = cur_ac[wi][pi] + d_ac
+        next_early = cur_early[wi][pi] + d_early
+        if (
+            next_late > limit_late[wi][pi]
+            or next_ac > limit_ac[wi][pi]
+            or next_early > limit_early[wi][pi]
+        ):
+            return False, 0
+        def_before = (
+            max(0, cap_late - cur_late[wi][pi])
+            + max(0, cap_ac - cur_ac[wi][pi])
+            + max(0, cap_early - cur_early[wi][pi])
+        )
+        def_after = (
+            max(0, cap_late - next_late)
+            + max(0, cap_ac - next_ac)
+            + max(0, cap_early - next_early)
+        )
+        return True, def_before - def_after
+
     pre_rest_pairs: list[tuple[UUID, date]] = [
         (sid, rest_day)
         for sid in ft_ids
@@ -412,8 +476,8 @@ def backfill_normal_snapshot(
 
     round_idx = 0
     while True:
-        double_candidates: list[tuple[int, bytes, UUID, date, tuple[Assignment, ...]]] = []
-        single_candidates: list[tuple[int, bytes, UUID, date, tuple[Assignment, ...]]] = []
+        double_candidates: list[tuple[int, int, bytes, UUID, date, tuple[Assignment, ...]]] = []
+        single_candidates: list[tuple[int, int, bytes, UUID, date, tuple[Assignment, ...]]] = []
 
         for sid, day_date in pre_rest_pairs:
             opts = _eligible_single_options(sid, day_date)
@@ -428,28 +492,54 @@ def backfill_normal_snapshot(
                     if _shifts_overlap(shifts, a1.shift_id, a2.shift_id):
                         continue
                     pair = (a1, a2)
+                    ok, deficit_gain = _weekly_candidate_check(sid, day_date, pair)
+                    if not ok:
+                        continue
                     double_candidates.append(
-                        (cur_mins, _tie_break_digest(effective_seed, sid, day_date, pair), sid, day_date, pair)
+                        (
+                            cur_mins,
+                            -deficit_gain,
+                            _tie_break_digest(effective_seed, sid, day_date, pair),
+                            sid,
+                            day_date,
+                            pair,
+                        )
                     )
             if not double_candidates:
                 for opt in opts:
                     single = (opt,)
+                    ok, deficit_gain = _weekly_candidate_check(sid, day_date, single)
+                    if not ok:
+                        continue
                     single_candidates.append(
-                        (cur_mins, _tie_break_digest(effective_seed, sid, day_date, single), sid, day_date, single)
+                        (
+                            cur_mins,
+                            -deficit_gain,
+                            _tie_break_digest(effective_seed, sid, day_date, single),
+                            sid,
+                            day_date,
+                            single,
+                        )
                     )
 
         if double_candidates:
-            double_candidates.sort(key=lambda item: (item[0], item[1]))
-            _, _, chosen_sid, chosen_date, chosen_rows = double_candidates[0]
+            double_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            _, _, _, chosen_sid, chosen_date, chosen_rows = double_candidates[0]
             tier: BackfillTier = "DOUBLE"
         elif single_candidates:
-            single_candidates.sort(key=lambda item: (item[0], item[1]))
-            _, _, chosen_sid, chosen_date, chosen_rows = single_candidates[0]
+            single_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            _, _, _, chosen_sid, chosen_date, chosen_rows = single_candidates[0]
             tier = "SINGLE"
         else:
             break
 
         round_idx += 1
+        deltas = _weekly_pattern_deltas(chosen_sid, chosen_date, chosen_rows)
+        if deltas is not None:
+            wi, pi, d_late, d_ac, d_early = deltas
+            cur_late[wi][pi] += d_late
+            cur_ac[wi][pi] += d_ac
+            cur_early[wi][pi] += d_early
         before = current_minutes[chosen_sid]
         added = sum(shift_minutes[a.shift_id] for a in chosen_rows)
         after = before + added

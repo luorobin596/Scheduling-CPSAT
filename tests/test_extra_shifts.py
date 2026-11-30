@@ -815,7 +815,7 @@ def test_final_violations_catches_unopened_cell_unknown_shift_metadata_tamper_an
     }
     cfg["roleBindings"] = {"extraRoleIds": [r1, r2], "specialPairRoleId": None}
     cfg["comfortPolicy"] = {
-        "applicableWeekdays": [1],
+        "applicableWeekdays": [],
         "acTarget": 0,
         "otherLateTarget": 0,
         "earlyTarget": 0,
@@ -888,4 +888,513 @@ def test_final_violations_catches_unopened_cell_unknown_shift_metadata_tamper_an
     tampered_norm = replace(norm_res, score=(999, *norm_res.score[1:]))
     with pytest.raises(ValueError, match="normal_result"):
         apply_month_backfill(tampered_norm)
+
+
+# ---------------------------------------------------------------------------
+# Option A (CPF-REQ-024..026): Backfill weekly-target upper-bound guardrail
+# ---------------------------------------------------------------------------
+
+
+def _make_weekly_guardrail_config(
+    *,
+    month: str = "2026-12",
+    include_saturday: bool = False,
+    fixed_four_late_mon_thu: bool = False,
+) -> tuple[dict, UUID, UUID, UUID, UUID, UUID, UUID]:
+    """Minimal 2-FT week fixture with standard clinic comfort targets (1 AC, 2 other late, 2 early)."""
+    s_a, s_b, s_c = uid(910), uid(911), uid(912)
+    r_ortho = uid(920)
+    p1, p2 = uid(930), uid(931)
+
+    open_wds = [1, 2, 3, 4, 5, 6] if include_saturday else [1, 2, 3, 4, 5]
+    closed_wds = [0] if include_saturday else [0, 6]
+    weekly_open = [{"weekday": wd, "shiftIds": [s_a, s_b, s_c]} for wd in (1, 2, 3, 4, 5)]
+    if include_saturday:
+        weekly_open.append({"weekday": 6, "shiftIds": [s_a, s_b]})
+
+    slots = []
+    for wd in (1, 2, 3, 4, 5):
+        for sid in (s_a, s_b, s_c):
+            slots.append(
+                {
+                    "weekday": wd,
+                    "shiftId": sid,
+                    "targetCount": 2,
+                    "minimumFullTime": 0,
+                    "maximumCount": 2,
+                    "roleId": r_ortho,
+                }
+            )
+    if include_saturday:
+        for sid in (s_a, s_b):
+            slots.append(
+                {
+                    "weekday": 6,
+                    "shiftId": sid,
+                    "targetCount": 2,
+                    "minimumFullTime": 0,
+                    "maximumCount": 2,
+                    "roleId": r_ortho,
+                }
+            )
+
+    fixed_assignments = []
+    if fixed_four_late_mon_thu:
+        for idx, wd in enumerate((1, 2, 3, 4), start=1):
+            fixed_assignments.append(
+                {
+                    "templateId": uid(940 + idx),
+                    "weekday": wd,
+                    "shiftId": s_c,
+                    "roleId": r_ortho,
+                    "staffId": p1,
+                    "allowSubstitution": False,
+                }
+            )
+
+    cfg = {
+        "schemaVersion": 1,
+        "calendar": {"timezone": "Asia/Taipei", "closedWeekdays": closed_wds, "weeklyOpen": weekly_open},
+        "shifts": [
+            {"shiftId": s_a, "name": "早", "startTime": "08:00", "endTime": "12:00", "paidMinutes": 240},
+            {"shiftId": s_b, "name": "午", "startTime": "13:30", "endTime": "17:30", "paidMinutes": 240},
+            {"shiftId": s_c, "name": "晚", "startTime": "17:30", "endTime": "21:30", "paidMinutes": 240},
+        ],
+        "roles": [{"roleId": r_ortho, "name": "骨科", "weeklyOpen": deepcopy(weekly_open)}],
+        "coverage": {"countingMode": "INDEPENDENT", "slots": slots, "dailyDistinctMinimums": []},
+        "staff": [
+            {
+                "staffId": p1,
+                "employeeNumber": None,
+                "employmentType": "FT",
+                "name": "正職甲",
+                "roleIds": [r_ortho],
+                "availableWeekly": deepcopy(weekly_open),
+            },
+            {
+                "staffId": p2,
+                "employeeNumber": None,
+                "employmentType": "FT",
+                "name": "正職乙",
+                "roleIds": [r_ortho],
+                "availableWeekly": deepcopy(weekly_open),
+            },
+        ],
+        "fixedAssignments": fixed_assignments,
+        "period": {"month": month, "closedDates": []},
+        "requests": [
+            {"staffId": p1, "submissionState": "SUBMITTED", "days": []},
+            {"staffId": p2, "submissionState": "SUBMITTED", "days": []},
+        ],
+        "mode": "COMFORT",
+        "roleBindings": {"extraRoleIds": [r_ortho], "specialPairRoleId": None},
+        "comfortPolicy": {
+            "applicableWeekdays": [1, 2, 3, 4, 5],
+            "acTarget": 1,
+            "otherLateTarget": 2,
+            "earlyTarget": 2,
+            "patternMapping": {
+                "late": [[s_a, s_c], [s_b, s_c], [s_c]],
+                "early": [[s_a, s_b], [s_a], [s_b]],
+                "combination": [s_a, s_c],
+                "other": [[s_b, s_c], [s_a, s_b]],
+            },
+        },
+        "presentation": {
+            "roleTextColors": {},
+            "sourceColors": {
+                "personal": "#cfe2f3",
+                "systemRest": "#d9ead3",
+                "extra": "#d9ead3",
+                "roleClosure": "#f4cccc",
+                "clinicClosure": "#d9d9d9",
+            },
+        },
+    }
+    return cfg, UUID(s_a), UUID(s_b), UUID(s_c), UUID(r_ortho), UUID(p1), UUID(p2)
+
+
+def _baseline_normal_rows_for_month(
+    mi,
+    *,
+    p1: UUID,
+    p2: UUID,
+    u_a: UUID,
+    u_b: UUID,
+    u_c: UUID,
+    u_r: UUID,
+    p1_week_patterns: dict[date, tuple[UUID, ...]],
+    p2_overrides: dict[date, tuple[UUID, ...]] | None = None,
+) -> tuple[tuple[Assignment, ...], tuple[Assignment, ...]]:
+    """Construct legal in-month actual and boundary virtual assignments for every non-off/non-rest day."""
+    p1_rests = frozenset(mi.rest_plans[p1].rest_dates)
+    p2_rests = frozenset(mi.rest_plans[p2].rest_dates)
+    p2_overrides = p2_overrides or {}
+    actual: list[Assignment] = []
+    virtual: list[Assignment] = []
+    for d in mi.days:
+        if d.counts_for_month_metrics:
+            for sid, rests, overrides in ((p1, p1_rests, p1_week_patterns), (p2, p2_rests, p2_overrides)):
+                if d.date in rests:
+                    continue
+                avail = d.available.get(sid, frozenset()) - d.off.get(sid, frozenset())
+                if not avail:
+                    continue
+                pats = overrides.get(d.date, (u_a, u_b))
+                for sh in pats:
+                    actual.append(Assignment(sid, d.date, sh, u_r))
+        elif d.virtual_weekly is not None:
+            for sid in (p1, p2):
+                fixed_shifts = [f.shift_id for f in d.weekly_pattern_fixed if f.staff_id == sid]
+                if fixed_shifts:
+                    chosen = tuple(dict.fromkeys([*fixed_shifts, u_b if u_b not in fixed_shifts else u_a]))[:2]
+                else:
+                    chosen = (u_a, u_b)
+                for sh in chosen:
+                    if sh in d.weekly_pattern_open_shifts:
+                        virtual.append(Assignment(sid, d.date, sh, u_r))
+    return tuple(actual), tuple(virtual)
+
+
+def test_backfill_weekly_target_guardrail_blocks_fourth_late_and_picks_early_double():
+    """CPF-REQ-024/025/026: When a staff already has 3 late + 1 early in a week, backfill never creates a 4th late day."""
+    cfg, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(month="2026-12", include_saturday=True)
+    # 2026-12: 4 Sat + 4 Sun - 4 Sun closed = 4 days allowance (32h). Give p1 3 full-offs (24h) -> 1 system pre-rest (8h) on Fri 12/11.
+    # Give p2 4 full-offs (32h) -> 0 system pre-rests.
+    cfg["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-12", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    mi = build_month_input(cfg, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+
+    # Week of 2026-12-07..11: p1 works 3 late (12/7 AC, 12/8 BC, 12/9 BC) + 1 early (12/10 AB), pre-rest on 12/11.
+    p1_week = {
+        date(2026, 12, 7): (u_a, u_c),
+        date(2026, 12, 8): (u_b, u_c),
+        date(2026, 12, 9): (u_b, u_c),
+        date(2026, 12, 10): (u_a, u_b),
+    }
+
+    # Case 1: On Fri, targetCount=1 (maximumCount=2) for A and B, targetCount=2 for C; p2 works A+B -> ONLY C has shortfall on 12/11!
+    cfg_only_c = deepcopy(cfg)
+    for slot in cfg_only_c["coverage"]["slots"]:
+        if slot["weekday"] == 5 and slot["shiftId"] in (str(u_a), str(u_b)):
+            slot["targetCount"] = 1
+            slot["maximumCount"] = 2
+    mi_only_c = build_month_input(cfg_only_c, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+    normal_only_c, virt_only_c = _baseline_normal_rows_for_month(
+        mi_only_c, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_week
+    )
+    res_only_c = backfill_normal_snapshot(mi_only_c, normal_only_c, virt_only_c, seed=7)
+    assert res_only_c.validation_errors == ()
+    # MUST NOT backfill C on 12/11 because p1 already has 3 late days in that week!
+    assert res_only_c.final_snapshot.backfill_assignments == ()
+    assert res_only_c.final_snapshot.pre_rest_traces[0].status == "UNFILLED"
+
+    # Case 2: On 2026-12-11, A, B, and C ALL have shortfalls (p2 works A+B with target=2 -> A gap=1, B gap=1, C gap=2).
+    normal_abc, virt_abc = _baseline_normal_rows_for_month(
+        mi, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_week
+    )
+    for test_seed in range(16):
+        res_abc = backfill_normal_snapshot(mi, normal_abc, virt_abc, seed=test_seed)
+        assert res_abc.validation_errors == ()
+        bf_shifts = {a.shift_id for a in res_abc.final_snapshot.backfill_assignments}
+        assert bf_shifts == {u_a, u_b}, f"seed={test_seed} picked {bf_shifts} instead of early double A+B"
+
+
+def test_backfill_weekly_target_guardrail_allows_non_applicable_saturday_and_blocks_exceeded_normal():
+    """Saturday (outside applicableWeekdays) remains backfillable; pre-existing >cap normal late count cannot grow."""
+    # Part A: Saturday pre-rest backfill is NOT blocked even when Mon-Fri already hit 3 late + 2 early.
+    cfg, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(month="2026-12", include_saturday=True)
+    cfg["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-01", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    mi_sat = build_month_input(cfg, seed=0, selected_rests={p1: [date(2026, 12, 12)], p2: []})
+    p1_full_week = {
+        date(2026, 12, 7): (u_a, u_c),
+        date(2026, 12, 8): (u_b, u_c),
+        date(2026, 12, 9): (u_b, u_c),
+        date(2026, 12, 10): (u_a, u_b),
+        date(2026, 12, 11): (u_a, u_b),
+    }
+    normal_sat, virt_sat = _baseline_normal_rows_for_month(
+        mi_sat, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_full_week
+    )
+    res_sat = backfill_normal_snapshot(mi_sat, normal_sat, virt_sat, seed=3)
+    assert res_sat.validation_errors == ()
+    assert {a.shift_id for a in res_sat.final_snapshot.backfill_assignments} == {u_a, u_b}
+    assert all(a.date == date(2026, 12, 12) for a in res_sat.final_snapshot.backfill_assignments)
+
+    # Part B: Normal schedule already has 4 fixed late days (Mon-Thu) > cap 3 -> Fri backfill MUST pick A+B, never C!
+    cfg_over, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(
+        month="2026-12", include_saturday=True, fixed_four_late_mon_thu=True
+    )
+    cfg_over["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg_over["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-12", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    mi_over = build_month_input(cfg_over, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+    p1_four_late = {
+        d.date: (u_b, u_c)
+        for d in mi_over.in_month_days
+        if d.counts_for_month_metrics and d.weekday in (1, 2, 3, 4)
+    }
+    normal_over, virt_over = _baseline_normal_rows_for_month(
+        mi_over, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_four_late
+    )
+    res_over = backfill_normal_snapshot(mi_over, normal_over, virt_over, seed=5)
+    assert res_over.validation_errors == ()
+    assert {a.shift_id for a in res_over.final_snapshot.backfill_assignments} == {u_a, u_b}
+
+    # Part B2: With 4 fixed late days > cap 3 and ONLY C shortfall on 12/11 -> MUST stay UNFILLED,
+    # and tampering a 5th late day MUST be rejected by final_violations!
+    cfg_over_c = deepcopy(cfg_over)
+    for slot in cfg_over_c["coverage"]["slots"]:
+        if slot["weekday"] == 5 and slot["shiftId"] in (str(u_a), str(u_b)):
+            slot["targetCount"] = 1
+            slot["maximumCount"] = 2
+    mi_over_c = build_month_input(cfg_over_c, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+    normal_over_c, virt_over_c = _baseline_normal_rows_for_month(
+        mi_over_c, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_four_late
+    )
+    res_over_c = backfill_normal_snapshot(mi_over_c, normal_over_c, virt_over_c, seed=5)
+    assert res_over_c.validation_errors == ()
+    assert res_over_c.final_snapshot.backfill_assignments == ()
+    assert res_over_c.final_snapshot.pre_rest_traces[0].status == "UNFILLED"
+
+    bad_fifth_late = Assignment(p1, date(2026, 12, 11), u_c, u_r)
+    tampered_fifth = replace(
+        res_over_c.final_snapshot,
+        assignments=tuple(
+            sorted((*normal_over_c, bad_fifth_late), key=lambda a: (a.date, str(a.shift_id), str(a.role_id), str(a.staff_id)))
+        ),
+        backfill_assignments=(bad_fifth_late,),
+    )
+    assert "BACKFILL_EXCEEDS_WEEKLY_TARGET" in final_violations(mi_over_c, res_over_c.normal_snapshot, tampered_fifth)
+
+
+def test_final_violations_rejects_backfill_exceeding_weekly_target():
+    """Independent validator catches any FinalSnapshot whose backfill pushes a staff over weekly targets."""
+    cfg, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(month="2026-12", include_saturday=True)
+    for slot in cfg["coverage"]["slots"]:
+        if slot["weekday"] == 5 and slot["shiftId"] in (str(u_a), str(u_b)):
+            slot["targetCount"] = 1
+            slot["maximumCount"] = 2
+    cfg["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-12", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    mi = build_month_input(cfg, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+    p1_week = {
+        date(2026, 12, 7): (u_a, u_c),
+        date(2026, 12, 8): (u_b, u_c),
+        date(2026, 12, 9): (u_b, u_c),
+        date(2026, 12, 10): (u_a, u_b),
+    }
+    normal_rows, virt_rows = _baseline_normal_rows_for_month(
+        mi, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_week
+    )
+    res = backfill_normal_snapshot(mi, normal_rows, virt_rows, seed=0)
+    bad_row = Assignment(p1, date(2026, 12, 11), u_c, u_r)
+    tampered_final = replace(
+        res.final_snapshot,
+        assignments=tuple(sorted((*normal_rows, bad_row), key=lambda a: (a.date, str(a.shift_id), str(a.role_id), str(a.staff_id)))),
+        backfill_assignments=(bad_row,),
+    )
+    errs = final_violations(mi, res.normal_snapshot, tampered_final)
+    assert "BACKFILL_EXCEEDS_WEEKLY_TARGET" in errs
+
+
+def test_backfill_equal_hours_prefers_deficit_reducing_pattern():
+    """CPF-REQ-025: When AC, BC, AB are all legal at equal hours, AC (deficit_gain=2) beats BC/AB (deficit_gain=1)."""
+    cfg, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(month="2026-12", include_saturday=True)
+    # p1 takes 12/10 FULL_OFF + 12/05, 12/19 FULL_OFF (24h personal -> 1 system pre-rest on Fri 12/11).
+    cfg["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-10", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-12", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    mi = build_month_input(cfg, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+    # Week 2 normal for p1: 2 late (BC, BC), 0 AC, 1 early (AB) -> all 3 doubles (AC, BC, AB) are within caps!
+    # AC reduces BOTH late and AC deficits (deficit_gain=2) vs BC/AB (deficit_gain=1).
+    p1_week = {
+        date(2026, 12, 7): (u_b, u_c),
+        date(2026, 12, 8): (u_b, u_c),
+        date(2026, 12, 9): (u_a, u_b),
+    }
+    normal_rows, virt_rows = _baseline_normal_rows_for_month(
+        mi, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_week
+    )
+    for test_seed in range(16):
+        res = backfill_normal_snapshot(mi, normal_rows, virt_rows, seed=test_seed)
+        assert res.validation_errors == ()
+        bf_shifts = {a.shift_id for a in res.final_snapshot.backfill_assignments}
+        assert bf_shifts == {u_a, u_c}, f"seed={test_seed} picked {bf_shifts} instead of deficit_gain=2 AC"
+
+
+def test_backfill_enforces_ac_and_early_caps_independently():
+    """CPF-REQ-024: cap_ac and cap_early each independently block backfill and fail final_violations if tampered."""
+    cfg, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(month="2026-12", include_saturday=True)
+    cfg["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-12", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    mi = build_month_input(cfg, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+
+    # Week 2 normal for p1: 2 late (AC + BC), 1 AC (AT CAP!), 2 early (AB + AB, AT CAP!).
+    # On 12/11 with A, B, C shortfalls: AC blocked by cap_ac=1, AB blocked by cap_early=2 -> MUST pick BC!
+    p1_ac_and_early_full = {
+        date(2026, 12, 7): (u_a, u_c),
+        date(2026, 12, 8): (u_b, u_c),
+        date(2026, 12, 9): (u_a, u_b),
+        date(2026, 12, 10): (u_a, u_b),
+    }
+    normal_rows, virt_rows = _baseline_normal_rows_for_month(
+        mi, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_ac_and_early_full
+    )
+    for test_seed in range(16):
+        res = backfill_normal_snapshot(mi, normal_rows, virt_rows, seed=test_seed)
+        assert res.validation_errors == ()
+        bf_shifts = {a.shift_id for a in res.final_snapshot.backfill_assignments}
+        assert bf_shifts == {u_b, u_c}, f"seed={test_seed} picked {bf_shifts} instead of BC"
+
+    # Tampering AC (violates cap_ac=1) or AB (violates cap_early=2) MUST trigger BACKFILL_EXCEEDS_WEEKLY_TARGET!
+    res_base = backfill_normal_snapshot(mi, normal_rows, virt_rows, seed=0)
+    for bad_pair in ((u_a, u_c), (u_a, u_b)):
+        bad_rows = tuple(Assignment(p1, date(2026, 12, 11), sh, u_r) for sh in bad_pair)
+        tampered = replace(
+            res_base.final_snapshot,
+            assignments=tuple(
+                sorted((*normal_rows, *bad_rows), key=lambda a: (a.date, str(a.shift_id), str(a.role_id), str(a.staff_id)))
+            ),
+            backfill_assignments=bad_rows,
+        )
+        assert "BACKFILL_EXCEEDS_WEEKLY_TARGET" in final_violations(mi, res_base.normal_snapshot, tampered)
+
+    # When C is full (only A and B have shortfalls) and early is already at cap 2 -> MUST remain UNFILLED!
+    cfg_only_ab = deepcopy(cfg)
+    for slot in cfg_only_ab["coverage"]["slots"]:
+        if slot["weekday"] == 5 and slot["shiftId"] == str(u_c):
+            slot["targetCount"] = 1
+            slot["maximumCount"] = 2
+    mi_only_ab = build_month_input(cfg_only_ab, seed=0, selected_rests={p1: [date(2026, 12, 11)], p2: []})
+    normal_ab, virt_ab = _baseline_normal_rows_for_month(
+        mi_only_ab,
+        p1=p1,
+        p2=p2,
+        u_a=u_a,
+        u_b=u_b,
+        u_c=u_c,
+        u_r=u_r,
+        p1_week_patterns=p1_ac_and_early_full,
+        p2_overrides={date(2026, 12, 11): (u_c,)},
+    )
+    res_only_ab = backfill_normal_snapshot(mi_only_ab, normal_ab, virt_ab, seed=0)
+    assert res_only_ab.validation_errors == ()
+    assert res_only_ab.final_snapshot.backfill_assignments == ()
+    assert res_only_ab.final_snapshot.pre_rest_traces[0].status == "UNFILLED"
+
+
+def test_backfill_counts_special_closure_virtual_day_toward_weekly_cap():
+    """CPF-REQ-016/017/024: Virtual SPECIAL_CLOSURE_SHORT_WEEK late day counts toward weekly cap in backfill & validation."""
+    cfg, u_a, u_b, u_c, u_r, p1, p2 = _make_weekly_guardrail_config(month="2026-12", include_saturday=True)
+    # Special clinic closure on Fri 2026-12-25 triggers SPECIAL_CLOSURE_SHORT_WEEK virtual expansion for 12/25!
+    cfg["period"]["closedDates"] = ["2026-12-25"]
+    cfg["requests"][0]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    cfg["requests"][1]["days"] = [
+        {"date": "2026-12-05", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-12", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-19", "kind": "FULL_OFF", "offShiftIds": []},
+        {"date": "2026-12-26", "kind": "FULL_OFF", "offShiftIds": []},
+    ]
+    # Pre-rest on Thu 2026-12-24; in-month Mon-Wed has 2 late (12/21 AC, 12/22 BC) + 1 early (12/23 AB),
+    # and virtual Fri 2026-12-25 has 1 late (BC) -> total normal late = 3 (AT CAP!).
+    mi = build_month_input(cfg, seed=0, selected_rests={p1: [date(2026, 12, 24)], p2: []})
+    p1_week4 = {
+        date(2026, 12, 21): (u_a, u_c),
+        date(2026, 12, 22): (u_b, u_c),
+        date(2026, 12, 23): (u_a, u_b),
+    }
+    normal_rows, base_virt = _baseline_normal_rows_for_month(
+        mi, p1=p1, p2=p2, u_a=u_a, u_b=u_b, u_c=u_c, u_r=u_r, p1_week_patterns=p1_week4
+    )
+    # Replace p1's virtual 2026-12-25 assignment with B+C (late) so week 4 has 3 late (2 in-month + 1 virtual).
+    virt_rows = tuple(
+        [
+            a
+            for a in base_virt
+            if not (a.staff_id == p1 and a.date == date(2026, 12, 25))
+        ]
+        + [
+            Assignment(p1, date(2026, 12, 25), u_b, u_r),
+            Assignment(p1, date(2026, 12, 25), u_c, u_r),
+        ]
+    )
+
+    # With A, B, C shortfalls on Thu 12/24 -> MUST pick early A+B (never BC or AC!) across all seeds.
+    for test_seed in range(16):
+        res = backfill_normal_snapshot(mi, normal_rows, virt_rows, seed=test_seed)
+        assert res.validation_errors == ()
+        bf_shifts = {a.shift_id for a in res.final_snapshot.backfill_assignments}
+        assert bf_shifts == {u_a, u_b}, f"seed={test_seed} ignored virtual 12/25 late day and picked {bf_shifts}"
+
+    # Tampering C onto Thu 12/24 -> MUST trigger BACKFILL_EXCEEDS_WEEKLY_TARGET in independent validator!
+    res_base = backfill_normal_snapshot(mi, normal_rows, virt_rows, seed=0)
+    bad_c = Assignment(p1, date(2026, 12, 24), u_c, u_r)
+    tampered = replace(
+        res_base.final_snapshot,
+        assignments=tuple(
+            sorted((*normal_rows, bad_c), key=lambda a: (a.date, str(a.shift_id), str(a.role_id), str(a.staff_id)))
+        ),
+        backfill_assignments=(bad_c,),
+    )
+    assert "BACKFILL_EXCEEDS_WEEKLY_TARGET" in final_violations(mi, res_base.normal_snapshot, tampered)
+
+
 

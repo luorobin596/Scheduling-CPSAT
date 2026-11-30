@@ -630,7 +630,7 @@ class ReportDeliveryMixin:
             rows = db.execute(
                 f"""{_DELIVERY_SELECT}
                 WHERE d.workspace_id=? AND d.report_id=?
-                ORDER BY d.created_at ASC, d.id ASC""",
+                ORDER BY d.created_at ASC, d.rowid ASC""",
                 (scope, canon_uuid(report_id)),
             ).fetchall()
         return [_format_delivery_row(row) for row in rows]

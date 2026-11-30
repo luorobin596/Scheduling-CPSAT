@@ -406,8 +406,11 @@ def _encode_month_objectives(
                 if not is_voluntary_day:
                     inv = builder.make_bool_var("inv_single")
                     total_today = sum(ws_map.values())
-                    model.add(total_today == 1).only_enforce_if(inv)
-                    model.add(total_today >= 2).only_enforce_if(~inv)
+                    if max_shifts == 2:
+                        model.add(total_today + inv == 2)
+                    else:
+                        model.add(total_today == 1).only_enforce_if(inv)
+                        model.add(total_today >= 2).only_enforce_if(~inv)
                     monthly_single_terms[pi].append(inv)
                     weekly_single_terms[wi][pi].append(inv)
 

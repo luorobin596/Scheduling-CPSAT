@@ -19,6 +19,7 @@ T24。先以人工資料演練完整流程及中斷復原，再以核准實際�
 ### Modified Capabilities
 
 - `clinic-acceptance-profile` 的「當月輸入與展示選值」補入「用同一個診所月份追溯設定到寄送附件」驗收情境。
+- `comfort-scheduling` 的 `CPF-REQ-024`、`CPF-REQ-025`、`CPF-REQ-026` 補入適用星期系統預排休回補不得超過模式週目標上限之硬護欄，以及同工時優先縮減週目標缺口之排序規則（對話核准方案 A）。
 
 ## Impact
 
