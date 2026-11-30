@@ -469,6 +469,20 @@ def final_violations(
         )
         if final_snapshot.final_saturday_pair_count != rebuilt_final_sat:
             checks.append("FINAL_SATURDAY_PAIR_MISMATCH")
+        if backfill_list:
+            cp = config.comfort_policy
+            cap_late = cp.ac_target + cp.other_late_target
+            cap_ac = cp.ac_target
+            cap_early = cp.early_target
+            for wi in range(len(rebuilt_wt.weeks)):
+                if any(
+                    rebuilt_final_metrics.late[wi][pi] > max(cap_late, rebuilt_metrics.late[wi][pi])
+                    or rebuilt_final_metrics.ac[wi][pi] > max(cap_ac, rebuilt_metrics.ac[wi][pi])
+                    or rebuilt_final_metrics.early[wi][pi] > max(cap_early, rebuilt_metrics.early[wi][pi])
+                    for pi in range(len(ft_ids))
+                ):
+                    checks.append("BACKFILL_EXCEEDS_WEEKLY_TARGET")
+                    break
     else:
         rebuilt_final_metrics = None
 

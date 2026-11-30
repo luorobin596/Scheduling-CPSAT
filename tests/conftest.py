@@ -2,6 +2,12 @@ from copy import deepcopy
 import pytest
 
 
+def pytest_collection_modifyitems(items):
+    # Playwright sync fixtures start a session-scoped event loop in the main thread;
+    # run non-browser tests (some using asyncio.run()) first while preserving relative order.
+    items.sort(key=lambda item: 1 if "browser" in item.path.parts else 0)
+
+
 def uid(i):
     return f"00000000-0000-4000-8000-{i:012d}"
 

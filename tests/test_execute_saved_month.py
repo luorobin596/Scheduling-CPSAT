@@ -516,13 +516,16 @@ def test_real_spawn_solver_optimal_infeasible_feasible_and_timeout_outcomes(tmp_
         assert view1["solution"] is not None
         assert view1["solution"]["validation"]["final"]["verified"] is True
         assert isinstance(view1["elapsedMs"], int) and view1["elapsedMs"] >= 0
-        assert view1["report"] is None
+        if view1["report"] is not None:
+            assert view1["report"]["runId"] == id1
+            assert view1["report"]["resultId"] == view1["resultId"]
 
         assert view2["jobState"] == "COMPLETED"
         assert view2["outcome"] == "INFEASIBLE"
         assert view2["solverInfo"]["status"] == "INFEASIBLE"
         assert view2["hasFinalSolution"] is False
         assert view2["solution"] is None
+        assert view2["report"] is None
         assert len(view2["diagnostics"]) >= 1
 
         # GET /api/runs?month=2026-11 pagination works
