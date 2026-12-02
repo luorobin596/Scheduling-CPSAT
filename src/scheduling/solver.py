@@ -15,7 +15,7 @@ from ortools.sat.python import cp_model
 
 from .contracts import Configuration
 from .domain import Assignment, Metrics
-from .exact_ratio import BASE, ratio_objectives
+from .exact_ratio import BASE, RatioDispersionHandle, ratio_objectives
 from .normal import (
     BuiltNormalMonth,
     InfeasibilityDiagnostic,
@@ -97,6 +97,8 @@ class _EncodedMonthObjectives:
     groups: tuple[list[cp_model.IntVar], ...]
     denominator: int
     sat_pair_total: cp_model.IntVar | None
+    builder: _ObjectiveBuilder | None = None
+    dispersion_handle: RatioDispersionHandle | None = None
 
 
 class _ObjectiveBuilder:
@@ -107,6 +109,7 @@ class _ObjectiveBuilder:
         self.safe_limit = safe_limit
         self.bounds: dict[int, tuple[int, int]] = {}
         self._counter = 0
+        self.last_dispersion_handle: RatioDispersionHandle | None = None
 
     def checked(self, value: int) -> int:
         if value < 0 or value > self.safe_limit:
@@ -212,15 +215,29 @@ class _ObjectiveBuilder:
         early_vars: Sequence[Sequence[cp_model.IntVar]],
         early_targets: Sequence[Sequence[int]],
         other_rows: Sequence[Sequence[cp_model.IntVar]],
+        lazy_dispersion: bool = False,
     ) -> tuple[tuple[list[cp_model.IntVar], ...], int]:
-        ratio_range, ratio_q, denominator = ratio_objectives(
-            self.model,
-            self.variable,
-            hours_vars,
-            scaled_capacities,
-            self.bounds,
-            checked=self.checked,
-        )
+        if lazy_dispersion:
+            ratio_range, ratio_q, denominator, handle = ratio_objectives(
+                self.model,
+                self.variable,
+                hours_vars,
+                scaled_capacities,
+                self.bounds,
+                checked=self.checked,
+                lazy_dispersion=True,
+            )
+            self.last_dispersion_handle = handle
+        else:
+            ratio_range, ratio_q, denominator = ratio_objectives(
+                self.model,
+                self.variable,
+                hours_vars,
+                scaled_capacities,
+                self.bounds,
+                checked=self.checked,
+            )
+            self.last_dispersion_handle = None
         all_weekly_singles = [v for row in weekly_singles for v in row]
         ac_ranges = [self.spread(row) for row in ac_vars]
         other_ranges = [self.spread(row) for row in other_rows]
@@ -479,6 +496,7 @@ def _encode_month_objectives(
         early_vars=early_vars,
         early_targets=wt.early_targets,
         other_rows=other_rows,
+        lazy_dispersion=True,
     )
     sat_pair_total = builder.add_sum(sat_pair_vars, "sat_pair_total") if sat_pair_vars else None
 
@@ -490,6 +508,8 @@ def _encode_month_objectives(
         groups=groups,
         denominator=denominator,
         sat_pair_total=sat_pair_total,
+        builder=builder,
+        dispersion_handle=builder.last_dispersion_handle,
     )
 
 
@@ -533,11 +553,13 @@ def _run_lexicographic_layers(
     on_layer_progress: Callable[[int, str, int], None] | None = None,
 ) -> tuple[int, list[LayerOutcome], bool]:
     model = encoded.built.model
+    groups = list(encoded.groups)
     proven_prefix = 0
     layer_outcomes: list[LayerOutcome] = []
     stopped_by_budget = False
 
-    for layer_idx, group in enumerate(encoded.groups, start=1):
+    for layer_idx in range(1, len(groups) + 1):
+        group = groups[layer_idx - 1]
         if (stop_after_layer is not None and proven_prefix >= stop_after_layer) or (deadline - clock() <= 0):
             stopped_by_budget = True
             layer_outcomes.append(
@@ -608,6 +630,20 @@ def _run_lexicographic_layers(
             encoded_raw = sum(d * (BASE ** k) for k, d in enumerate(reversed(locked_digits)))
             if layer_idx == 3:
                 encoded_value: int | Fraction = Fraction(encoded_raw, encoded.denominator)
+                if (
+                    encoded.dispersion_handle is not None
+                    and encoded.builder is not None
+                    and not groups[3]
+                ):
+                    groups[3] = encoded.dispersion_handle.build_dispersion_objective(
+                        model,
+                        encoded.builder.variable,
+                        spread_raw=encoded_raw,
+                        checked=encoded.builder.checked,
+                    )
+                    val_err = model.validate()
+                    if val_err:
+                        raise NumericLimitError(f"MODEL_NUMERIC_LIMIT: L04 model validation: {val_err}")
             elif layer_idx == 4:
                 encoded_value = Fraction(encoded_raw, encoded.denominator ** 2)
             else:
@@ -849,19 +885,42 @@ def optimize_normal_month(
                 }
             )
 
-    proven_prefix, layer_outcomes, stopped_by_budget = _run_lexicographic_layers(
-        solver,
-        encoded,
-        month_input,
-        rests_map,
-        max_shifts,
-        wt,
-        incumbent,
-        deadline=deadline,
-        stop_after_layer=stop_after_layer,
-        clock=clock,
-        on_layer_progress=_emit_layer if on_progress is not None else None,
-    )
+    try:
+        proven_prefix, layer_outcomes, stopped_by_budget = _run_lexicographic_layers(
+            solver,
+            encoded,
+            month_input,
+            rests_map,
+            max_shifts,
+            wt,
+            incumbent,
+            deadline=deadline,
+            stop_after_layer=stop_after_layer,
+            clock=clock,
+            on_layer_progress=_emit_layer if on_progress is not None else None,
+        )
+    except NumericLimitError as exc:
+        diag = InfeasibilityDiagnostic(code="MODEL_NUMERIC_LIMIT", rule_id="CPF-REQ-018", message=str(exc))
+        return NormalMonthOptimizationResult(
+            status="MODEL_NUMERIC_LIMIT",
+            stop_reason="MODEL_NUMERIC_LIMIT",
+            month_input=month_input,
+            actual_assignments=(),
+            virtual_assignments=(),
+            role_closures=legal.role_closures,
+            substitution_needs=legal.substitution_needs,
+            pre_rest_attempts=legal.attempts,
+            weekly_targets=wt,
+            metrics=None,
+            score=None,
+            proven_prefix=0,
+            saturday_pair_count=None,
+            saturday_pair_proven=False,
+            layers=(),
+            diagnostics=(diag,),
+            proof_scope="MODEL_NUMERIC_LIMIT",
+            remaining_budget_seconds=max(0.0, deadline - clock()),
+        )
 
     saturday_pair_proven = False
     if proven_prefix == 19:
