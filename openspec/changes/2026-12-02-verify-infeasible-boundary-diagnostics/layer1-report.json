@@ -1,0 +1,106 @@
+[
+  {
+    "case_id": "L1-01a",
+    "description": "週六人數超名額(N=2/4人)",
+    "expected_code": "DAILY_CAPACITY_EXCEEDED_BY_STAFF",
+    "status": "NO_SOLUTION_FOUND",
+    "elapsed_s": 0.597,
+    "max_seconds": 5.0,
+    "actual_codes": [
+      "DAILY_CAPACITY_EXCEEDED_BY_STAFF"
+    ],
+    "has_date": true,
+    "passed": true
+  },
+  {
+    "case_id": "L1-01b",
+    "description": "週六人數超名額(N=3/6人)",
+    "expected_code": "DAILY_CAPACITY_EXCEEDED_BY_STAFF",
+    "status": "NO_SOLUTION_FOUND",
+    "elapsed_s": 1.632,
+    "max_seconds": 5.0,
+    "actual_codes": [
+      "DAILY_CAPACITY_EXCEEDED_BY_STAFF"
+    ],
+    "has_date": true,
+    "passed": true
+  },
+  {
+    "case_id": "L1-02",
+    "description": "少人力休假撞期(N=2/3人同日2人全休)",
+    "expected_code": "DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+    "status": "NO_SOLUTION_FOUND",
+    "elapsed_s": 0.304,
+    "max_seconds": 2.0,
+    "actual_codes": [
+      "DAILY_STAFF_SHORTAGE_FOR_MINIMUM"
+    ],
+    "has_date": true,
+    "passed": true
+  },
+  {
+    "case_id": "L1-03",
+    "description": "平日不同正職最低人數不足(4人中3人同日休)",
+    "expected_code": "DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+    "status": "NO_SOLUTION_FOUND",
+    "elapsed_s": 0.361,
+    "max_seconds": 2.0,
+    "actual_codes": [
+      "DAILY_STAFF_SHORTAGE_FOR_MINIMUM"
+    ],
+    "has_date": true,
+    "passed": true
+  },
+  {
+    "case_id": "L1-04",
+    "description": "固定班原人與代理人同日全休(允許代班)",
+    "expected_code": "NO_LEGAL_SUBSTITUTE",
+    "status": "INFEASIBLE",
+    "elapsed_s": 0.003,
+    "max_seconds": 2.0,
+    "actual_codes": [
+      "NO_LEGAL_SUBSTITUTE"
+    ],
+    "has_date": true,
+    "passed": true
+  },
+  {
+    "case_id": "L1-05",
+    "description": "個人排休推導指定班撞常態不可用(CPF-REQ-002)",
+    "expected_code": "RequestConflict",
+    "status": "REJECTED",
+    "elapsed_s": 0.002,
+    "max_seconds": 1.0,
+    "actual_codes": [
+      "RequestConflict"
+    ],
+    "has_date": true,
+    "passed": true
+  },
+  {
+    "case_id": "L1-06",
+    "description": "每週固定休診超週末(週三/六/日)",
+    "expected_code": "UNSUPPORTED_CALENDAR_POLICY",
+    "status": "REJECTED",
+    "elapsed_s": 0.006,
+    "max_seconds": 1.0,
+    "actual_codes": [
+      "UNSUPPORTED_CALENDAR_POLICY"
+    ],
+    "has_date": false,
+    "passed": true
+  },
+  {
+    "case_id": "L1-07",
+    "description": "職務開放班別要求正職但全院無人具備該資格",
+    "expected_code": "DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+    "status": "NO_SOLUTION_FOUND",
+    "elapsed_s": 0.434,
+    "max_seconds": 2.0,
+    "actual_codes": [
+      "DAILY_STAFF_SHORTAGE_FOR_MINIMUM"
+    ],
+    "has_date": true,
+    "passed": true
+  }
+]
