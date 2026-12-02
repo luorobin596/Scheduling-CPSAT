@@ -506,6 +506,255 @@ def _iter_rest_combinations(
         yield attempt_seed, attempt_input, combo, (emitted == max_attempts)
 
 
+def _max_non_overlapping_shifts(
+    shifts: Mapping[UUID, Any],
+    shift_ids: set[UUID],
+    max_shifts: int,
+) -> int:
+    if not shift_ids or max_shifts <= 0:
+        return 0
+    ordered = list(shift_ids)
+    if len(ordered) <= 1 or max_shifts == 1:
+        return 1
+    best = 1
+    for i, a in enumerate(ordered):
+        for b in ordered[i + 1 :]:
+            if not _shifts_overlap(shifts, a, b):
+                best = max(best, 2)
+                if best >= max_shifts:
+                    return max_shifts
+    if max_shifts <= 2:
+        return min(best, max_shifts)
+    # General fallback for max_shifts > 2
+    def _bt(idx: int, chosen: list[UUID]) -> int:
+        res = len(chosen)
+        if res == max_shifts or idx == len(ordered):
+            return res
+        cand = ordered[idx]
+        if all(not _shifts_overlap(shifts, cand, prev) for prev in chosen):
+            res = max(res, _bt(idx + 1, [*chosen, cand]))
+        return max(res, _bt(idx + 1, chosen))
+
+    return _bt(0, [])
+
+
+def _analyze_day_supply_demand(
+    config: Configuration,
+    day: Day,
+    *,
+    closed_cells: set[tuple[UUID, UUID]],
+    rests_today: frozenset[UUID],
+    max_shifts: int,
+    check_excess_staff: bool,
+) -> list[InfeasibilityDiagnostic]:
+    """Check actionable daily supply/demand infeasibility (CPF-REQ-030)."""
+    if not day.open_shifts:
+        return []
+    shifts_map = {s.shift_id: s for s in config.shifts}
+    open_shifts = set(day.open_shifts)
+    role_open = {
+        r.role_id: {s for w in r.weekly_open if w.weekday == day.weekday for s in w.shift_ids}
+        for r in config.roles
+    }
+    slots = [s for s in config.coverage.slots if s.weekday == day.weekday and s.shift_id in open_shifts]
+    if not slots:
+        return []
+
+    ft_staff = [s for s in config.staff if s.employment_type == "FT"]
+    staff_shifts: dict[UUID, set[UUID]] = defaultdict(set)
+    staff_by_shift_role: dict[tuple[UUID, UUID], set[UUID]] = defaultdict(set)
+    staff_by_shift: dict[UUID, set[UUID]] = defaultdict(set)
+    staff_by_role: dict[UUID, set[UUID]] = defaultdict(set)
+
+    for shift in open_shifts:
+        for role_id, r_shifts in role_open.items():
+            if shift not in r_shifts or (shift, role_id) in closed_cells:
+                continue
+            for s in ft_staff:
+                person = s.staff_id
+                if (
+                    role_id not in s.role_ids
+                    or shift not in day.available.get(person, frozenset())
+                    or person in rests_today
+                    or shift in day.off.get(person, frozenset())
+                ):
+                    continue
+                staff_shifts[person].add(shift)
+                staff_by_shift_role[shift, role_id].add(person)
+                staff_by_shift[shift].add(person)
+                staff_by_role[role_id].add(person)
+
+    diags: list[InfeasibilityDiagnostic] = []
+    required_min_total = 0
+    max_slots_total = 0
+
+    for slot in slots:
+        sh = slot.shift_id
+        if isinstance(slot, IndependentSlot):
+            if (sh, slot.role_id) in closed_cells:
+                continue
+            required_min_total += slot.minimum_full_time
+            max_slots_total += slot.maximum_count
+            avail_cnt = len(staff_by_shift_role[sh, slot.role_id])
+            if avail_cnt < slot.minimum_full_time:
+                diags.append(
+                    InfeasibilityDiagnostic(
+                        code="DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+                        rule_id="CPF-REQ-004",
+                        message=f"{day.date.isoformat()} 該班可用正職人數({avail_cnt})少於最低正職需求({slot.minimum_full_time})",
+                        date=day.date,
+                        shift_id=sh,
+                        role_id=slot.role_id,
+                        details={
+                            "shortageKind": "SLOT_MINIMUM_FT",
+                            "availableStaffCount": avail_cnt,
+                            "requiredMinimumShifts": slot.minimum_full_time,
+                        },
+                    )
+                )
+        else:
+            open_reqs = [r for r in slot.role_requirements if (sh, r.role_id) not in closed_cells]
+            if not open_reqs:
+                continue
+            effective_max = min(slot.maximum_count, sum(r.maximum_count for r in open_reqs))
+            required_min_total += slot.minimum_full_time
+            max_slots_total += effective_max
+            avail_shift_cnt = len(staff_by_shift[sh])
+            if avail_shift_cnt < slot.minimum_full_time:
+                diags.append(
+                    InfeasibilityDiagnostic(
+                        code="DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+                        rule_id="CPF-REQ-004",
+                        message=f"{day.date.isoformat()} 該班可用正職人數({avail_shift_cnt})少於最低正職需求({slot.minimum_full_time})",
+                        date=day.date,
+                        shift_id=sh,
+                        details={
+                            "shortageKind": "SLOT_MINIMUM_FT",
+                            "availableStaffCount": avail_shift_cnt,
+                            "requiredMinimumShifts": slot.minimum_full_time,
+                        },
+                    )
+                )
+            for req in open_reqs:
+                role_avail = len(staff_by_shift_role[sh, req.role_id])
+                if role_avail < req.minimum_count:
+                    diags.append(
+                        InfeasibilityDiagnostic(
+                            code="DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+                            rule_id="CPF-REQ-004",
+                            message=f"{day.date.isoformat()} 該職務可用正職人數({role_avail})少於最低需求({req.minimum_count})",
+                            date=day.date,
+                            shift_id=sh,
+                            role_id=req.role_id,
+                            details={
+                                "shortageKind": "ROLE_MINIMUM",
+                                "availableStaffCount": role_avail,
+                                "requiredMinimumShifts": req.minimum_count,
+                            },
+                        )
+                    )
+
+    max_assignable_shifts = sum(
+        _max_non_overlapping_shifts(shifts_map, shs, max_shifts) for shs in staff_shifts.values()
+    )
+    if max_assignable_shifts < required_min_total:
+        diags.append(
+            InfeasibilityDiagnostic(
+                code="DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+                rule_id="CPF-REQ-004",
+                message=(
+                    f"{day.date.isoformat()} 全日可用正職最大可排班數({max_assignable_shifts})"
+                    f"少於當日最低正職需求總和({required_min_total})"
+                ),
+                date=day.date,
+                details={
+                    "shortageKind": "DAILY_TOTAL_SHIFTS",
+                    "availableStaffCount": len(staff_shifts),
+                    "maxAssignableShifts": max_assignable_shifts,
+                    "requiredMinimumShifts": required_min_total,
+                },
+            )
+        )
+
+    for req in config.coverage.daily_distinct_minimums:
+        if req.weekday != day.weekday:
+            continue
+        has_open_role_shift = any(
+            (sh, req.role_id) not in closed_cells and sh in role_open.get(req.role_id, set())
+            for sh in open_shifts
+        )
+        if not has_open_role_shift:
+            continue
+        distinct_avail = len(staff_by_role[req.role_id])
+        if distinct_avail < req.minimum_count:
+            diags.append(
+                InfeasibilityDiagnostic(
+                    code="DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
+                    rule_id="CPF-REQ-006",
+                    message=(
+                        f"{day.date.isoformat()} 可用不同正職人數({distinct_avail})"
+                        f"少於當日不同正職最低要求({req.minimum_count})"
+                    ),
+                    date=day.date,
+                    role_id=req.role_id,
+                    details={
+                        "shortageKind": "DAILY_DISTINCT_STAFF",
+                        "availableStaffCount": distinct_avail,
+                        "requiredMinimumShifts": req.minimum_count,
+                    },
+                )
+            )
+
+    if check_excess_staff:
+        active_staff_count = len(staff_shifts)
+        if active_staff_count > max_slots_total:
+            diags.append(
+                InfeasibilityDiagnostic(
+                    code="DAILY_CAPACITY_EXCEEDED_BY_STAFF",
+                    rule_id="CPF-REQ-020",
+                    message=(
+                        f"{day.date.isoformat()} 必須上班之正職人數({active_staff_count})"
+                        f"超過當日開放總名額上限({max_slots_total})"
+                    ),
+                    date=day.date,
+                    details={
+                        "activeStaffCount": active_staff_count,
+                        "maxTotalSlots": max_slots_total,
+                        "excessStaff": active_staff_count - max_slots_total,
+                    },
+                )
+            )
+
+    return diags
+
+
+def _analyze_attempt_supply_demand(
+    month_input: MonthInput,
+    rests_by_staff: Mapping[UUID, tuple[date, ...]],
+    role_closures: Sequence[RoleClosureRecord],
+    max_shifts: int,
+) -> tuple[InfeasibilityDiagnostic, ...]:
+    closed_by_date: dict[date, set[tuple[UUID, UUID]]] = defaultdict(set)
+    for rc in role_closures:
+        closed_by_date[rc.date].add((rc.shift_id, rc.role_id))
+    found: list[InfeasibilityDiagnostic] = []
+    for day in month_input.days:
+        if not day.counts_for_month_metrics:
+            continue
+        rests_today = frozenset(sid for sid, dates in rests_by_staff.items() if day.date in dates)
+        found.extend(
+            _analyze_day_supply_demand(
+                month_input.config,
+                day,
+                closed_cells=closed_by_date[day.date],
+                rests_today=rests_today,
+                max_shifts=max_shifts,
+                check_excess_staff=True,
+            )
+        )
+    return tuple(found)
+
+
 def _pre_rest_independent_analysis(
     config: Configuration,
     days: Sequence[Day],
@@ -516,7 +765,7 @@ def _pre_rest_independent_analysis(
     tuple[InfeasibilityDiagnostic, ...],
     frozenset[tuple[UUID, date]],
 ]:
-    """Evaluate fixed closures, forced substitutes, and zero-rest substitution infeasibility before pre-rest planning."""
+    """Evaluate fixed closures, forced substitutes, and zero-rest infeasibility before pre-rest planning."""
     closures: list[RoleClosureRecord] = []
     sub_needs: list[SubstitutionNeed] = []
     diagnostics: list[InfeasibilityDiagnostic] = []
@@ -524,7 +773,7 @@ def _pre_rest_independent_analysis(
     for day in days:
         if not day.counts_for_month_metrics:
             continue
-        _, day_closures, day_sub_needs, day_diags, day_forced = _analyze_day_substitutions(
+        closed_cells, day_closures, day_sub_needs, day_diags, day_forced = _analyze_day_substitutions(
             config=config,
             day_date=day.date,
             available=day.available,
@@ -715,12 +964,16 @@ def solve_legal_normal_month(
 
         if status == cp_model.INFEASIBLE:
             proved_infeasible_sigs.add(_rest_signature(combo))
-            attempt_diags = built.diagnostics or (
-                InfeasibilityDiagnostic(
-                    code="HARD_CONSTRAINTS_INFEASIBLE",
-                    rule_id="CPF-REQ-004",
-                    message="此組預排休方案無法滿足硬條件",
-                ),
+            attempt_diags = (
+                built.diagnostics
+                or _analyze_attempt_supply_demand(attempt_input, combo, built.role_closures, max_shifts)
+                or (
+                    InfeasibilityDiagnostic(
+                        code="HARD_CONSTRAINTS_INFEASIBLE",
+                        rule_id="CPF-REQ-004",
+                        message="此組預排休方案無法滿足硬條件",
+                    ),
+                )
             )
             last_diags = attempt_diags
             attempts.append(
