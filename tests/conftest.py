@@ -20,14 +20,14 @@ def make_month_config(
     applicable_weekdays: list[int],
     closed_dates: list[str] | tuple[str, ...] = (),
     shift_ids: list[str] | None = None,
-    paid_minutes: int = 180,
+    paid_minutes: int = 240,
     ac_target: int = 1,
     other_late_target: int = 2,
     early_target: int = 2,
 ):
     cfg = deepcopy(artificial)
     sids = list(shift_ids or [uid(1), uid(6), uid(7)])
-    times = [("08:00", "11:00"), ("13:00", "16:00"), ("17:30", "20:30")]
+    times = [("08:00", "12:00"), ("13:00", "17:00"), ("17:30", "21:30")]
     cfg["shifts"] = [
         {
             "shiftId": sid,
@@ -97,7 +97,7 @@ def artificial():
     weekly = [{"weekday": 1, "shiftIds": [shift]}]
     config = {
         "schemaVersion": 1, "calendar": {"timezone": "Asia/Taipei", "closedWeekdays": [], "weeklyOpen": weekly},
-        "shifts": [{"shiftId": shift, "name": "人工早班", "startTime": "08:00", "endTime": "12:00", "paidMinutes": 181}],
+        "shifts": [{"shiftId": shift, "name": "人工早班", "startTime": "08:00", "endTime": "12:00", "paidMinutes": 240}],
         "roles": [{"roleId": r, "name": f"人工職務{i}", "weeklyOpen": weekly} for i, r in enumerate((primary, second))],
         "coverage": {"countingMode": "SHARED", "slots": [{"weekday": 1, "shiftId": shift, "targetCount": 3,
             "minimumFullTime": 1, "maximumCount": 3, "roleRequirements": [

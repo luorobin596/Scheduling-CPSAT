@@ -6,7 +6,7 @@ def test_new_month_shared_roles_save(page, live_url):
     page.get_by_label("新增班別名稱").fill("人工早班")
     page.get_by_role("button", name="新增班別", exact=True).click()
     page.get_by_label("開始時間").fill("08:00")
-    page.get_by_label("結束時間").fill("12:00")
+    expect(page.get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:00")
     page.get_by_label("週一 人工早班", exact=True).check()
     for role in ("人工甲科","人工乙科"):
         page.get_by_label("新增職務名稱").fill(role)
@@ -51,7 +51,7 @@ def test_single_role_matrix_daily_distinct_and_invalid_bounds(page, live_url):
     page.get_by_label("新增班別名稱").fill("人工早班")
     page.get_by_role("button", name="新增班別", exact=True).click()
     page.get_by_label("開始時間").fill("08:00")
-    page.get_by_label("結束時間").fill("12:00")
+    expect(page.get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:00")
     page.get_by_label("週一 人工早班", exact=True).check()
     page.get_by_label("新增職務名稱").fill("人工單科")
     page.get_by_role("button", name="新增職務", exact=True).click()

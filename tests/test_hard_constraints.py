@@ -565,7 +565,7 @@ def test_overlapping_shifts_enforced_in_solver_substitution_and_validator(artifi
     cfg["shifts"] = [
         {"shiftId": s_a, "name": "主班", "startTime": "08:00", "endTime": "12:00", "paidMinutes": 240},
         {"shiftId": s_stagger, "name": "錯開重疊班", "startTime": "10:00", "endTime": "14:00", "paidMinutes": 240},
-        {"shiftId": s_same_start, "name": "同起點重疊班", "startTime": "08:00", "endTime": "10:00", "paidMinutes": 120},
+        {"shiftId": s_same_start, "name": "同起點重疊班", "startTime": "08:00", "endTime": "12:00", "paidMinutes": 240},
     ]
     for slot in cfg["coverage"]["slots"]:
         slot["targetCount"] = 1

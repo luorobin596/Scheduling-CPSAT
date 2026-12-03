@@ -68,6 +68,14 @@ class Calendar(Payload):
         return v
 
 
+FIXED_SHIFT_MINUTES = 240
+
+
+def _clock_minutes(clock: str) -> int:
+    hour, minute = clock.split(":")
+    return int(hour) * 60 + int(minute)
+
+
 class Shift(Payload):
     shift_id: UUID
     name: Name
@@ -76,9 +84,13 @@ class Shift(Payload):
     paid_minutes: Count
 
     @model_validator(mode="after")
-    def same_day(self):
+    def fixed_four_hour_same_day(self):
         if self.end_time <= self.start_time:
             raise ValueError("Shift must end later on the same day")
+        if _clock_minutes(self.end_time) - _clock_minutes(self.start_time) != FIXED_SHIFT_MINUTES:
+            raise ValueError("首版每班起訖時長固定為 4 小時（240 分鐘）")
+        if self.paid_minutes != FIXED_SHIFT_MINUTES:
+            raise ValueError("首版每班計薪時數固定為 4 小時（240 分鐘）")
         return self
 
 
