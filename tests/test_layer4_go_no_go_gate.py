@@ -138,10 +138,10 @@ def test_layer4_go_no_go_gate():
         ("Layer 2 全部（12–22s 預算）", l2_sum),
         ("  ├─ Layer 2 標準均等班長（240分）", l2_std_shift),
         ("  └─ Layer 2 非均等班長（210/240/270分）", l2_uneven_shift),
-        ("Layer 3 隨機休假 Fuzz 全部（10s 預算）", l3_sum),
-        ("  ├─ SMALL（N=3/4人）", l3_by_arch["SMALL"]),
-        ("  ├─ MEDIUM_CLINIC（N=3/5人+小兒固定班）", l3_by_arch["MEDIUM_CLINIC"]),
-        ("  └─ LARGE（N=4/6人 & N=5/8人）", l3_by_arch["LARGE"]),
+        ("Layer 3 隨機休假 Fuzz 全部（S/M 10s, L 60s）", l3_sum),
+        ("  ├─ SMALL（N=3/4人，10s）", l3_by_arch["SMALL"]),
+        ("  ├─ MEDIUM_CLINIC（N=3/5人+小兒固定班，10s）", l3_by_arch["MEDIUM_CLINIC"]),
+        ("  └─ LARGE（N=4/6人 & N=5/8人，60s）", l3_by_arch["LARGE"]),
         ("**Layer 2 + Layer 3 合計**", combined),
     ]
     for label, s in rows_for_md:
