@@ -14,8 +14,8 @@ def test_shared_three_includes_role_minimum(artificial):
     assert config.model_dump(mode="json", by_alias=True) == artificial
 
 
-def test_independent_mode_and_paid_minutes_separate_from_clock(artificial):
-    artificial["shifts"][0].update(startTime="08:00", endTime="12:00", paidMinutes=180)
+def test_independent_mode_and_fixed_four_hour_shift_contract(artificial):
+    artificial["shifts"][0].update(startTime="08:00", endTime="12:00", paidMinutes=240)
     artificial["coverage"] = {
         "countingMode": "INDEPENDENT",
         "slots": [
@@ -26,7 +26,7 @@ def test_independent_mode_and_paid_minutes_separate_from_clock(artificial):
     }
     config = Configuration.model_validate(artificial)
     assert config.shifts[0].start_time == "08:00" and config.shifts[0].end_time == "12:00"
-    assert config.shifts[0].paid_minutes == 180
+    assert config.shifts[0].paid_minutes == 240
     assert config.coverage.daily_distinct_minimums[0].minimum_count == 2
 
 
@@ -34,7 +34,9 @@ def test_independent_mode_and_paid_minutes_separate_from_clock(artificial):
     (("roleBindings", "extraRoleIds"), [uid(55)]),
     (("staff", 0, "roleIds"), [uid(55)]),
     (("shifts", 0, "endTime"), "07:30"),
+    (("shifts", 0, "endTime"), "11:00"),
     (("shifts", 0, "paidMinutes"), -1),
+    (("shifts", 0, "paidMinutes"), 180),
     (("shifts", 0, "paidMinutes"), 180.5),
     (("calendar", "timezone"), "Mars/Olympus"),
     (("coverage", "slots", 0, "minimumFullTime"), 4),

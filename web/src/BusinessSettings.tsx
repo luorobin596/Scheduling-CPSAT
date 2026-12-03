@@ -1,10 +1,13 @@
 import {useState} from "react";
 import {
   DAYS,
+  FIXED_SHIFT_MINUTES,
   STANDARD_SHIFTS,
   WEEKDAY_ORDER,
   applyCalendarChange,
   chronologicalShifts,
+  clockMinutes,
+  computeFixedEndTime,
   buildPatternMapping,
   fixedBlockingCalendarChange,
   inferShiftSlotRoles,
@@ -27,12 +30,6 @@ export function hoursToMinutes(value: string): number | null {
   return Number(numerator / scale);
 }
 
-function clockMinutes(time: string) {
-  if (!time) return NaN;
-  const [h, m] = time.split(":").map(Number);
-  return h * 60 + m;
-}
-
 export function BusinessSettings({
   config,
   change,
@@ -41,7 +38,6 @@ export function BusinessSettings({
   change: (next: Configuration) => void;
 }) {
   const [name, setName] = useState("");
-  const [paidText, setPaidText] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState("");
   const {calendar, shifts} = config;
   const orderedShifts = chronologicalShifts(shifts);
@@ -52,19 +48,9 @@ export function BusinessSettings({
     change({...config, shifts: shifts.map(s => (s.shiftId === shift.shiftId ? {...s, ...fields} : s))});
   }
 
-  function updateTime(shift: Shift, fields: Partial<Shift>) {
-    const next = {...shift, ...fields};
-    const duration = clockMinutes(next.endTime) - clockMinutes(next.startTime);
-    if (
-      duration > 0 &&
-      paidText[shift.shiftId] === undefined &&
-      (shift.paidMinutes === clockMinutes(shift.endTime) - clockMinutes(shift.startTime) ||
-        !shift.endTime ||
-        !shift.startTime)
-    ) {
-      fields.paidMinutes = duration;
-    }
-    updateShift(shift, fields);
+  function updateStartTime(shift: Shift, startTime: string) {
+    const endTime = computeFixedEndTime(startTime);
+    updateShift(shift, {startTime, endTime, paidMinutes: FIXED_SHIFT_MINUTES});
   }
 
   function updateCalendar(nextCalendar: CalendarConfig) {
@@ -97,9 +83,6 @@ export function BusinessSettings({
       return;
     }
     setNotice("");
-    const nextPaid = {...paidText};
-    delete nextPaid[shift.shiftId];
-    setPaidText(nextPaid);
     change({
       ...config,
       shifts: shifts.filter(s => s.shiftId !== shift.shiftId),
@@ -127,7 +110,7 @@ export function BusinessSettings({
             name: preset.name,
             startTime: preset.startTime,
             endTime: preset.endTime,
-            paidMinutes: preset.paidMinutes,
+            paidMinutes: FIXED_SHIFT_MINUTES,
           },
         ],
         comfortPolicy: {
@@ -148,9 +131,6 @@ export function BusinessSettings({
     const nextRoles = {...slotRoles};
     delete nextRoles[key];
     setNotice("");
-    const nextPaid = {...paidText};
-    delete nextPaid[existingId];
-    setPaidText(nextPaid);
     change({
       ...config,
       shifts: shifts.filter(s => s.shiftId !== existingId),
@@ -166,6 +146,7 @@ export function BusinessSettings({
       <h2>營業設定</h2>
       {notice && <p role="alert">{notice}</p>}
       <h3>班別與計薪</h3>
+      <p>首版每班時長與計薪固定為 4 小時（240 分鐘）；輸入開始時間後將自動計算結束時間。</p>
       <fieldset>
         <legend>快速啟用常用班別（A／B／C）</legend>
         {(["A", "B", "C"] as const).map(key => {
@@ -194,7 +175,7 @@ export function BusinessSettings({
             ...config,
             shifts: [
               ...shifts,
-              {shiftId: crypto.randomUUID(), name: name.trim(), startTime: "", endTime: "", paidMinutes: 0},
+              {shiftId: crypto.randomUUID(), name: name.trim(), startTime: "", endTime: "", paidMinutes: FIXED_SHIFT_MINUTES},
             ],
           });
           setName("");
@@ -203,8 +184,7 @@ export function BusinessSettings({
         新增班別
       </button>
       {orderedShifts.map(s => {
-        const crossMidnight = !!s.startTime && !!s.endTime && s.startTime >= s.endTime;
-        const badPaid = s.paidMinutes < 0;
+        const crossMidnight = !!s.startTime && (!s.endTime || clockMinutes(s.startTime) + FIXED_SHIFT_MINUTES >= 24 * 60 || s.startTime >= s.endTime);
         return (
           <fieldset key={s.shiftId}>
             <legend>{s.name}</legend>
@@ -213,28 +193,16 @@ export function BusinessSettings({
             </label>
             <label>
               開始時間{" "}
-              <input type="time" value={s.startTime} onChange={e => updateTime(s, {startTime: e.target.value})} />
+              <input type="time" value={s.startTime} onChange={e => updateStartTime(s, e.target.value)} />
             </label>
             <label>
-              結束時間{" "}
-              <input type="time" value={s.endTime} onChange={e => updateTime(s, {endTime: e.target.value})} />
-            </label>
-            <label>
-              計薪時數{" "}
-              <input
-                inputMode="decimal"
-                value={paidText[s.shiftId] ?? String(s.paidMinutes / 60)}
-                onChange={e => {
-                  setPaidText({...paidText, [s.shiftId]: e.target.value});
-                  updateShift(s, {paidMinutes: hoursToMinutes(e.target.value) ?? -1});
-                }}
-              />
+              結束時間（自動＋4 小時）{" "}
+              <input type="time" value={s.endTime} readOnly disabled />
             </label>
             <button type="button" onClick={() => removeShift(s)}>
               刪除班別
             </button>
-            {crossMidnight && <p role="alert">{s.name}：結束須晚於開始，第一版不支援跨午夜</p>}
-            {badPaid && <p role="alert">{s.name}：計薪時數須精確換算為非負整分鐘</p>}
+            {crossMidnight && <p role="alert">{s.name}：首版每班固定 4 小時且不支援跨午夜，開始時間最晚為 19:59</p>}
           </fieldset>
         );
       })}

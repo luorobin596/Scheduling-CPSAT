@@ -38,7 +38,7 @@ def test_twelve_hours_short_uses_one_whole_day(artificial):
     # free days (32h); two requested full days plus one half use 20h.
     artificial["period"] = {"month": "2026-02", "closedDates": []}
     week = [{"weekday": d, "shiftIds": [uid(1), uid(6)]} for d in range(1, 7)]
-    artificial["shifts"].append({**artificial["shifts"][0], "shiftId": uid(6), "paidMinutes": 180})
+    artificial["shifts"].append({**artificial["shifts"][0], "shiftId": uid(6), "paidMinutes": 240})
     artificial["calendar"].update(closedWeekdays=[0], weeklyOpen=week)
     artificial["staff"][0]["availableWeekly"] = deepcopy(week)
     artificial["requests"] = [{"staffId": uid(4), "submissionState": "SUBMITTED", "days": [
@@ -53,15 +53,15 @@ def test_twelve_hours_short_uses_one_whole_day(artificial):
     assert p.capacity_minutes == 24 * 480 - 1200 - 480
 
 
-def test_three_hour_shifts_keep_eight_four_zero_institutional_deductions(artificial):
-    # CPF-REQ-001: 3h shifts (180m) still use 8h / 4h / 0h institutional deductions
+def test_four_hour_shifts_keep_eight_four_zero_institutional_deductions(artificial):
+    # CPF-REQ-001: fixed 4h shifts (240m) use 8h / 4h / 0h institutional deductions
     # for FULL_OFF, 1-required PARTIAL_OFF, and 2-required PARTIAL_OFF.
     cfg = make_month_config(
         artificial,
         month="2026-02",
         open_weekdays=[1, 2, 3, 4, 5, 6],
         applicable_weekdays=[1, 2, 3, 4, 5],
-        paid_minutes=180,
+        paid_minutes=240,
     )
     cfg["requests"] = [
         {

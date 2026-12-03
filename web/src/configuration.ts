@@ -399,23 +399,53 @@ export function staffReferences(config: Configuration, staffId: string): string[
   return refs;
 }
 
+export const FIXED_SHIFT_MINUTES = 240;
+
+export function clockMinutes(time: string): number {
+  if (!/^\d{2}:\d{2}$/.test(time)) return NaN;
+  const [h, m] = time.split(":").map(Number);
+  return h * 60 + m;
+}
+
+export function computeFixedEndTime(startTime: string): string {
+  const start = clockMinutes(startTime);
+  if (Number.isNaN(start)) return "";
+  const end = start + FIXED_SHIFT_MINUTES;
+  if (end >= 24 * 60) return "";
+  const hh = String(Math.floor(end / 60)).padStart(2, "0");
+  const mm = String(end % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
 export function validateDraft(config: Configuration): FormattedError[] {
   const errors: FormattedError[] = [];
   for (const shift of config.shifts) {
-    if (!shift.startTime || !shift.endTime) {
-      errors.push({ sectionId: "section-business", sectionLabel: "營業設定", message: `${shift.name}：請填寫起訖時間` });
+    if (!shift.startTime) {
+      errors.push({ sectionId: "section-business", sectionLabel: "營業設定", message: `${shift.name}：請填寫開始時間` });
+    } else if (!shift.endTime || clockMinutes(shift.startTime) + FIXED_SHIFT_MINUTES >= 24 * 60) {
+      errors.push({
+        sectionId: "section-business",
+        sectionLabel: "營業設定",
+        message: `${shift.name}：首版每班固定 4 小時且不支援跨午夜，開始時間最晚為 19:59`,
+      });
     } else if (shift.startTime >= shift.endTime) {
       errors.push({
         sectionId: "section-business",
         sectionLabel: "營業設定",
         message: `${shift.name}：結束須晚於開始，第一版不支援跨午夜`,
       });
-    }
-    if (!Number.isInteger(shift.paidMinutes) || shift.paidMinutes < 0) {
+    } else if (clockMinutes(shift.endTime) - clockMinutes(shift.startTime) !== FIXED_SHIFT_MINUTES) {
       errors.push({
         sectionId: "section-business",
         sectionLabel: "營業設定",
-        message: `${shift.name}：計薪時數須精確換算為非負整分鐘`,
+        message: `${shift.name}：首版每班起訖時長固定為 4 小時（240 分鐘）`,
+      });
+    }
+    if (shift.paidMinutes !== FIXED_SHIFT_MINUTES) {
+      errors.push({
+        sectionId: "section-business",
+        sectionLabel: "營業設定",
+        message: `${shift.name}：首版每班計薪時數固定為 4 小時（240 分鐘）`,
       });
     }
   }

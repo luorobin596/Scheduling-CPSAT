@@ -10,14 +10,14 @@ def test_business_hours_and_seven_day_template(page, live_url, artificial):
     page.get_by_role("button", name="新增班別", exact=True).click()
     shift = page.get_by_role("group", name="人工午班", exact=True)
     shift.get_by_label("開始時間").fill("13:00")
-    shift.get_by_label("結束時間").fill("17:00")
-    expect(shift.get_by_label("計薪時數")).to_have_value("4")
-    shift.get_by_label("計薪時數").fill("3")
+    expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_have_value("17:00")
+    expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_be_disabled()
+    assert shift.get_by_label("計薪時數").count() == 0
     page.get_by_role("region",name="班別及每週營業").get_by_label("週六 人工午班", exact=True).check()
     page.get_by_role("button", name="儲存全部設定").click()
     expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
     page.reload()
-    expect(shift.get_by_label("計薪時數")).to_have_value("3")
+    expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_have_value("17:00")
     expect(page.get_by_role("region",name="班別及每週營業").get_by_label("週六 人工午班", exact=True)).to_be_checked()
     shift.get_by_label("開始時間").fill("21:00")
     page.get_by_role("button", name="儲存全部設定").click()
@@ -30,7 +30,7 @@ def test_seven_day_open_cascade_cleanup_and_delete_guard(page, live_url):
     page.get_by_role("button", name="新增班別", exact=True).click()
     shift = page.get_by_role("group", name="人工早班", exact=True)
     shift.get_by_label("開始時間").fill("08:00")
-    shift.get_by_label("結束時間").fill("12:00")
+    expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:00")
     region = page.get_by_role("region", name="班別及每週營業")
     for day in ("週一", "週二", "週三", "週四", "週五", "週六", "週日"):
         region.get_by_label(f"{day} 人工早班", exact=True).check()
@@ -56,11 +56,6 @@ def test_seven_day_open_cascade_cleanup_and_delete_guard(page, live_url):
     shift.get_by_role("button", name="刪除班別").click()
     expect(region.get_by_role("alert")).to_contain_text("無法刪除班別")
 
-    # Non-exact decimal hours are rejected instead of silently rounded.
-    shift.get_by_label("計薪時數").fill("1.33")
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_contain_text("整分鐘")
-
 
 def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live_url):
     page.goto(live_url + "/settings?month=2027-12")
@@ -71,8 +66,9 @@ def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live
 
     morning = page.get_by_role("group", name="早", exact=True)
     expect(morning.get_by_label("開始時間")).to_have_value("08:00")
-    expect(morning.get_by_label("計薪時數")).to_have_value("4")
-    morning.get_by_label("計薪時數").fill("3")
+    expect(morning.get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:00")
+    morning.get_by_label("開始時間").fill("08:30")
+    expect(morning.get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:30")
     morning.get_by_label("班別名稱", exact=True).fill("早診")
 
     region = page.get_by_role("region", name="班別及每週營業")
@@ -95,9 +91,10 @@ def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live
     expect(presets.get_by_label("早（A）")).to_be_checked()
     expect(presets.get_by_label("午（B）")).to_be_checked()
     expect(presets.get_by_label("晚（C）")).to_be_checked()
-    expect(page.get_by_role("group", name="早診", exact=True).get_by_label("計薪時數")).to_have_value("3")
+    expect(page.get_by_role("group", name="早診", exact=True).get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:30")
 
     data = page.request.get(live_url + "/api/configuration?month=2027-12").json()["data"]
+    assert all(s["paidMinutes"] == 240 for s in data["configuration"]["shifts"])
     shifts = {s["name"]: s["shiftId"] for s in data["configuration"]["shifts"]}
     a, b, c = shifts["早診"], shifts["午"], shifts["晚"]
     pm = data["configuration"]["comfortPolicy"]["patternMapping"]

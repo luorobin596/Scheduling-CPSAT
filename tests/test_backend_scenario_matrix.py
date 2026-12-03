@@ -828,13 +828,31 @@ def test_group_d2_different_month_lengths(matrix_records, case_id, month):
 
 def test_group_d3_uneven_shift_paid_minutes(matrix_records):
     cfg = _base_ortho_config(n=3, staff_count=5, leave_days=3, leave_seed=7, paid_minutes=(210, 240, 270))
-    _run_and_verify(
-        matrix_records,
-        case_id="D3",
-        group="D",
-        description="非均等班長(早210/午240/晚270分)",
-        cfg=cfg,
-        expect_feasible=True,
+    t0 = time.monotonic()
+    with pytest.raises(ValidationError):
+        Configuration.model_validate(cfg)
+    matrix_records.append(
+        {
+            "case_id": "D3",
+            "group": "D",
+            "description": "非均等班長(早210/午240/晚270分→首版契約拒絕)",
+            "status": "REJECTED",
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "proven_prefix": 0,
+            "normal_shortfall": None,
+            "final_shortfall": None,
+            "total_target": None,
+            "backfill_count": 0,
+            "late_gap": None,
+            "ac_gap": None,
+            "early_gap": None,
+            "singles_r": None,
+            "ratio_r_pct": None,
+            "final_hours_range": None,
+            "role_closures": 0,
+            "independent_violations": 0,
+            "diagnostics": ["FIXED_SHIFT_240_REQUIRED"],
+        }
     )
 
 

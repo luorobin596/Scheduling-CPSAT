@@ -31,7 +31,7 @@ def _three_shift_month(
     open_weekdays: list[int],
     applicable_weekdays: list[int],
     closed_dates: list[str] = (),
-    paid_minutes: tuple[int, int, int] = (180, 180, 180),
+    paid_minutes: tuple[int, int, int] = (240, 240, 240),
     ac_target: int = 1,
     other_late_target: int = 2,
     early_target: int = 2,
@@ -234,7 +234,7 @@ def test_exhaustive_small_month_matches_exact_rational_oracle(artificial):
         open_weekdays=[1],
         applicable_weekdays=[1],
         closed_dates=[],
-        paid_minutes=(181, 193, 211),
+        paid_minutes=(240, 240, 240),
         ac_target=1,
         other_late_target=0,
         early_target=1,
@@ -336,8 +336,8 @@ def test_mid_layer_stop_preserves_verified_incumbent_and_blocks_saturday_pair(ar
         artificial,
         month="2026-11",
         open_weekdays=[1, 6],
-        applicable_weekdays=[1],
-        paid_minutes=(120, 120, 240),
+        applicable_weekdays=[1, 6],
+        paid_minutes=(240, 240, 240),
         ac_target=1,
         other_late_target=0,
         early_target=1,
@@ -400,20 +400,20 @@ def test_mid_layer_stop_preserves_verified_incumbent_and_blocks_saturday_pair(ar
     full_opt = optimize_normal_month(cfg, seed=0, total_budget_seconds=15.0)
     assert full_opt.status == "OPTIMAL"
     assert full_opt.proven_prefix == 19
-    assert full_opt.score[2] == 0  # Option 2 achieves exact ratio spread 0 (hours 600 vs 600)
-    assert full_opt.saturday_pair_count == 0  # Option 1 (1 Sat pair, spread 1/4) is rejected by layer 3!
+    assert full_opt.score[6] == 0  # Option 2 achieves late deficit 0 (each gets 1 early + 1 AC)
+    assert full_opt.saturday_pair_count == 0  # Option 1 (1 Sat pair, late deficit 1) is rejected by layer 7!
 
-    # CPF-REQ-018 delta scenario: stop right after proving layers 1..3 (before layer 4 finishes).
-    partial = optimize_normal_month(cfg, seed=0, total_budget_seconds=15.0, stop_after_layer=3)
+    # CPF-REQ-018 delta scenario: stop right after proving layers 1..7 (before layer 8 finishes).
+    partial = optimize_normal_month(cfg, seed=0, total_budget_seconds=15.0, stop_after_layer=7)
     assert partial.status == "FEASIBLE"
-    assert partial.proven_prefix == 3
+    assert partial.proven_prefix == 7
     assert partial.stop_reason == "TIME_LIMIT_REACHED"
     assert partial.proof_scope == "FIXED_PRE_REST_PARTIAL_PREFIX"
     assert partial.saturday_pair_proven is False
-    assert partial.score[:3] == full_opt.score[:3] == (0, 0, 0)
-    assert partial.saturday_pair_count == 0  # Saturday pairing did NOT pick the worse layer-3 candidate!
-    assert [layer.status for layer in partial.layers[:3]] == ["PROVEN_OPTIMAL"] * 3
-    assert all(layer.status != "PROVEN_OPTIMAL" for layer in partial.layers[3:])
+    assert partial.score[:7] == full_opt.score[:7]
+    assert partial.saturday_pair_count == 0  # Saturday pairing did NOT pick the worse layer-7 candidate!
+    assert [layer.status for layer in partial.layers[:7]] == ["PROVEN_OPTIMAL"] * 7
+    assert all(layer.status != "PROVEN_OPTIMAL" for layer in partial.layers[7:])
     assert not violations(
         partial.month_input.config,
         partial.month_input.in_month_days,
@@ -461,7 +461,7 @@ def test_saturday_pairing_breaks_19_tie_never_overrides_higher_priority_and_resp
         month="2026-11",
         open_weekdays=[6],
         applicable_weekdays=[1],  # Saturday NOT in applicable_weekdays!
-        paid_minutes=(180, 180, 180),
+        paid_minutes=(240, 240, 240),
         ac_target=1,
         other_late_target=0,
         early_target=1,
@@ -526,7 +526,7 @@ def test_saturday_pairing_breaks_19_tie_never_overrides_higher_priority_and_resp
     assert res_sat.status == "OPTIMAL"
     assert res_sat.metrics.early[0] == (1, 1)
     assert sum(v for row in res_sat.metrics.early for v in row) == 10
-    assert res_sat.metrics.hours == (360, 360)
+    assert res_sat.metrics.hours == (480, 480)
 
     # Case 2: Higher priority beats Saturday pairing!
     # Give staff 40 and 41 distinct capacities (via a PARTIAL_OFF on another open day) or make R1 pairing require creating an involuntary single!
@@ -773,7 +773,7 @@ def test_saturday_pairing_partial_timeout_never_regresses_and_unknown_reports_ti
         month="2026-11",
         open_weekdays=[6],
         applicable_weekdays=[1],
-        paid_minutes=(180, 180, 180),
+        paid_minutes=(240, 240, 240),
         ac_target=0,
         other_late_target=0,
         early_target=1,
