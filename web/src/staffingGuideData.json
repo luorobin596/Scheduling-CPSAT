@@ -1,0 +1,55 @@
+{
+  "assumptions": [
+    "週一至週五開放早／午／晚三班（每班需求 N 人），週六開放早班（N 人）與午班（N - 1 人），週日固定休診。",
+    "每班時長與計薪固定為 4 小時（240 分鐘），每位正職每日最多排 2 節，每班最低正職 1 人、平日不同正職至少 2 人。",
+    "舒適公平型固定週目標為 1 AC、2 其他晚班、2 早班（週一至週五），標準表以單一主職務（如骨科）為基準；若另含小兒等固定班需額外計入人力。",
+    "排休安全前提：任一營業日至少須保留 2 位正職未請全天休（即單日同時全天休人數不可超過「正職人數 - 2」）。"
+  ],
+  "rows": [
+    {
+      "demandPerShift": 2,
+      "saturdayTotalSlots": 3,
+      "weeklyTargetHours": 132,
+      "theoreticalStaff": 3.3,
+      "guaranteedMaxStaff": 3,
+      "recommendedStaff": [3],
+      "note": "3 位約 91% 供給，每週缺約 3 班可由兼職補；4 位將超過週六 3 人上限而無法排班。"
+    },
+    {
+      "demandPerShift": 3,
+      "saturdayTotalSlots": 5,
+      "weeklyTargetHours": 200,
+      "theoreticalStaff": 5.0,
+      "guaranteedMaxStaff": 5,
+      "recommendedStaff": [4, 5],
+      "note": "4 位約 80% 供給（需兼職補班）；5 位約 100% 供給（達週六 5 人上限）。"
+    },
+    {
+      "demandPerShift": 4,
+      "saturdayTotalSlots": 7,
+      "weeklyTargetHours": 268,
+      "theoreticalStaff": 6.7,
+      "guaranteedMaxStaff": 7,
+      "recommendedStaff": [6, 7],
+      "note": "6 位約 90% 供給（需少量兼職）；7 位約 104% 供給（達週六 7 人上限）。"
+    },
+    {
+      "demandPerShift": 5,
+      "saturdayTotalSlots": 9,
+      "weeklyTargetHours": 336,
+      "theoreticalStaff": 8.4,
+      "guaranteedMaxStaff": 9,
+      "recommendedStaff": [7, 8],
+      "note": "7 位約 83% 供給（兼職需求較多）；8 位約 95% 供給，最接近平衡。"
+    },
+    {
+      "demandPerShift": 6,
+      "saturdayTotalSlots": 11,
+      "weeklyTargetHours": 404,
+      "theoreticalStaff": 10.1,
+      "guaranteedMaxStaff": 11,
+      "recommendedStaff": [9, 10],
+      "note": "9 位約 89% 供給；10 位約 100% 供給（大診所建議保留 60–120 秒求解時間）。"
+    }
+  ]
+}

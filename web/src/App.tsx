@@ -3,6 +3,7 @@ import {createRoot} from "react-dom/client";
 import {Settings} from "./Settings";
 import {RunStatus} from "./RunStatus";
 import {ScheduleView} from "./ScheduleView";
+import {StaffingGuide} from "./StaffingGuide";
 import "./style.css";
 
 function matchParam(pathname: string, prefix: string): string | null {
@@ -75,12 +76,24 @@ function App() {
           >
             月班表與版本
           </a>
+          <a
+            href="/staffing-guide"
+            aria-current={pathname === "/staffing-guide" ? "page" : undefined}
+            onClick={event => {
+              event.preventDefault();
+              navigate("/staffing-guide");
+            }}
+          >
+            人數建議
+          </a>
         </nav>
         <span>本機工作空間</span>
       </header>
       <main>
         {pathname === "/settings" ? (
           <Settings onNavigate={navigate} />
+        ) : pathname === "/staffing-guide" ? (
+          <StaffingGuide urlMonth={urlMonth} onNavigate={navigate} />
         ) : runId ? (
           <RunStatus runId={runId} onNavigate={navigate} />
         ) : isSchedules ? (
@@ -106,6 +119,15 @@ function App() {
                 }}
               >
                 歷次月班表
+              </a>{" "}
+              <a
+                href="/staffing-guide"
+                onClick={event => {
+                  event.preventDefault();
+                  navigate("/staffing-guide");
+                }}
+              >
+                人數建議對照表
               </a>
             </nav>
           </>
