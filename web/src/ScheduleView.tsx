@@ -412,6 +412,8 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     onNavigate(`/schedules/${encodeURIComponent(runId)}?month=${encodeURIComponent(runMonth)}`);
   }
 
+  const runProgressHref = activeDetail ? `/runs/${encodeURIComponent(activeDetail.runId)}` : null;
+
   return (
     <section className="schedule-page" aria-label="歷次月班表檢視">
       <h1>歷次月班表</h1>
@@ -494,6 +496,19 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
               </button>
             </nav>
           )}
+          {runProgressHref && (
+            <p>
+              <a
+                href={runProgressHref}
+                onClick={event => {
+                  event.preventDefault();
+                  onNavigate(runProgressHref);
+                }}
+              >
+                前往工作進度頁查看詳情
+              </a>
+            </p>
+          )}
         </section>
       )}
 
@@ -533,17 +548,6 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
               ))}
             </ul>
           )}
-          <p>
-            <a
-              href={`/runs/${encodeURIComponent(activeDetail.runId)}`}
-              onClick={event => {
-                event.preventDefault();
-                onNavigate(`/runs/${encodeURIComponent(activeDetail.runId)}`);
-              }}
-            >
-              前往工作進度頁查看詳情
-            </a>
-          </p>
         </section>
       )}
 

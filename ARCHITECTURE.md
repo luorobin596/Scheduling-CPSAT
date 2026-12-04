@@ -36,6 +36,9 @@ flowchart TB
         Normal["月份輸入展開、個人容量、預排休與正常班可行性"]
         Rank["整月十九順位最佳化、週六配對與雙層動態回補"]
         Check["依原始設定獨立檢核正常／最終指派與指標"]
+        Staffing["依實際開班、逐班需求與每日班數推算不同正職下限"]
+        Normal --> Staffing
+        Check --> Staffing
     end
     User --> UI
     Worker --> Normal
@@ -93,6 +96,7 @@ Scheduling-CPSAT/
 │   ├── calendar.py          月曆、固定班與排休展開
 │   ├── rest.py              個人容量與預排休
 │   ├── normal.py            正常班可行性模型
+│   ├── staffing.py          每日不同正職下限推算與舊版明示需求讀取
 │   ├── solver.py            整月與有限候選的十九順位分層最佳化與週六配對
 │   ├── backfill.py          正常快照凍結、雙層動態回補與正常／最終統計
 │   ├── exact_ratio.py       精確比例的整數編碼

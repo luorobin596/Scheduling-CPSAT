@@ -48,7 +48,7 @@ export type DailyDistinctMinimum = {
 export type CoverageConfig = {
   countingMode: "SHARED" | "INDEPENDENT";
   slots: CoverageSlot[];
-  dailyDistinctMinimums: DailyDistinctMinimum[];
+  dailyDistinctMinimums?: DailyDistinctMinimum[] | null;
 };
 
 export type StaffMember = {
@@ -82,7 +82,7 @@ export type StaffRequest = {
 };
 
 export type RoleBindings = {
-  extraRoleIds: string[];
+  extraRoleIds?: string[] | null;
   specialPairRoleId: string | null;
 };
 
@@ -293,13 +293,6 @@ export function rebuildSlots(roles: Role[], open: WeeklyRow[], coverage: Coverag
   );
 }
 
-export function pruneDailyMinimums(roles: Role[], minimums: DailyDistinctMinimum[]): DailyDistinctMinimum[] {
-  return minimums.filter(m => {
-    const role = roles.find(r => r.roleId === m.roleId);
-    return !!role && role.weeklyOpen.some(w => w.weekday === m.weekday && w.shiftIds.length > 0);
-  });
-}
-
 export function fixedBlockingCalendarChange(config: Configuration, nextCalendar: CalendarConfig): string[] {
   const nextOpen = new Set(
     normalizeWeekly(nextCalendar.weeklyOpen).flatMap(w => w.shiftIds.map(s => `${w.weekday}|${s}`)),
@@ -323,7 +316,6 @@ export function applyCalendarChange(config: Configuration, nextCalendar: Calenda
   const nextCoverage: CoverageConfig = {
     ...config.coverage,
     slots: rebuildSlots(nextRoles, normalizedOpen, config.coverage),
-    dailyDistinctMinimums: pruneDailyMinimums(nextRoles, config.coverage.dailyDistinctMinimums),
   };
   const nextStaff = config.staff.map(s => ({ ...s, availableWeekly: filterWeekly(s.availableWeekly) }));
   const nextRequests = config.requests.map(req => ({
@@ -351,7 +343,7 @@ export function applyCalendarChange(config: Configuration, nextCalendar: Calenda
 export function shiftReferences(config: Configuration, shiftId: string, includePatternMapping = false): string[] {
   const refs: string[] = [];
   const openDays = config.calendar.weeklyOpen.filter(w => w.shiftIds.includes(shiftId)).map(w => DAYS[w.weekday]);
-  if (openDays.length) refs.push(`每週營業模板（${openDays.join("、")}）`);
+  if (openDays.length) refs.push(`每週營業時段（${openDays.join("、")}）`);
   const roles = config.roles
     .filter(r => r.weeklyOpen.some(w => w.shiftIds.includes(shiftId)))
     .map(r => r.name);
@@ -378,7 +370,7 @@ export function roleReferences(config: Configuration, roleId: string): string[] 
   if (staff.length) refs.push(`員工資格（${staff.join("、")}）`);
   const fixed = config.fixedAssignments.filter(f => f.roleId === roleId);
   if (fixed.length) refs.push(`每週固定班（${fixed.length} 筆）`);
-  if (config.roleBindings.extraRoleIds.includes(roleId)) refs.push("允許回補職務");
+  if (config.roleBindings.extraRoleIds?.includes(roleId)) refs.push("允許回補職務");
   if (config.roleBindings.specialPairRoleId === roleId) refs.push("週六同分配對職務");
   return refs;
 }
@@ -479,15 +471,6 @@ export function validateDraft(config: Configuration): FormattedError[] {
       }
     }
   }
-  for (const m of config.coverage.dailyDistinctMinimums) {
-    if (!Number.isInteger(m.minimumCount) || m.minimumCount < 0) {
-      errors.push({
-        sectionId: "section-roles",
-        sectionLabel: "職務與需求",
-        message: `${roleName(m.roleId)} ${DAYS[m.weekday]} 每日最低不同人數須為非負整數`,
-      });
-    }
-  }
   const policyNums = [
     ["AC 週目標", config.comfortPolicy.acTarget],
     ["其他晚班週目標", config.comfortPolicy.otherLateTarget],
@@ -531,7 +514,7 @@ function sectionForPath(path: string): { id: string; label: string } {
   if (top === "fixedAssignments") return { id: "section-fixed", label: "每週固定班" };
   if (top === "staff") return { id: "section-staff", label: "員工與固定班" };
   if (top === "roles" || top === "coverage") return { id: "section-roles", label: "職務與需求" };
-  if (top === "roleBindings") return { id: "section-bindings", label: "職務用途" };
+  if (top === "roleBindings") return { id: "section-bindings", label: "進階設定" };
   if (top === "requests" || top === "period") return { id: "section-requests", label: "每月排休" };
   if (top === "comfortPolicy" || top === "mode") return { id: "section-mode", label: "排班模式與週目標" };
   return { id: "section-business", label: "營業設定" };

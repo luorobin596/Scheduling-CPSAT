@@ -40,27 +40,19 @@ function App() {
   const runId = matchParam(pathname, "runs");
   const scheduleRunId = matchParam(pathname, "schedules");
   const isSchedules = pathname === "/schedules" || pathname === "/schedules/" || scheduleRunId !== null;
+  const isSettings = runId === null && !isSchedules;
   const urlMonth = new URLSearchParams(search).get("month");
 
   return (
     <>
       <header>
-        <a
-          href="/"
-          onClick={event => {
-            event.preventDefault();
-            navigate("/");
-          }}
-        >
-          診所排班
-        </a>
         <nav className="header-nav" aria-label="主要導覽">
           <a
             href="/settings"
-            aria-current={pathname === "/settings" ? "page" : undefined}
+            aria-current={isSettings ? "page" : undefined}
             onClick={event => {
               event.preventDefault();
-              navigate("/settings");
+              if (!isSettings) navigate("/settings");
             }}
           >
             排班設定
@@ -79,36 +71,12 @@ function App() {
         <span>本機工作空間</span>
       </header>
       <main>
-        {pathname === "/settings" ? (
-          <Settings onNavigate={navigate} />
-        ) : runId ? (
+        {runId ? (
           <RunStatus runId={runId} onNavigate={navigate} />
         ) : isSchedules ? (
           <ScheduleView initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
         ) : (
-          <>
-            <h1>診所排班</h1>
-            <nav aria-label="排班設定">
-              <a
-                href="/settings"
-                onClick={event => {
-                  event.preventDefault();
-                  navigate("/settings");
-                }}
-              >
-                營業設定
-              </a>{" "}
-              <a
-                href="/schedules"
-                onClick={event => {
-                  event.preventDefault();
-                  navigate("/schedules");
-                }}
-              >
-                歷次月班表
-              </a>
-            </nav>
-          </>
+          <Settings onNavigate={navigate} />
         )}
       </main>
     </>

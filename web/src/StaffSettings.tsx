@@ -1,4 +1,5 @@
 import {useState} from "react";
+import {StaffRow} from "./StaffRow";
 import {
   DAYS,
   isCellOpen,
@@ -23,6 +24,7 @@ export function StaffSettings({
   const [staffId, setStaff] = useState("");
   const [substitute, setSubstitute] = useState(false);
   const [notice, setNotice] = useState("");
+  const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
 
   const shiftName = (id: string) => config.shifts.find(s => s.shiftId === id)?.name ?? "";
   const roleName = (id: string) => config.roles.find(r => r.roleId === id)?.name ?? "";
@@ -70,6 +72,7 @@ export function StaffSettings({
       return;
     }
     setNotice("");
+    if (editingStaffId === person.staffId) setEditingStaffId(null);
     change({
       ...config,
       staff: config.staff.filter(s => s.staffId !== person.staffId),
@@ -89,108 +92,56 @@ export function StaffSettings({
         disabled={!name.trim()}
         onClick={() => {
           setNotice("");
+          const newId = crypto.randomUUID();
           change({
             ...config,
             staff: [
               ...config.staff,
               {
-                staffId: crypto.randomUUID(),
+                staffId: newId,
                 name: name.trim(),
                 employeeNumber: null,
                 employmentType: "FT",
                 roleIds: [],
-                availableWeekly: [],
+                availableWeekly: normalizeWeekly(config.calendar.weeklyOpen),
               },
             ],
           });
+          setEditingStaffId(newId);
           setName("");
         }}
       >
         新增員工
       </button>
-      {config.staff.map(s => (
-        <fieldset key={s.staffId}>
-          <legend>{s.name}</legend>
-          <p>{s.employeeNumber ? "編號 " + s.employeeNumber : "儲存後配發編號"}</p>
-          <label>
-            姓名 <input value={s.name} onChange={e => updateStaff(s.staffId, {name: e.target.value})} />
-          </label>
-          <label>
-            正兼職別{" "}
-            <select
-              value={s.employmentType}
-              onChange={e => updateStaff(s.staffId, {employmentType: e.target.value as StaffMember["employmentType"]})}
-            >
-              <option value="FT">正職</option>
-              <option value="PT">兼職</option>
-            </select>
-          </label>
-          <button type="button" onClick={() => removeStaff(s)}>
-            刪除員工
-          </button>
-          <fieldset>
-            <legend>可執行職務</legend>
-            {config.roles.map(r => (
-              <label key={r.roleId}>
-                <input
-                  type="checkbox"
-                  checked={s.roleIds.includes(r.roleId)}
-                  onChange={e =>
-                    updateStaff(s.staffId, {
-                      roleIds: e.target.checked ? [...s.roleIds, r.roleId] : s.roleIds.filter(id => id !== r.roleId),
-                    })
-                  }
+      {config.staff.length > 0 && (
+        <div className="staff-table-wrap">
+          <table className="staff-list" aria-label="員工清單">
+            <thead>
+              <tr>
+                <th scope="col">編號</th>
+                <th scope="col">姓名</th>
+                <th scope="col">正職別</th>
+                <th scope="col">職務</th>
+                <th scope="col">常態可排時段</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {config.staff.map(person => (
+                <StaffRow
+                  key={person.staffId}
+                  config={config}
+                  person={person}
+                  editing={editingStaffId === person.staffId}
+                  toggleEdit={() => setEditingStaffId(current => current === person.staffId ? null : person.staffId)}
+                  remove={() => removeStaff(person)}
+                  change={patch => updateStaff(person.staffId, patch)}
                 />
-                {r.name}
-              </label>
-            ))}
-          </fieldset>
-          <fieldset>
-            <legend>常態可排時段</legend>
-            <label>
-              <input
-                type="checkbox"
-                checked={
-                  config.calendar.weeklyOpen.some(w => w.shiftIds.length > 0) &&
-                  config.calendar.weeklyOpen.every(w =>
-                    w.shiftIds.every(id => isCellOpen(s.availableWeekly, w.weekday, id)),
-                  )
-                }
-                onChange={e =>
-                  updateStaff(s.staffId, {
-                    availableWeekly: e.target.checked ? structuredClone(config.calendar.weeklyOpen) : [],
-                  })
-                }
-              />
-              全選常態時段
-            </label>
-            {config.calendar.weeklyOpen.map(w => (
-              <div key={w.weekday}>
-                {w.shiftIds.map(id => (
-                  <label key={id}>
-                    <input
-                      type="checkbox"
-                      checked={isCellOpen(s.availableWeekly, w.weekday, id)}
-                      onChange={e => {
-                        const ids = new Set(s.availableWeekly.find(a => a.weekday === w.weekday)?.shiftIds);
-                        if (e.target.checked) ids.add(id);
-                        else ids.delete(id);
-                        updateStaff(s.staffId, {
-                          availableWeekly: [
-                            ...s.availableWeekly.filter(a => a.weekday !== w.weekday),
-                            {weekday: w.weekday, shiftIds: [...ids]},
-                          ],
-                        });
-                      }}
-                    />
-                    {DAYS[w.weekday]} {shiftName(id)}
-                  </label>
-                ))}
-              </div>
-            ))}
-          </fieldset>
-        </fieldset>
-      ))}
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <fieldset id="section-fixed">
         <legend>每週固定班</legend>
         <label>

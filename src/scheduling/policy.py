@@ -20,11 +20,14 @@ def default_presentation() -> dict:
 
 def effective_policy(config: Any) -> dict:
     data = config.model_dump(by_alias=True, mode="json") if hasattr(config, "model_dump") else config
+    extra_roles = data["roleBindings"].get("extraRoleIds")
+    if extra_roles is None:
+        extra_roles = [role["roleId"] for role in data["roles"]]
     return {
         "policyVersion": POLICY_VERSION,
         "dailyRules": {"maxShifts": 2, "capacityMinutes": 480, "halfDayLeaveMinutes": 240},
         "systemRestPolicy": {"wholeDayMinutes": 480},
-        "extraPolicy": {"roleIds": list(data["roleBindings"]["extraRoleIds"])},
+        "extraPolicy": {"roleIds": list(extra_roles)},
         "specialDayPolicy": {"weekday": 6, "roleId": data["roleBindings"]["specialPairRoleId"]},
         "weeklyTargets": deepcopy(data["comfortPolicy"]),
     }

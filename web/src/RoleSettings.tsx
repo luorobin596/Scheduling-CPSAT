@@ -1,11 +1,11 @@
-import {useEffect, useState} from "react";
+import {useState} from "react";
+import {CoverageEditor} from "./CoverageEditor";
 import {
   DAYS,
   WEEKDAY_ORDER,
   chronologicalShifts,
   isCellOpen,
   normalizeWeekly,
-  pruneDailyMinimums,
   rebuildSlots,
   roleReferences,
   type Configuration,
@@ -15,30 +15,26 @@ import {
   type WeeklyRow,
 } from "./configuration";
 
-function Count({label, value, onChange}: {label: string; value: number; onChange: (n: number) => void}) {
-  const [text, setText] = useState(Number.isNaN(value) ? "" : String(value));
-  useEffect(() => {
-    if (!Number.isNaN(value) && Number(text) !== value) setText(String(value));
-  }, [value]);
-  const invalid = !/^\d+$/.test(text);
-  return (
-    <label className="count-field">
-      <span>{label}</span>
-      <input
-        type="text"
-        inputMode="numeric"
-        aria-invalid={invalid || undefined}
-        value={text}
-        onChange={e => {
-          const next = e.target.value;
-          setText(next);
-          onChange(/^\d+$/.test(next) ? Number(next) : Number.NaN);
-        }}
-      />
-      {invalid && <small role="alert">請輸入非負整數</small>}
-    </label>
-  );
-}
+const ROLE_PRESETS = [
+  {name: "骨科", savedNames: ["骨科"]},
+  {name: "兒童", savedNames: ["兒童", "小兒"]},
+];
+
+const PER_SHIFT_FIELDS = [
+  {key: "targetCount", label: "需求人數"},
+  {key: "minimumFullTime", label: "最低正職人數"},
+  {key: "maximumCount", label: "人數上限"},
+] as const;
+
+const SHARED_ROLE_FIELDS = [
+  {key: "minimumCount", label: "最低人數"},
+  {key: "maximumCount", label: "人數上限"},
+] as const;
+
+type CoverageCount = typeof PER_SHIFT_FIELDS[number]["key"];
+type SharedRoleCount = typeof SHARED_ROLE_FIELDS[number]["key"];
+
+const slotKey = (slot: CoverageSlot) => `${slot.weekday}|${slot.shiftId}`;
 
 export function RoleSettings({
   config,
@@ -47,22 +43,22 @@ export function RoleSettings({
   config: Configuration;
   change: (next: Configuration) => void;
 }) {
-  const [name, setName] = useState("");
   const [notice, setNotice] = useState("");
   const {roles, calendar, coverage, shifts} = config;
   const open = normalizeWeekly(calendar.weeklyOpen);
+  const shared = coverage.countingMode === "SHARED";
 
-  function updateRoles(nextRoles: Role[], nextMode = coverage.countingMode) {
-    const mode: CoverageConfig["countingMode"] = nextRoles.length <= 1 ? "INDEPENDENT" : nextMode;
+  function updateRoles(nextRoles: Role[], presentation = config.presentation) {
+    const mode = nextRoles.length <= 1 ? "INDEPENDENT" : coverage.countingMode;
     const baseCoverage: CoverageConfig =
       mode === coverage.countingMode ? coverage : {...coverage, countingMode: mode, slots: []};
     change({
       ...config,
       roles: nextRoles,
+      presentation,
       coverage: {
         ...baseCoverage,
         slots: rebuildSlots(nextRoles, open, baseCoverage),
-        dailyDistinctMinimums: pruneDailyMinimums(nextRoles, coverage.dailyDistinctMinimums),
       },
     });
   }
@@ -91,58 +87,102 @@ export function RoleSettings({
     const nextColors = {...config.presentation.roleTextColors};
     delete nextColors[role.roleId];
     const nextRoles = roles.filter(r => r.roleId !== role.roleId);
-    const mode: CoverageConfig["countingMode"] = nextRoles.length <= 1 ? "INDEPENDENT" : coverage.countingMode;
-    const baseCoverage: CoverageConfig =
-      mode === coverage.countingMode ? coverage : {...coverage, countingMode: mode, slots: []};
+    updateRoles(nextRoles, {...config.presentation, roleTextColors: nextColors});
+  }
+
+  function changeSlots(update: (slot: CoverageSlot) => CoverageSlot) {
     change({
       ...config,
-      roles: nextRoles,
-      coverage: {
-        ...baseCoverage,
-        slots: rebuildSlots(nextRoles, open, baseCoverage),
-        dailyDistinctMinimums: pruneDailyMinimums(nextRoles, coverage.dailyDistinctMinimums),
-      },
-      presentation: {...config.presentation, roleTextColors: nextColors},
+      coverage: {...coverage, slots: coverage.slots.map(update)},
     });
   }
 
-  function changeSlot(index: number, patch: Partial<CoverageSlot>) {
-    change({
-      ...config,
-      coverage: {...coverage, slots: coverage.slots.map((s, i) => (i === index ? {...s, ...patch} : s))},
+  function updateCounts(roleId: string | undefined, field: CoverageCount, value: number, key?: string) {
+    changeSlots(slot => {
+      if (slot.roleId !== roleId || (key !== undefined && slotKey(slot) !== key)) return slot;
+      if (key === undefined && field === "targetCount" && Number.isFinite(value)) {
+        return {...slot, targetCount: value, maximumCount: Math.max(slot.maximumCount, value)};
+      }
+      return {...slot, [field]: value};
     });
   }
 
-  function setDailyDistinct(roleId: string, weekday: number, minimumCount: number) {
-    const rest = coverage.dailyDistinctMinimums.filter(m => !(m.roleId === roleId && m.weekday === weekday));
-    const next = minimumCount === 0 ? rest : [...rest, {roleId, weekday, minimumCount}];
-    change({...config, coverage: {...coverage, dailyDistinctMinimums: next}});
+  function updateSharedRoleCounts(roleId: string, field: SharedRoleCount, value: number, key?: string) {
+    changeSlots(slot => {
+      if (!slot.roleRequirements?.some(requirement => requirement.roleId === roleId)) return slot;
+      if (key !== undefined && slotKey(slot) !== key) return slot;
+      return {
+        ...slot,
+        roleRequirements: slot.roleRequirements.map(requirement =>
+          requirement.roleId === roleId ? {...requirement, [field]: value} : requirement),
+      };
+    });
   }
 
-  const roleName = (id?: string) => roles.find(r => r.roleId === id)?.name ?? "";
   const shiftName = (id: string) => shifts.find(s => s.shiftId === id)?.name ?? "";
-
-  const matrixWeekdays = WEEKDAY_ORDER.filter(day => coverage.slots.some(s => s.weekday === day));
-  const matrixShifts = chronologicalShifts(shifts).filter(s => coverage.slots.some(slot => slot.shiftId === s.shiftId));
+  const orderedShifts = chronologicalShifts(shifts);
+  const orderedSlots = WEEKDAY_ORDER.flatMap(day => orderedShifts.flatMap(shift =>
+    coverage.slots.filter(slot => slot.weekday === day && slot.shiftId === shift.shiftId),
+  ));
+  const entryLabel = (slot: CoverageSlot, name: string) => `${DAYS[slot.weekday]} ${shiftName(slot.shiftId)} ${name}`;
 
   return (
     <section id="section-roles" aria-label="職務與需求">
       <h2>職務與需求</h2>
       {notice && <p role="alert">{notice}</p>}
-      <label>
-        新增職務名稱 <input value={name} onChange={e => setName(e.target.value)} />
-      </label>
-      <button
-        type="button"
-        disabled={!name.trim()}
-        onClick={() => {
-          setNotice("");
-          updateRoles([...roles, {roleId: crypto.randomUUID(), name: name.trim(), weeklyOpen: []}]);
-          setName("");
-        }}
-      >
-        新增職務
-      </button>
+      <fieldset>
+        <legend>啟用職務</legend>
+        {ROLE_PRESETS.map(({name, savedNames}) => {
+          const role = savedNames.map(savedName => roles.find(r => r.name === savedName)).find(Boolean);
+          return (
+            <label key={name}>
+              <input
+                type="checkbox"
+                checked={!!role}
+                onChange={event => {
+                  if (event.target.checked) {
+                    setNotice("");
+                    updateRoles([...roles, {roleId: crypto.randomUUID(), name, weeklyOpen: []}]);
+                  } else if (role) {
+                    removeRole(role);
+                  }
+                }}
+              />
+              {name}
+            </label>
+          );
+        })}
+      </fieldset>
+      {roles.length > 1 && (
+        <label>
+          需求計數方式{" "}
+          <select
+            value={coverage.countingMode}
+            onChange={e => {
+              if (
+                coverage.slots.some(
+                  s =>
+                    s.targetCount ||
+                    s.minimumFullTime ||
+                    s.maximumCount ||
+                    s.roleRequirements?.some(r => r.minimumCount || r.maximumCount),
+                ) &&
+                !confirm("切換計數方式會重設各時段需求，繼續嗎？")
+              )
+                return;
+              const next: CoverageConfig = {
+                ...coverage,
+                countingMode: e.target.value as CoverageConfig["countingMode"],
+                slots: [],
+              };
+              change({...config, coverage: {...next, slots: rebuildSlots(roles, open, next)}});
+            }}
+          >
+            <option value="INDEPENDENT">各職務獨立計數</option>
+            <option value="SHARED">同時段共用人數</option>
+          </select>
+        </label>
+      )}
       {roles.map(r => (
         <fieldset key={r.roleId}>
           <legend>{r.name}</legend>
@@ -185,132 +225,36 @@ export function RoleSettings({
               ))}
             </div>
           ))}
+          {shared ? (
+            <CoverageEditor<SharedRoleCount>
+              entries={orderedSlots.flatMap(slot => {
+                const requirement = slot.roleRequirements?.find(item => item.roleId === r.roleId);
+                return requirement ? [{key: slotKey(slot), label: entryLabel(slot, r.name), counts: requirement}] : [];
+              })}
+              fields={SHARED_ROLE_FIELDS}
+              onChange={(field, value, key) => updateSharedRoleCounts(r.roleId, field, value, key)}
+            />
+          ) : (
+            <CoverageEditor<CoverageCount>
+              entries={orderedSlots.filter(slot => slot.roleId === r.roleId).map(slot => ({
+                key: slotKey(slot), label: entryLabel(slot, r.name), counts: slot,
+              }))}
+              fields={PER_SHIFT_FIELDS}
+              bulkFields={PER_SHIFT_FIELDS.slice(0, 2)}
+              onChange={(field, value, key) => updateCounts(r.roleId, field, value, key)}
+            />
+          )}
         </fieldset>
       ))}
-      {roles.length > 1 && (
-        <label>
-          需求計數方式{" "}
-          <select
-            value={coverage.countingMode}
-            onChange={e => {
-              if (
-                coverage.slots.some(
-                  s =>
-                    s.targetCount ||
-                    s.minimumFullTime ||
-                    s.maximumCount ||
-                    s.roleRequirements?.some(r => r.minimumCount || r.maximumCount),
-                ) &&
-                !confirm("切換計數方式會重設各時段需求，繼續嗎？")
-              )
-                return;
-              const next: CoverageConfig = {
-                ...coverage,
-                countingMode: e.target.value as CoverageConfig["countingMode"],
-                slots: [],
-              };
-              change({...config, coverage: {...next, slots: rebuildSlots(roles, open, next)}});
-            }}
-          >
-            <option value="INDEPENDENT">各職務獨立計數</option>
-            <option value="SHARED">同時段共用人數</option>
-          </select>
-        </label>
-      )}
-      {matrixWeekdays.length > 0 && matrixShifts.length > 0 && (
-        <div className="matrix-wrap">
-          <h3>人力需求表格（星期 × 班別）</h3>
-          <table className="coverage-matrix">
-            <thead>
-              <tr>
-                <th>星期</th>
-                {matrixShifts.map(s => (
-                  <th key={s.shiftId}>{s.name}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {matrixWeekdays.map(day => (
-                <tr key={day}>
-                  <th scope="row">{DAYS[day]}</th>
-                  {matrixShifts.map(shift => {
-                    const cellEntries = coverage.slots
-                      .map((slot, index) => ({slot, index}))
-                      .filter(({slot}) => slot.weekday === day && slot.shiftId === shift.shiftId);
-                    return (
-                      <td key={shift.shiftId}>
-                        {cellEntries.length === 0 ? (
-                          <span>—</span>
-                        ) : (
-                          cellEntries.map(({slot: s, index: i}) => (
-                            <fieldset key={[s.weekday, s.shiftId, s.roleId].join("|")}>
-                              <legend>
-                                {[DAYS[s.weekday], shiftName(s.shiftId), s.roleId ? roleName(s.roleId) : "共用需求"].join(
-                                  " ",
-                                )}
-                              </legend>
-                              <Count label="需求人數" value={s.targetCount} onChange={n => changeSlot(i, {targetCount: n})} />
-                              <Count
-                                label="最低正職"
-                                value={s.minimumFullTime}
-                                onChange={n => changeSlot(i, {minimumFullTime: n})}
-                              />
-                              <Count label="人數上限" value={s.maximumCount} onChange={n => changeSlot(i, {maximumCount: n})} />
-                              {s.roleRequirements?.map(r => (
-                                <div key={r.roleId}>
-                                  {(["minimumCount", "maximumCount"] as const).map(field => (
-                                    <Count
-                                      key={field}
-                                      label={roleName(r.roleId) + (field === "minimumCount" ? " 最低人數" : " 上限")}
-                                      value={r[field]}
-                                      onChange={n =>
-                                        changeSlot(i, {
-                                          roleRequirements: s.roleRequirements?.map(item =>
-                                            item.roleId === r.roleId ? {...item, [field]: n} : item,
-                                          ),
-                                        })
-                                      }
-                                    />
-                                  ))}
-                                </div>
-                              ))}
-                            </fieldset>
-                          ))
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {roles.some(r => r.weeklyOpen.length > 0) && (
+      {shared && orderedSlots.length > 0 && (
         <fieldset>
-          <legend>每日最低不同人數</legend>
-          {roles
-            .filter(r => r.weeklyOpen.length > 0)
-            .map(r => (
-              <div key={r.roleId}>
-                <strong>{r.name}</strong>{" "}
-                {WEEKDAY_ORDER.filter(day => r.weeklyOpen.some(w => w.weekday === day && w.shiftIds.length > 0)).map(
-                  day => {
-                    const entry = coverage.dailyDistinctMinimums.find(
-                      m => m.roleId === r.roleId && m.weekday === day,
-                    );
-                    return (
-                      <Count
-                        key={day}
-                        label={`${r.name} ${DAYS[day]} 最低不同人數`}
-                        value={entry ? entry.minimumCount : 0}
-                        onChange={n => setDailyDistinct(r.roleId, day, n)}
-                      />
-                    );
-                  },
-                )}
-              </div>
-            ))}
+          <legend>同時段共用需求</legend>
+          <CoverageEditor<CoverageCount>
+            entries={orderedSlots.map(slot => ({key: slotKey(slot), label: entryLabel(slot, "共用需求"), counts: slot}))}
+            fields={PER_SHIFT_FIELDS}
+            bulkFields={PER_SHIFT_FIELDS.slice(0, 2)}
+            onChange={(field, value, key) => updateCounts(undefined, field, value, key)}
+          />
         </fieldset>
       )}
     </section>

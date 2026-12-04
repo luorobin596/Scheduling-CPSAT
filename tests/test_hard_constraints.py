@@ -8,8 +8,43 @@ from scheduling.contracts import Configuration
 from scheduling.domain import Assignment
 from scheduling.normal import build_normal_month, normal, solve_legal_normal_month
 from scheduling.rest import build_month_input
+from scheduling.staffing import daily_role_minimums
 from scheduling.validation import violations
 from tests.conftest import make_month_config, uid
+
+
+def test_automatic_daily_distinct_minimums_follow_actual_open_shifts(artificial):
+    cfg = make_month_config(artificial, month="2026-12", open_weekdays=[1, 6], applicable_weekdays=[1])
+    role = uid(2)
+    cfg["coverage"] = {
+        "countingMode": "INDEPENDENT",
+        "slots": [
+            {"weekday": row["weekday"], "shiftId": shift, "roleId": item["roleId"],
+             "targetCount": 1, "minimumFullTime": int(item["roleId"] == role), "maximumCount": 1}
+            for row in cfg["calendar"]["weeklyOpen"] for shift in row["shiftIds"] for item in cfg["roles"]
+        ],
+    }
+    config = Configuration.model_validate(cfg)
+    orthopedic = UUID(role)
+    early, midday, late = (UUID(shift["shiftId"]) for shift in cfg["shifts"])
+    all_shifts = {early, midday, late}
+    assert daily_role_minimums(config, 1, all_shifts, set(), 2) == {orthopedic: 2}
+    assert daily_role_minimums(config, 6, {early, midday}, set(), 2) == {orthopedic: 1}
+    assert daily_role_minimums(config, 1, all_shifts, {(late, orthopedic)}, 2) == {orthopedic: 1}
+    assert daily_role_minimums(config, 1, set(), set(), 2) == {}
+
+    cfg["shifts"][1].update(startTime="11:00", endTime="15:00")
+    overlapping = Configuration.model_validate(cfg)
+    assert daily_role_minimums(overlapping, 6, {early, midday}, set(), 2) == {orthopedic: 2}
+
+
+def test_automatic_shared_minimum_accounts_for_other_active_roles(artificial):
+    del artificial["coverage"]["dailyDistinctMinimums"]
+    artificial["coverage"]["slots"][0]["minimumFullTime"] = 3
+    config = Configuration.model_validate(artificial)
+    shift, orthopedic, pediatric = (UUID(uid(i)) for i in (1, 2, 3))
+    assert daily_role_minimums(config, 1, {shift}, set(), 2) == {orthopedic: 2, pediatric: 1}
+    assert daily_role_minimums(config, 1, {shift}, {(shift, pediatric)}, 2) == {orthopedic: 3}
 
 
 def three_role_fixture(artificial):

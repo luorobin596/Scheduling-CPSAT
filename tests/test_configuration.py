@@ -7,6 +7,26 @@ from scheduling.contracts import Configuration
 from scheduling.repository import Conflict, Repository
 
 
+def test_save_default_backfill_resolves_all_roles_and_preserves_older_settings(tmp_path, artificial):
+    repo = Repository(tmp_path / "backfill-policy.db")
+    scope = repo.workspace()
+    legacy_roles = artificial["roleBindings"].pop("extraRoleIds")
+    first = repo.save(scope, Configuration.model_validate(artificial), None, "auto-backfill")
+    assert first["configuration"]["roleBindings"]["extraRoleIds"] is None
+    assert first["effectivePolicy"]["extraPolicy"]["roleIds"] == [role["roleId"] for role in artificial["roles"]]
+
+    latest = first["configuration"]
+    latest["roleBindings"]["extraRoleIds"] = legacy_roles
+    selected = repo.save(scope, Configuration.model_validate(latest), first["configurationId"], "custom-backfill")
+    assert selected["effectivePolicy"]["extraPolicy"]["roleIds"] == legacy_roles
+
+    latest = selected["configuration"]
+    latest["roleBindings"]["extraRoleIds"] = []
+    disabled = repo.save(scope, Configuration.model_validate(latest), selected["configurationId"], "no-backfill")
+    assert disabled["effectivePolicy"]["extraPolicy"]["roleIds"] == []
+    assert repo.read_configuration_version(scope, first["configurationId"])["configuration"]["roleBindings"]["extraRoleIds"] is None
+
+
 def test_save_restart_replay_conflict_and_versions(tmp_path, artificial):
     path = tmp_path / "test.db"
     repo = Repository(path)

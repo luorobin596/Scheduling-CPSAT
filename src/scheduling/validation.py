@@ -9,6 +9,7 @@ from uuid import UUID
 from .calendar import Day, expand
 from .contracts import Configuration, Fixed, IndependentSlot
 from .domain import Assignment
+from .staffing import daily_role_minimums
 
 
 def _validate_single_day(
@@ -114,19 +115,9 @@ def _validate_single_day(
         ):
             checks.append("UNREQUESTED_OFF")
 
-    for req in config.coverage.daily_distinct_minimums:
-        if req.weekday != weekday or not open_shifts:
-            continue
-        role = next(r for r in config.roles if r.role_id == req.role_id)
-        if any(
-            (shift, req.role_id) not in blocked
-            for w in role.weekly_open
-            if w.weekday == weekday
-            for shift in w.shift_ids
-            if shift in open_shifts
-        ):
-            if len({r.staff_id for r in rows if r.role_id == req.role_id}) < req.minimum_count:
-                checks.append("DAILY_ROLE_MINIMUM")
+    for role_id, minimum in daily_role_minimums(config, weekday, open_shifts, blocked, max_shifts).items():
+        if len({r.staff_id for r in rows if r.role_id == role_id}) < minimum:
+            checks.append("DAILY_ROLE_MINIMUM")
 
     return checks
 

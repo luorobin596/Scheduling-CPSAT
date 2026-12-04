@@ -143,13 +143,13 @@ class DailyMinimum(Payload):
 class Shared(Payload):
     counting_mode: Literal["SHARED"]
     slots: list[SharedSlot]
-    daily_distinct_minimums: list[DailyMinimum]
+    daily_distinct_minimums: list[DailyMinimum] | None = None
 
 
 class Independent(Payload):
     counting_mode: Literal["INDEPENDENT"]
     slots: list[IndependentSlot]
-    daily_distinct_minimums: list[DailyMinimum]
+    daily_distinct_minimums: list[DailyMinimum] | None = None
 
 
 class Staff(Payload):
@@ -188,7 +188,7 @@ class Request(Payload):
 
 
 class RoleBindings(Payload):
-    extra_role_ids: list[UUID]
+    extra_role_ids: list[UUID] | None = None
     special_pair_role_id: UUID | None
 
 
@@ -247,7 +247,7 @@ class Configuration(Payload):
                 _, bad_shift = min(extra)
                 domain_error(f"configuration.roles.{idx}.weeklyOpen", "職務開班超出診所營業範圍",
                              shift_id=bad_shift, rule_id="API-REQ-002")
-        bindings = unique(self.role_bindings.extra_role_ids, "extra role")
+        bindings = unique(self.role_bindings.extra_role_ids or (), "extra role")
         if self.role_bindings.special_pair_role_id is not None:
             bindings.add(self.role_bindings.special_pair_role_id)
         if (bindings | self.presentation.role_text_colors.keys()) - role_ids:
@@ -395,8 +395,9 @@ class Configuration(Payload):
             _, shift_id, _ = min(missing)
             domain_error("configuration.coverage.slots", "開班職務缺少對應的人力需求設定",
                          shift_id=shift_id, rule_id="API-REQ-002")
-        unique(((m.weekday, m.role_id) for m in self.coverage.daily_distinct_minimums), "daily minimum")
-        for idx, m in enumerate(self.coverage.daily_distinct_minimums):
+        daily_minimums = self.coverage.daily_distinct_minimums or ()
+        unique(((m.weekday, m.role_id) for m in daily_minimums), "daily minimum")
+        for idx, m in enumerate(daily_minimums):
             if m.role_id not in opened or not any(d == m.weekday for d, _ in opened[m.role_id]):
                 domain_error(f"configuration.coverage.dailyDistinctMinimums.{idx}",
                              "每日最低不同人數引用未開班之職務或星期", rule_id="API-REQ-002")

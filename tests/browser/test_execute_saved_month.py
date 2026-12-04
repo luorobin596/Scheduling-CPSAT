@@ -218,9 +218,21 @@ def test_missing_requests_cancel_confirm_and_lost_response_replay_in_browser(pag
 def test_leave_return_transient_retry_and_terminal_poll_stop(page, live_url):
     """Task 2.2: launch, poll to terminal, verify polling stops, leave & return, and transient network retry."""
     month = "2029-02"
-    _seed_config(page, live_url, _make_fast_browser_month_config(month=month, unsubmitted_indices=()))
+    config = _make_fast_browser_month_config(month=month, unsubmitted_indices=())
+    first_slot = config["coverage"]["slots"][0]
+    config["coverage"]["dailyDistinctMinimums"] = [
+        {"weekday": first_slot["weekday"], "roleId": first_slot["roleId"], "minimumCount": 1}
+    ]
+    legacy = _seed_config(page, live_url, config)
 
     page.goto(f"{live_url}/settings?month={month}")
+    expect(page.get_by_text("這個月份就會改由系統推算", exact=False)).to_be_visible()
+    expect(page.get_by_role("button", name="執行排班")).to_be_disabled()
+    page.get_by_role("button", name="儲存全部設定").click()
+    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    current = page.request.get(f"{live_url}/api/configuration?month={month}").json()["data"]
+    assert current["configurationId"] != legacy["configurationId"]
+    assert current["configuration"]["coverage"]["dailyDistinctMinimums"] is None
     page.get_by_role("button", name="執行排班").click()
     expect(page).to_have_url(re.compile(r"/runs/[0-9a-f-]+$"))
     run_url = page.url
@@ -236,11 +248,15 @@ def test_leave_return_transient_retry_and_terminal_poll_stop(page, live_url):
     page.wait_for_timeout(1200)
     assert extra_polls == [], f"Expected polling to stop at terminal state, saw {extra_polls}"
 
-    # Leave to /settings?month=... via link, verify recent runs section links back, then return & reload
+    # Return to settings, then reopen the same job from the schedule version list.
     page.get_by_role("link", name="返回排班設定").click()
     expect(page).to_have_url(re.compile(r"/settings\?month=2029-02$"))
-    expect(page.locator(".recent-runs")).to_contain_text(run_id[:8])
-    page.locator(".recent-runs a").first.click()
+    expect(page.get_by_role("heading", name="本月近期排班工作")).to_have_count(0)
+    page.get_by_role("link", name="月班表與版本").click()
+    page.get_by_label("查詢月份").fill(month)
+    versions = page.get_by_role("region", name="同月排班版本")
+    expect(versions).to_contain_text(run_id[:8])
+    versions.get_by_role("link", name="前往工作進度頁查看詳情").click()
     expect(page).to_have_url(run_url)
     expect(page.locator(".run-headline")).to_contain_text("已證明最優（OPTIMAL）")
 

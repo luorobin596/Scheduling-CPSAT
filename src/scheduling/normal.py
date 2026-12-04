@@ -20,6 +20,7 @@ from .contracts import Configuration, Fixed, IndependentSlot
 from .domain import Assignment, RoleClosureRecord, SubstitutionNeed
 from .policy import effective_policy
 from .rest import MonthInput, build_month_input
+from .staffing import daily_role_minimums
 from .validation import violations
 
 LegalStatus = Literal["FEASIBLE", "INFEASIBLE", "NO_SOLUTION_FOUND", "MODEL_INVALID"]
@@ -302,25 +303,17 @@ def _add_day_model(
                     total += count
         model.add_linear_constraint(total, slot.minimum_full_time, slot.maximum_count)
 
-    for req in config.coverage.daily_distinct_minimums:
-        if req.weekday != weekday or not open_shifts:
-            continue
-        if not any(
-            (shift, req.role_id) not in closed
-            and any(
-                r.role_id == req.role_id and any(w.weekday == weekday and shift in w.shift_ids for w in r.weekly_open)
-                for r in config.roles
-            )
-            for shift in open_shifts
-        ):
-            continue
-        present = []
-        for (role, _), work in role_day.items():
-            if role == req.role_id:
+    # Automatic bounds already follow from the shift constraints and each employee's daily limit.
+    if config.coverage.daily_distinct_minimums:
+        for role_id, minimum in daily_role_minimums(config, weekday, open_shifts, closed, max_shifts).items():
+            present = []
+            for (role, _), work in role_day.items():
+                if role != role_id:
+                    continue
                 worked = model.new_bool_var("distinct_person")
                 model.add_max_equality(worked, work)
                 present.append(worked)
-        model.add(sum(present) >= req.minimum_count)
+            model.add(sum(present) >= minimum)
 
     return closures, sub_needs, diagnostics
 
@@ -676,31 +669,23 @@ def _analyze_day_supply_demand(
             )
         )
 
-    for req in config.coverage.daily_distinct_minimums:
-        if req.weekday != day.weekday:
-            continue
-        has_open_role_shift = any(
-            (sh, req.role_id) not in closed_cells and sh in role_open.get(req.role_id, set())
-            for sh in open_shifts
-        )
-        if not has_open_role_shift:
-            continue
-        distinct_avail = len(staff_by_role[req.role_id])
-        if distinct_avail < req.minimum_count:
+    for role_id, minimum in daily_role_minimums(config, day.weekday, open_shifts, closed_cells, max_shifts).items():
+        distinct_avail = len(staff_by_role[role_id])
+        if distinct_avail < minimum:
             diags.append(
                 InfeasibilityDiagnostic(
                     code="DAILY_STAFF_SHORTAGE_FOR_MINIMUM",
                     rule_id="CPF-REQ-006",
                     message=(
                         f"{day.date.isoformat()} 可用不同正職人數({distinct_avail})"
-                        f"少於當日不同正職最低要求({req.minimum_count})"
+                        f"少於當日不同正職最低要求({minimum})"
                     ),
                     date=day.date,
-                    role_id=req.role_id,
+                    role_id=role_id,
                     details={
                         "shortageKind": "DAILY_DISTINCT_STAFF",
                         "availableStaffCount": distinct_avail,
-                        "requiredMinimumShifts": req.minimum_count,
+                        "requiredMinimumShifts": minimum,
                     },
                 )
             )

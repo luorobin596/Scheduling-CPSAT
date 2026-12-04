@@ -21,6 +21,8 @@ import {
 
 export type Business = Pick<Configuration, "shifts" | "calendar">;
 
+const STANDARD_SHIFT_KEYS = ["A", "B", "C"] as const;
+
 export function hoursToMinutes(value: string): number | null {
   if (!/^\d+(\.\d+)?$/.test(value)) return null;
   const [whole, fraction = ""] = value.split(".");
@@ -37,20 +39,20 @@ export function BusinessSettings({
   config: Configuration;
   change: (next: Configuration) => void;
 }) {
-  const [name, setName] = useState("");
   const [notice, setNotice] = useState("");
   const {calendar, shifts} = config;
   const orderedShifts = chronologicalShifts(shifts);
   const slotRoles = inferShiftSlotRoles(config.comfortPolicy.patternMapping, shifts);
 
-  function updateShift(shift: Shift, fields: Partial<Shift>) {
-    setNotice("");
-    change({...config, shifts: shifts.map(s => (s.shiftId === shift.shiftId ? {...s, ...fields} : s))});
-  }
-
-  function updateStartTime(shift: Shift, startTime: string) {
+  function updateStartTime(shiftId: string, startTime: string) {
     const endTime = computeFixedEndTime(startTime);
-    updateShift(shift, {startTime, endTime, paidMinutes: FIXED_SHIFT_MINUTES});
+    setNotice("");
+    change({
+      ...config,
+      shifts: shifts.map(shift => shift.shiftId === shiftId
+        ? {...shift, startTime, endTime, paidMinutes: FIXED_SHIFT_MINUTES}
+        : shift),
+    });
   }
 
   function updateCalendar(nextCalendar: CalendarConfig) {
@@ -145,11 +147,11 @@ export function BusinessSettings({
     <section id="section-business" aria-label="班別及每週營業">
       <h2>營業設定</h2>
       {notice && <p role="alert">{notice}</p>}
-      <h3>班別與計薪</h3>
+      <h3>班別</h3>
       <p>首版每班時長與計薪固定為 4 小時（240 分鐘）；輸入開始時間後將自動計算結束時間。</p>
       <fieldset>
-        <legend>快速啟用常用班別（A／B／C）</legend>
-        {(["A", "B", "C"] as const).map(key => {
+        <legend>啟用班別</legend>
+        {STANDARD_SHIFT_KEYS.map(key => {
           const preset = STANDARD_SHIFTS[key];
           return (
             <label key={key}>
@@ -163,37 +165,16 @@ export function BusinessSettings({
           );
         })}
       </fieldset>
-      <label>
-        新增班別名稱 <input value={name} onChange={e => setName(e.target.value)} />
-      </label>
-      <button
-        type="button"
-        disabled={!name.trim()}
-        onClick={() => {
-          setNotice("");
-          change({
-            ...config,
-            shifts: [
-              ...shifts,
-              {shiftId: crypto.randomUUID(), name: name.trim(), startTime: "", endTime: "", paidMinutes: FIXED_SHIFT_MINUTES},
-            ],
-          });
-          setName("");
-        }}
-      >
-        新增班別
-      </button>
       {orderedShifts.map(s => {
+        const slotKey = STANDARD_SHIFT_KEYS.find(key => slotRoles[key] === s.shiftId);
+        const title = slotKey ? STANDARD_SHIFTS[slotKey].label : s.name;
         const crossMidnight = !!s.startTime && (!s.endTime || clockMinutes(s.startTime) + FIXED_SHIFT_MINUTES >= 24 * 60 || s.startTime >= s.endTime);
         return (
           <fieldset key={s.shiftId}>
-            <legend>{s.name}</legend>
-            <label>
-              班別名稱 <input value={s.name} onChange={e => updateShift(s, {name: e.target.value})} />
-            </label>
+            <legend>{title}</legend>
             <label>
               開始時間{" "}
-              <input type="time" value={s.startTime} onChange={e => updateStartTime(s, e.target.value)} />
+              <input type="time" value={s.startTime} onChange={e => updateStartTime(s.shiftId, e.target.value)} />
             </label>
             <label>
               結束時間（自動＋4 小時）{" "}
@@ -202,11 +183,11 @@ export function BusinessSettings({
             <button type="button" onClick={() => removeShift(s)}>
               刪除班別
             </button>
-            {crossMidnight && <p role="alert">{s.name}：首版每班固定 4 小時且不支援跨午夜，開始時間最晚為 19:59</p>}
+            {crossMidnight && <p role="alert">{title}：首版每班固定 4 小時且不支援跨午夜，開始時間最晚為 19:59</p>}
           </fieldset>
         );
       })}
-      <h3>每週營業模板</h3>
+      <h3>每週營業時段</h3>
       <table>
         <thead>
           <tr>

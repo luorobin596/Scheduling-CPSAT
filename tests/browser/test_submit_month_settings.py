@@ -115,8 +115,8 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
 
     # 1. Special-closure overlap deadlock check: add leave on 2028-01-11 FIRST, then mark 2028-01-11 closed
     group.get_by_label("選擇員工").select_option(label="人工甲")
-    group.get_by_label("排休日期").fill("2028-01-11")
-    group.get_by_label("全天排休", exact=True).check()
+    group.get_by_label("全天休", exact=True).check()
+    group.get_by_role("button", name="2028-01-11", exact=True).click()
     closure_group.get_by_label("特殊休診日期").fill("2028-01-11")
     closure_group.get_by_role("button", name="加入休診日").click()
     expect(closure_group.get_by_text("2028-01-11（額外給假）")).to_be_visible()
@@ -126,13 +126,14 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     # Save is blocked while leave overlaps closed date; user can clear 2028-01-11 directly in the UI
     page.get_by_role("button", name="儲存全部設定").click()
     expect(page.get_by_role("alert", name="設定錯誤摘要")).to_contain_text("特殊休診日")
-    group.get_by_role("button", name="清除 2028-01-11 排休").click()
+    group.get_by_role("button", name="2028-01-11 全天休 · 休診").click()
+    group.get_by_role("button", name="清除此日").click()
     expect(closure_group.get_by_role("alert")).to_have_count(0)
 
-    # 2. Partial off on Monday 2028-01-03: 0 shifts off -> subset prompt; all 3 shifts off -> warning & save blocked
-    group.get_by_label("排休日期").fill("2028-01-03")
-    group.get_by_label("部分排休", exact=True).check()
-    expect(group.get_by_text("真子集")).to_be_visible()
+    # 2. Opening a partial day leaves it unchanged. Marking every shift as off still blocks saving.
+    group.get_by_label("半天休", exact=True).check()
+    group.get_by_role("button", name="2028-01-03", exact=True).click()
+    expect(group.get_by_text("勾選要休的班別。未選班別時由系統安排。")).to_be_visible()
     expect(group.get_by_text("指定上班：早診、午診、晚診")).to_have_count(0)
 
     group.get_by_label("休 早診").check()
@@ -157,18 +158,19 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     expect(summary).to_contain_text("晚診")
 
     # Fix conflict: change Monday 2028-01-03 to FULL_OFF, add valid partial off on Tuesday 2028-01-04 (off A -> required B, C)
-    group.get_by_label("全天排休", exact=True).check()
-    expect(group.get_by_text("全天休假")).to_be_visible()
-    group.get_by_label("排休日期").fill("2028-01-04")
-    group.get_by_label("部分排休", exact=True).check()
+    group.get_by_label("全天休", exact=True).check()
+    group.get_by_role("button", name=re.compile(r"^2028-01-03 休")).click()
+    expect(group.get_by_role("button", name="2028-01-03 全天休")).to_have_attribute("aria-pressed", "true")
+    group.get_by_label("半天休", exact=True).check()
+    group.get_by_role("button", name="2028-01-04", exact=True).click()
     group.get_by_label("休 早診").check()
     expect(group.get_by_text("指定上班：午診、晚診")).to_be_visible()
 
     # Add and then clear a day on Tuesday 2028-01-18
-    group.get_by_label("排休日期").fill("2028-01-18")
-    group.get_by_label("全天排休", exact=True).check()
-    group.get_by_role("button", name="清除此日").click()
-    expect(group.get_by_text("由系統安排")).to_be_visible()
+    group.get_by_label("全天休", exact=True).check()
+    group.get_by_role("button", name="2028-01-18", exact=True).click()
+    group.get_by_role("button", name="2028-01-18 全天休").click()
+    expect(group.get_by_role("button", name="2028-01-18", exact=True)).to_have_attribute("aria-pressed", "false")
 
     # Leave 人工乙 completely untouched -> must remain NOT_SUBMITTED!
     page.get_by_role("button", name="儲存全部設定").click()
@@ -181,8 +183,9 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     expect(reloaded_group).to_contain_text("人工甲（已提交，2 天）")
     expect(reloaded_group).to_contain_text("人工乙（未提交）")
     reloaded_group.get_by_label("選擇員工").select_option(label="人工甲")
-    expect(reloaded_group.get_by_text("2028-01-03：全天排休")).to_be_visible()
-    expect(reloaded_group.get_by_text("2028-01-04：部分排休（休 早診）")).to_be_visible()
+    reloaded_group.get_by_label("全天休", exact=True).check()
+    expect(reloaded_group.get_by_role("button", name="2028-01-03 全天休")).to_be_visible()
+    expect(reloaded_group.get_by_role("button", name="2028-01-04 休 早診")).to_be_visible()
 
     data = page.request.get(live_url + "/api/configuration?month=2028-01").json()["data"]
     assert data["configuration"]["period"]["closedDates"] == ["2028-01-11"]
@@ -230,7 +233,7 @@ def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, 
 
     # Regression: unchecking single [B] from early MUST NOT drop 午班代表（B） or uncheck 午（B） preset
     expect(mapping_group.get_by_label("午班代表（B）")).to_have_value(uid(81))
-    expect(page.get_by_role("group", name="快速啟用常用班別（A／B／C）").get_by_label("午（B）")).to_be_checked()
+    expect(page.get_by_role("group", name="啟用班別", exact=True).get_by_label("午（B）")).to_be_checked()
 
     # Read-only fixed defaults visible without editable controls
     defaults_region = page.get_by_role("region", name="暫固定運算預設")
@@ -297,24 +300,23 @@ def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(p
     business.get_by_label("週二全天", exact=True).check()
     business.get_by_label("週日休診", exact=True).check()
 
-    # 2. Role & coverage (set Monday 早 counts via accessible group selector)
-    page.get_by_label("新增職務名稱").fill("骨科")
-    page.get_by_role("button", name="新增職務", exact=True).click()
+    # 2. Role & coverage (apply counts to the open shifts and customize Monday morning).
+    page.get_by_role("group", name="啟用職務").get_by_role("checkbox", name="骨科", exact=True).check()
     page.get_by_label("骨科 全選營業時段").check()
+    role = page.get_by_role("group", name="骨科", exact=True)
+    bulk = role.get_by_role("group", name="套用所有已選時段", exact=True)
+    bulk.get_by_label("需求人數").fill("1")
+    bulk.get_by_label("最低正職人數").fill("1")
+    role.get_by_text("設定個別班次", exact=True).click()
     mon_early_cell = page.get_by_role("group", name="週一 早 骨科")
-    mon_early_cell.get_by_label("最低正職").fill("1")
-    mon_early_cell.get_by_label("需求人數").fill("1")
     mon_early_cell.get_by_label("人數上限").fill("2")
 
-    # 3. Staff: 2 FT + 1 PT
-    for name in ("正職甲", "正職乙", "兼職丙"):
+    # 3. Staff: three full-time staff, all using the default business hours.
+    for name in ("正職甲", "正職乙", "正職丙"):
         page.get_by_label("新增員工姓名").fill(name)
         page.get_by_role("button", name="新增員工", exact=True).click()
         emp = page.get_by_role("group", name=name, exact=True)
-        if name == "兼職丙":
-            emp.get_by_label("正兼職別").select_option("PT")
         emp.get_by_label("骨科", exact=True).check()
-        emp.get_by_label("全選常態時段").check()
 
     # 4. Weekly fixed template for 正職甲
     fixed = page.get_by_role("group", name="每週固定班")
@@ -340,9 +342,10 @@ def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(p
 
     # Reload and verify configurationId, employee numbers, submission states, and effectivePolicy
     page.reload()
-    expect(page.get_by_role("group", name="正職甲", exact=True).get_by_text(re.compile(r"^編號 \d+$"))).to_be_visible()
-    expect(page.get_by_role("group", name="正職乙", exact=True).get_by_text(re.compile(r"^編號 \d+$"))).to_be_visible()
-    expect(page.get_by_role("group", name="兼職丙", exact=True).get_by_text(re.compile(r"^編號 \d+$"))).to_be_visible()
+    staff_table = page.get_by_role("table", name="員工清單", exact=True)
+    for name in ("正職甲", "正職乙", "正職丙"):
+        row = staff_table.get_by_role("row").filter(has=page.get_by_role("rowheader", name=name, exact=True))
+        expect(row.get_by_role("cell").first).to_have_text(re.compile(r"^\d+$"))
 
     data = page.request.get(live_url + "/api/configuration?month=2028-03").json()["data"]
     assert data["configurationId"] is not None
@@ -351,6 +354,7 @@ def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(p
     assert data["effectivePolicy"]["weeklyTargets"]["otherLateTarget"] == 2
     staff_by_name = {s["name"]: s for s in data["configuration"]["staff"]}
     assert all(isinstance(s["employeeNumber"], int) and s["employeeNumber"] > 0 for s in staff_by_name.values())
+    assert all(s["availableWeekly"] == data["configuration"]["calendar"]["weeklyOpen"] for s in staff_by_name.values())
     assert len(data["configuration"]["fixedAssignments"]) == 1
     reqs = {r["staffId"]: r for r in data["configuration"]["requests"]}
     assert reqs[staff_by_name["正職甲"]["staffId"]] == {
@@ -394,9 +398,9 @@ def test_two_drafts_conflict_keeps_beta_input_and_same_key_retry_replays(context
         # Draft B (still on old baseConfigurationId) enters partial leave and submits -> 409 conflict
         req_b = page_b.get_by_role("group", name="個人月排休")
         req_b.get_by_label("選擇員工").select_option(label="人工乙")
-        req_b.get_by_label("排休日期").fill("2028-05-01")
-        req_b.get_by_label("部分排休", exact=True).check()
-        req_b.get_by_label("休 早診").check()
+        req_b.get_by_label("半天休", exact=True).check()
+        req_b.get_by_role("button", name="2028-05-01", exact=True).click()
+        req_b.get_by_role("checkbox", name="休 早診", exact=True).check()
         expect(req_b.get_by_text("指定上班：午診、晚診")).to_be_visible()
 
         page_b.get_by_role("button", name="儲存全部設定").click()
@@ -405,7 +409,7 @@ def test_two_drafts_conflict_keeps_beta_input_and_same_key_retry_replays(context
         # Status text is not duplicated when error details are empty
         expect(page_b.get_by_role("status")).to_have_text("設定版本、識別碼或儲存請求與現有紀錄衝突")
         # Draft B retains its newly entered partial leave AND offers a reload button
-        expect(req_b.get_by_label("休 早診")).to_be_checked()
+        expect(req_b.get_by_role("checkbox", name="休 早診", exact=True)).to_be_checked()
         expect(req_b.get_by_text("指定上班：午診、晚診")).to_be_visible()
         reload_btn = page_b.get_by_role("button", name="重新載入最新版")
         expect(reload_btn).to_be_visible()
