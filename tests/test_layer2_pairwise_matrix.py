@@ -43,6 +43,7 @@ REPORT_PATH = (
     Path(__file__).resolve().parent.parent
     / "openspec"
     / "changes"
+    / "archive"
     / "2026-12-02-verify-pairwise-clinic-matrix"
     / "layer2-report.json"
 )

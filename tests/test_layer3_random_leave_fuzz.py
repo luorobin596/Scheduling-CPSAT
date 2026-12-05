@@ -41,6 +41,7 @@ REPORT_PATH = (
     Path(__file__).resolve().parent.parent
     / "openspec"
     / "changes"
+    / "archive"
     / "2026-12-02-verify-random-leave-fuzz"
     / "layer3-report.json"
 )
