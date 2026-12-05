@@ -201,6 +201,27 @@ class _ObjectiveBuilder:
             self.add_sum((self.squared(v) for v in gaps), "deficit_squares"),
         ]
 
+    def deviations(
+        self,
+        rows: Sequence[Sequence[cp_model.IntVar]],
+        targets: Sequence[Sequence[int]],
+    ) -> list[cp_model.IntVar]:
+        devs = []
+        for row, goals in zip(rows, targets, strict=True):
+            for val, target in zip(row, goals, strict=True):
+                low, high = self.bounds[val.index]
+                diff_low = low - target
+                diff_high = high - target
+                diff = self.variable(diff_low, diff_high, "deviation_diff")
+                self.model.add(diff == val - target)
+                dev = self.variable(0, max(abs(diff_low), abs(diff_high)), "deviation")
+                self.model.add_abs_equality(dev, diff)
+                devs.append(dev)
+        return [
+            self.add_sum(devs, "total_deviations"),
+            self.add_sum((self.squared(v) for v in devs), "deviation_squares"),
+        ]
+
     def build_19_objectives(
         self,
         *,
@@ -249,7 +270,7 @@ class _ObjectiveBuilder:
             self.maximum(all_weekly_singles, "maximum_singles"),
             self.add_sum((self.squared(v) for v in all_weekly_singles), "weekly_single_squares"),
             *self.deficits(late_vars, late_targets),
-            *self.deficits(ac_vars, ac_targets),
+            *self.deviations(ac_vars, ac_targets),
             self.maximum(ac_ranges, "maximum_ac_spread"),
             self.add_sum(ac_ranges, "ac_spreads"),
             self.add_sum((self.dispersion(row) for row in ac_vars), "ac_dispersions"),
