@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 import os
 from pathlib import Path
 import re
@@ -304,6 +304,10 @@ def _make_152_8_168_synthetic_run() -> dict:
             "virtualWeeklyReason": None,
         },
     ]
+    days.extend([
+        {**days[0], "date": "2026-11-08", "weekIndex": 1},
+        {**days[-1], "date": "2026-11-14", "weekIndex": 1},
+    ])
 
     normal_traced = [
         # Voluntary single for p1 on 2026-11-02 (PARTIAL_OFF left only A)
@@ -551,13 +555,40 @@ def _publish_solved_run(
 # ---------------------------------------------------------------------------
 
 
+def test_weekly_report_labels_complete_weeks_and_shades_only_month_boundaries():
+    from scheduling.reporting import build_report_data, render_report_html
+
+    run = _make_152_8_168_synthetic_run()
+    normal = run["normalSnapshot"]
+    days = normal["normalization"]["days"]
+    day_template = days[0]
+    first_sunday = date(2026, 12, 27)
+    days.clear()
+    for offset in range(14):
+        day = first_sunday + timedelta(days=offset)
+        days.append({
+            **day_template, "date": day.isoformat(), "weekday": offset % 7,
+            "weekIndex": offset // 7, "inMonth": day.month == 1,
+        })
+    html = render_report_html(build_report_data(run))
+    assert '<th scope="col" class="boundary-week">第 1 週（12/27～1/2）</th>' in html
+    assert '<th scope="col">第 2 週（1/3～1/9）</th>' in html
+    assert html.count('<td class="num boundary-week">') == 2
+    assert '淺灰色' in html
+
+    legacy_data = build_report_data(run, template_version="report-1")
+    legacy_html = render_report_html(legacy_data)
+    assert '第 1 週（晚／AC／早／非自願單）' in legacy_html
+    assert 'boundary-week' not in legacy_html
+
+
 def test_task_1_1_report_data_and_html_metrics_152_8_168():
     from scheduling.reporting import build_report_data, render_report_html
 
     run = _make_152_8_168_synthetic_run()
     data = build_report_data(run)
 
-    assert data["templateVersion"] == "report-1"
+    assert data["templateVersion"] == "report-2"
     assert data["identity"]["runId"] == run["runId"]
     assert data["identity"]["resultId"] == run["resultId"]
     assert data["identity"]["solverStatus"] == "FEASIBLE"
@@ -691,13 +722,25 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         assert client.get(f"/api/reports/{uuid4()}/pdf").status_code == 404
         assert client.post(f"/api/reports/{uuid4()}/retry").status_code == 404
 
-        # 3. Trigger Alpha report while PDF renderer is set to fail
+        # 3. A saved legacy report remains accessible while the default resolves to a new template.
+        legacy = client.post(f"/api/runs/{run_alpha['runId']}/report", json={"templateVersion": "report-1"})
+        assert legacy.status_code in (200, 202)
+        legacy_report = legacy.json()["data"]
+        legacy_url = f"/api/reports/{legacy_report['reportId']}"
+        legacy_html = client.get(legacy_url)
+        assert legacy_html.status_code == 200
+        assert "第 1 週（晚／AC／早／非自願單）" in legacy_html.text
+        assert client.get(f"/api/runs/{run_alpha['runId']}").json()["data"]["report"] is None
+
+        # Trigger the updated Alpha report while PDF renderer is set to fail.
         r_create = client.post(f"/api/runs/{run_alpha['runId']}/report")
         assert r_create.status_code in (200, 202)
         alpha_report = r_create.json()["data"]
         alpha_report_id = alpha_report["reportId"]
         assert alpha_report["resultId"] == run_alpha["resultId"]
-        assert alpha_report["templateVersion"] == "report-1"
+        assert alpha_report["templateVersion"] == "report-2"
+        assert alpha_report_id != legacy_report["reportId"]
+        assert client.get(legacy_url).text == legacy_html.text
 
         # Wait until Alpha PDF transitions to FAILED while HTML stays READY
         deadline = time.monotonic() + 10.0
@@ -719,6 +762,8 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         alpha_html_text = r_alpha_html.text
         assert "林甲舊版" in alpha_html_text
         assert run_alpha["resultId"] in alpha_html_text
+        assert "第 1 週（11/1～11/7）" in alpha_html_text
+        assert '<th scope="col" class="boundary-week">第 5 週（11/29～12/5）</th>' in alpha_html_text
 
         r_alpha_pdf_failed = client.get(f"/api/reports/{alpha_report_id}/pdf")
         assert r_alpha_pdf_failed.status_code == 409
@@ -776,13 +821,15 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         assert "林甲舊版" in alpha_pdf_text
         assert "林乙新版" not in alpha_pdf_text
         assert run_alpha["resultId"][:8] in alpha_pdf_text
+        assert "11/29" in alpha_pdf_text and "12/5" in alpha_pdf_text
+        assert _pdf_contains_rgb(alpha_pdf_bytes, "#f1f3f5")
 
-        # Verify persisted report record still points strictly to Alpha result & report-1, and ZERO new runs created!
+        # Verify persisted report still points to the Alpha result and no new runs were created.
         persisted = repo.get_report(scope, alpha_report_id)
         assert persisted is not None
         assert persisted["resultId"] == run_alpha["resultId"]
         assert persisted["runId"] == run_alpha["runId"]
-        assert persisted["templateVersion"] == "report-1"
+        assert persisted["templateVersion"] == "report-2"
         assert persisted["htmlState"] == "READY"
         assert persisted["pdfState"] == "READY"
         assert repo.list_runs(scope, "2026-11")["total"] == runs_before_retry

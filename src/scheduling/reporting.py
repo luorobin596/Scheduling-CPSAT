@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from datetime import date
 from fractions import Fraction
 import os
 from pathlib import Path
@@ -15,11 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Literal
 
 from jinja2 import Environment, StrictUndefined
 
-DEFAULT_REPORT_TEMPLATE_VERSION = "report-1"
+ReportTemplateVersion = Literal["report-1", "report-2"]
+DEFAULT_REPORT_TEMPLATE_VERSION: ReportTemplateVersion = "report-2"
 WEEKDAY_LABELS: tuple[str, ...] = ("日", "一", "二", "三", "四", "五", "六")
 DEFAULT_PASTEL_TINTS: dict[str, str] = {
     "personal": "#cfe2f3",
@@ -639,6 +641,20 @@ def build_report_data(
     staff_idx_by_id = {sid: idx for idx, sid in enumerate(wt_staff_ids)}
     raw_weeks = list(wt.get("weeks", ()))
     week_numbers = [int(w) + 1 if isinstance(w, int) else idx + 1 for idx, w in enumerate(raw_weeks)]
+    week_columns = []
+    if template_version == "report-2":
+        days_by_week: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+        for day in all_days:
+            days_by_week[day["weekIndex"]].append(day)
+        for week_number in week_numbers:
+            days = days_by_week[week_number - 1]
+            first = date.fromisoformat(min(day["date"] for day in days))
+            last = date.fromisoformat(max(day["date"] for day in days))
+            week_columns.append({
+                "weekNumber": week_number,
+                "dateRange": f"{first.month}/{first.day}～{last.month}/{last.day}",
+                "includesBoundaryDays": any(not day["inMonth"] for day in days),
+            })
     ordered_stat_ids = [
         *[pid for pid in ft_ids if pid in staff_idx_by_id],
         *[sid for sid in wt_staff_ids if sid not in set(ft_ids)],
@@ -809,6 +825,7 @@ def build_report_data(
         "weeklyTargets": {
             "snapshotScope": "NORMAL",
             "weekNumbers": week_numbers,
+            **({"weekColumns": week_columns} if template_version == "report-2" else {}),
             "rows": weekly_rows,
             "softTargetGaps": soft_target_gaps,
         },
@@ -953,6 +970,11 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
     .pt-cell {
       background: #f8fafc;
     }
+    {% if templateVersion == 'report-2' %}
+    .boundary-week {
+      background-color: #f1f3f5;
+    }
+    {% endif %}
     .row-sunday td, .row-sunday th {
       background-color: #e5e7eb;
     }
@@ -1097,16 +1119,29 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
 
     <h2>三、完整週班型目標與未達軟目標明細（正常快照口徑）</h2>
     {% if scheduleTable.virtualBoundaryDayCount > 0 %}
+    {% if templateVersion == 'report-2' %}
+    <p class="scope-note">淺灰色欄位包含月外補齊日，共 {{ scheduleTable.virtualBoundaryDayCount }} 天。月外日期僅供週班型計算，當月實際出勤以月班表為準。</p>
+    {% else %}
     <p class="scope-note">完整週計算包含 {{ scheduleTable.virtualBoundaryDayCount }} 天月外邊界補齊日（不列入當月出勤列）。</p>
     {% endif %}
+    {% endif %}
     {% if weeklyTargets.rows %}
+    {% if templateVersion == 'report-2' %}
+    <p class="scope-note">晚班、AC、早班以「實際天數／目標天數」顯示，單為非自願單節次數。</p>
+    {% endif %}
     <table>
       <thead>
         <tr>
           <th>正職員工</th>
+          {% if templateVersion == 'report-2' %}
+          {% for week in weeklyTargets.weekColumns %}
+          <th scope="col"{% if week.includesBoundaryDays %} class="boundary-week"{% endif %}>第 {{ week.weekNumber }} 週（{{ week.dateRange }}）</th>
+          {% endfor %}
+          {% else %}
           {% for wn in weeklyTargets.weekNumbers %}
           <th>第 {{ wn }} 週（晚／AC／早／非自願單）</th>
           {% endfor %}
+          {% endif %}
         </tr>
       </thead>
       <tbody>
@@ -1114,7 +1149,7 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
         <tr>
           <th scope="row" class="text-left">{{ row.staffLabel }}</th>
           {% for w in row.weeks %}
-          <td class="num">
+          <td class="num{% if templateVersion == 'report-2' and weeklyTargets.weekColumns[loop.index0].includesBoundaryDays %} boundary-week{% endif %}">
             晚 <span class="{% if w.lateDeficit > 0 %}gap-highlight{% endif %}">{{ w.lateActual }}/{{ w.lateTarget }}</span> ·
             AC <span class="{% if w.acDeficit > 0 %}gap-highlight{% endif %}">{{ w.acActual }}/{{ w.acTarget }}</span> ·
             早 <span class="{% if w.earlyDeficit > 0 %}gap-highlight{% endif %}">{{ w.earlyActual }}/{{ w.earlyTarget }}</span> ·

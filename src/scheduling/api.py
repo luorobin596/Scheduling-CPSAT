@@ -17,7 +17,7 @@ from .contracts import Configuration, Month, Payload
 from .delivery_service import DeliveryService
 from .policy import default_presentation
 from .report_service import ReportService
-from .report_store import DEFAULT_REPORT_TEMPLATE_VERSION
+from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, ReportTemplateVersion
 from .repository import Conflict, NotFound, Repository
 from .runner import RunExecutor
 
@@ -39,7 +39,7 @@ class CreateRun(Payload):
 
 
 class CreateReportRequest(Payload):
-    template_version: Literal["report-1"] = DEFAULT_REPORT_TEMPLATE_VERSION
+    template_version: ReportTemplateVersion = DEFAULT_REPORT_TEMPLATE_VERSION
 
 
 class RetryReportRequest(Payload):
@@ -174,12 +174,8 @@ def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> di
         default_rep = repo.get_report_by_result(
             scope, run["resultId"], template_version=DEFAULT_REPORT_TEMPLATE_VERSION
         )
-        chosen = default_rep
-        if chosen is None:
-            reports = repo.list_reports_for_result(scope, run["resultId"])
-            chosen = reports[-1] if reports else None
-        if chosen is not None:
-            report_summary = _format_report_summary(chosen)
+        if default_rep is not None:
+            report_summary = _format_report_summary(default_rep)
 
     return {
         **summary,

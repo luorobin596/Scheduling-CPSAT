@@ -11,16 +11,22 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
-from typing import Any
+from typing import Any, get_args
 from uuid import UUID
 
-from .report_store import DEFAULT_REPORT_TEMPLATE_VERSION
-from .reporting import ReportRenderError, build_report_data, render_html_to_pdf, render_report_html
+from .reporting import (
+    DEFAULT_REPORT_TEMPLATE_VERSION,
+    ReportRenderError,
+    ReportTemplateVersion,
+    build_report_data,
+    render_html_to_pdf,
+    render_report_html,
+)
 from .repository import Conflict, NotFound, Repository
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_REPORT_TEMPLATE_VERSIONS = frozenset({DEFAULT_REPORT_TEMPLATE_VERSION})
+SUPPORTED_REPORT_TEMPLATE_VERSIONS = frozenset(get_args(ReportTemplateVersion))
 
 
 class ReportService:

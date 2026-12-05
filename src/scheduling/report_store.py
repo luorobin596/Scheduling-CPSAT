@@ -10,9 +10,9 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
+from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION
 from .storage_common import Conflict, NotFound, canon_uuid, digest, encoded
 
-DEFAULT_REPORT_TEMPLATE_VERSION = "report-1"
 VALID_ARTIFACT_STATES = frozenset({"PENDING", "BUILDING", "READY", "FAILED"})
 VALID_DELIVERY_STATES = frozenset({"QUEUED", "SENDING", "SENT", "FAILED", "UNKNOWN"})
 _TERMINAL_DELIVERY_STATES = frozenset({"SENT", "FAILED", "UNKNOWN"})
