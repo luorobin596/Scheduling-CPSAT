@@ -40,3 +40,41 @@ def test_ratio_is_exact_and_zero_capacity_is_excluded_only_from_ratio():
     assert score(zero)[0] == 2
     with pytest.raises(ValueError, match="capacity"):
         score(replace(zero, hours=(1, 480)))
+
+
+def test_ac_two_sided_deviation_penalizes_over_target_and_blocks_upward_equalization():
+    zeros = (0, 0, 0, 0, 0)
+    base = Metrics(
+        singles=zeros,
+        hours=(480,) * 5,
+        capacities=(480,) * 5,
+        weekly_singles=(zeros,),
+        late=((3, 3, 3, 3, 3),),
+        ac=((1, 1, 1, 1, 1),),
+        early=((2, 2, 2, 2, 2),),
+        bc=((2, 2, 2, 2, 2),),
+        ab=((2, 2, 2, 2, 2),),
+        late_targets=((3, 3, 3, 3, 3),),
+        ac_targets=((1, 1, 1, 1, 1),),
+        early_targets=((2, 2, 2, 2, 2),),
+    )
+    all_one = base
+    all_two = replace(base, ac=((2, 2, 2, 2, 2),), bc=((1, 1, 1, 1, 1),))
+    two_excess_spread = replace(base, ac=((2, 2, 1, 1, 1),))
+    concentrated_excess = replace(base, ac=((3, 1, 1, 1, 1),))
+
+    # L09-L10: [1,1,1,1,1] has deviation (0, 0), strictly beating [2,2,2,2,2] (5, 5).
+    assert score(all_one)[8:10] == (0, 0)
+    assert score(all_two)[8:10] == (5, 5)
+    assert score(all_one) < score(all_two)
+
+    # Forced excess >= 7: [2,2,1,1,1] has L09=2, L10=2, beating both [3,1,1,1,1] (2, 4) and [2,2,2,2,2] (5, 5).
+    assert score(two_excess_spread)[8:10] == (2, 2)
+    assert score(concentrated_excess)[8:10] == (2, 4)
+    assert score(two_excess_spread) < score(concentrated_excess) < score(all_two)
+
+    # Late (L07-L08) and early (L14-L15) remain one-sided deficits (over-target stays 0).
+    over_late_early = replace(base, late=((4, 4, 3, 3, 3),), early=((3, 2, 2, 2, 2),))
+    assert score(over_late_early)[6:8] == (0, 0)
+    assert score(over_late_early)[13:15] == (0, 0)
+

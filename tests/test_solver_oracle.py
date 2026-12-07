@@ -32,12 +32,20 @@ def oracle(m):
         ]
         return sum(gaps), sum(x * x for x in gaps)
 
+    def deviation(rows, targets):
+        devs = [
+            abs(count - target)
+            for row, goals in zip(rows, targets, strict=True)
+            for count, target in zip(row, goals, strict=True)
+        ]
+        return sum(devs), sum(x * x for x in devs)
+
     ratios = [Fraction(h, c) for h, c in zip(m.hours, m.capacities, strict=True) if c]
     weekly_singles = [x for row in m.weekly_singles for x in row]
     return (
         spread(m.singles), variability(m.singles), spread(ratios), variability(ratios),
         max(weekly_singles, default=0), sum(x * x for x in weekly_singles),
-        *unmet(m.late, m.late_targets), *unmet(m.ac, m.ac_targets), *weekly(m.ac),
+        *unmet(m.late, m.late_targets), *deviation(m.ac, m.ac_targets), *weekly(m.ac),
         *unmet(m.early, m.early_targets), *weekly((*m.ab, *m.bc)), sum(m.singles),
     )
 
@@ -168,3 +176,31 @@ def test_three_person_shift_with_four_or_five_available_staff(staff_count):
                                   weekly_singles=(singles, (0,) * staff_count)))
     assert len(candidates) == (4 if staff_count == 4 else 10)
     assert_optimal(candidates)
+
+
+def test_two_sided_ac_deviation_prevents_all_two_and_upward_equalization():
+    zeros = (0, 0, 0, 0, 0)
+    base = Metrics(
+        singles=zeros,
+        hours=(480,) * 5,
+        capacities=(480,) * 5,
+        weekly_singles=(zeros,),
+        late=((3, 3, 3, 3, 3),),
+        ac=((1, 1, 1, 1, 1),),
+        early=((2, 2, 2, 2, 2),),
+        bc=((2, 2, 2, 2, 2),),
+        ab=((2, 2, 2, 2, 2),),
+        late_targets=((3, 3, 3, 3, 3),),
+        ac_targets=((1, 1, 1, 1, 1),),
+        early_targets=((2, 2, 2, 2, 2),),
+    )
+    all_one = base
+    all_two = replace(base, ac=((2, 2, 2, 2, 2),), bc=((1, 1, 1, 1, 1),))
+    two_excess = replace(base, ac=((2, 2, 1, 1, 1),))
+    three_one = replace(base, ac=((3, 1, 1, 1, 1),))
+
+    # [1,1,1,1,1] strictly beats [2,2,2,2,2] even though both have L11 spread=0.
+    assert_optimal((all_two, all_one))
+    # When excess is unavoidable, [2,2,1,1,1] beats both [3,1,1,1,1] (L10) and [2,2,2,2,2] (L09).
+    assert_optimal((all_two, three_one, two_excess))
+

@@ -24,6 +24,7 @@ OBJECTIVE_NAMES: tuple[str, ...] = (
     "weekly_singles_squares",
     "late_deficit_sum",
     "late_deficit_squares",
+    # L09-L10 retain historical snapshot keys while scoring two-sided |ac - ac_target| deviation (CPF-REQ-018).
     "ac_deficit_sum",
     "ac_deficit_squares",
     "ac_weekly_spread_max",
@@ -442,6 +443,14 @@ def score(metrics):
         ]
         return sum(deficits), sum(v * v for v in deficits)
 
+    def deviation_summary(actual, targets):
+        deviations = [
+            abs(value - target)
+            for row, goals in zip(actual, targets, strict=True)
+            for value, target in zip(row, goals, strict=True)
+        ]
+        return sum(deviations), sum(v * v for v in deviations)
+
     ratios = []
     for hours, capacity in zip(metrics.hours, metrics.capacities, strict=True):
         if capacity < 0 or hours < 0 or (capacity == 0 and hours != 0):
@@ -461,7 +470,7 @@ def score(metrics):
         spread(ratios), dispersion(ratios), max(singles, default=0),
         sum(v * v for v in singles),
         *deficit_summary(metrics.late, metrics.late_targets),
-        *deficit_summary(metrics.ac, metrics.ac_targets),
+        *deviation_summary(metrics.ac, metrics.ac_targets),
         max(ac_spreads, default=0), sum(ac_spreads),
         sum(dispersion(row) for row in metrics.ac),
         *deficit_summary(metrics.early, metrics.early_targets),

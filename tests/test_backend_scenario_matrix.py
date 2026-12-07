@@ -54,6 +54,7 @@ REPORT_DIR = Path(
             Path(__file__).resolve().parent.parent
             / "openspec"
             / "changes"
+            / "archive"
             / "2026-12-01-backend-scenario-matrix-testing"
         ),
     )

@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-CHANGES_DIR = Path(__file__).resolve().parent.parent / "openspec" / "changes"
+CHANGES_DIR = Path(__file__).resolve().parent.parent / "openspec" / "changes" / "archive"
 L1_PATH = CHANGES_DIR / "2026-12-02-verify-infeasible-boundary-diagnostics" / "layer1-report.json"
 L2_PATH = CHANGES_DIR / "2026-12-02-verify-pairwise-clinic-matrix" / "layer2-report.json"
 L3_PATH = CHANGES_DIR / "2026-12-02-verify-random-leave-fuzz" / "layer3-report.json"
