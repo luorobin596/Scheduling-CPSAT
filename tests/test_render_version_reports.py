@@ -582,13 +582,74 @@ def test_weekly_report_labels_complete_weeks_and_shades_only_month_boundaries():
     assert 'boundary-week' not in legacy_html
 
 
+def test_report_3_highlights_over_and_under_target_deviations_and_preserves_legacy():
+    from scheduling.reporting import build_report_data, render_report_html
+
+    run = _make_152_8_168_synthetic_run()
+    metrics = run["normalSnapshot"]["metrics"]
+    # Week 1: p1 has late=4/3 (+1), ac=2/1 (+1), early=1/2 (-1); p2 hits exact targets (3/3, 1/1, 2/2).
+    # Week 2: both hit exact targets.
+    metrics["late"] = [[4, 3], [3, 3]]
+    metrics["lateTargets"] = [[3, 3], [3, 3]]
+    metrics["ac"] = [[2, 1], [1, 1]]
+    metrics["acTargets"] = [[1, 1], [1, 1]]
+    metrics["early"] = [[1, 2], [2, 2]]
+    metrics["earlyTargets"] = [[2, 2], [2, 2]]
+
+    data = build_report_data(run)
+    assert data["templateVersion"] == "report-3"
+    gaps = data["weeklyTargets"]["softTargetGaps"]
+    assert {(g["weekNumber"], g["metricKey"], g["target"], g["actual"], g["deficit"], g["excess"], g["delta"]) for g in gaps} == {
+        (1, "late", 3, 4, 0, 1, 1),
+        (1, "ac", 1, 2, 0, 1, 1),
+        (1, "early", 2, 1, 1, 0, -1),
+    }
+
+    html = render_report_html(data)
+    # Table 3-1 highlights all three != target items in red (4/3, 2/1, 1/2), and NOT exact matches.
+    assert '<span class="gap-highlight">4/3</span>' in html
+    assert '<span class="gap-highlight">2/1</span>' in html
+    assert '<span class="gap-highlight">1/2</span>' in html
+    assert '<span class="">3/3</span>' in html
+    assert '<span class="">1/1</span>' in html
+    assert '<span class="">2/2</span>' in html
+    # Table 3-2 displays signed +1 for over-target and -1 for under-target (3 entries total).
+    assert "共 3 筆" in html
+    assert '<td class="num gap-highlight">+1</td>' in html
+    assert '<td class="num gap-highlight">-1</td>' in html
+    assert '<p class="ok-banner">所有正職員工' not in html
+
+    # When every cell matches target exactly, zero red highlights and green banner shows.
+    metrics["late"] = [[3, 3], [3, 3]]
+    metrics["ac"] = [[1, 1], [1, 1]]
+    metrics["early"] = [[2, 2], [2, 2]]
+    exact_data = build_report_data(run)
+    assert exact_data["weeklyTargets"]["softTargetGaps"] == []
+    exact_html = render_report_html(exact_data)
+    assert '<span class="gap-highlight">' not in exact_html
+    assert '<p class="ok-banner">所有正職員工於各完整週皆已精準達成調整後週班型軟目標，無缺口或超標。</p>' in exact_html
+
+    # Legacy report-2 preserves under-target-only behavior and renders cleanly under StrictUndefined.
+    metrics["late"] = [[4, 3], [3, 3]]
+    metrics["ac"] = [[2, 1], [1, 1]]
+    metrics["early"] = [[1, 2], [2, 2]]
+    legacy_r2 = build_report_data(run, template_version="report-2")
+    assert len(legacy_r2["weeklyTargets"]["softTargetGaps"]) == 1
+    assert legacy_r2["weeklyTargets"]["softTargetGaps"][0]["metricKey"] == "early"
+    legacy_r2_html = render_report_html(legacy_r2)
+    assert '<span class="">4/3</span>' in legacy_r2_html
+    assert '<span class="">2/1</span>' in legacy_r2_html
+    assert '<span class="gap-highlight">1/2</span>' in legacy_r2_html
+    assert '<td class="num gap-highlight">-1</td>' in legacy_r2_html
+
+
 def test_task_1_1_report_data_and_html_metrics_152_8_168():
     from scheduling.reporting import build_report_data, render_report_html
 
     run = _make_152_8_168_synthetic_run()
     data = build_report_data(run)
 
-    assert data["templateVersion"] == "report-2"
+    assert data["templateVersion"] == "report-3"
     assert data["identity"]["runId"] == run["runId"]
     assert data["identity"]["resultId"] == run["resultId"]
     assert data["identity"]["solverStatus"] == "FEASIBLE"
@@ -738,7 +799,7 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         alpha_report = r_create.json()["data"]
         alpha_report_id = alpha_report["reportId"]
         assert alpha_report["resultId"] == run_alpha["resultId"]
-        assert alpha_report["templateVersion"] == "report-2"
+        assert alpha_report["templateVersion"] == "report-3"
         assert alpha_report_id != legacy_report["reportId"]
         assert client.get(legacy_url).text == legacy_html.text
 
@@ -829,7 +890,7 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         assert persisted is not None
         assert persisted["resultId"] == run_alpha["resultId"]
         assert persisted["runId"] == run_alpha["runId"]
-        assert persisted["templateVersion"] == "report-2"
+        assert persisted["templateVersion"] == "report-3"
         assert persisted["htmlState"] == "READY"
         assert persisted["pdfState"] == "READY"
         assert repo.list_runs(scope, "2026-11")["total"] == runs_before_retry

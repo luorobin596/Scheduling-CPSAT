@@ -734,3 +734,43 @@ def test_review_hardening_report_not_ready_replay_after_smtp_cleared_and_stop_sa
             )
         assert all(d["state"] != "QUEUED" for d in repo.list_deliveries(scope, ready_rep["reportId"]))
 
+
+def test_email_html_renders_signed_weekly_target_deviations_and_legacy_payloads():
+    from scheduling.mail import render_report_email_html
+    from scheduling.reporting import build_report_data
+    from tests.test_render_version_reports import _make_152_8_168_synthetic_run
+
+    run = _make_152_8_168_synthetic_run()
+    metrics = run["normalSnapshot"]["metrics"]
+    metrics["late"] = [[4, 3], [3, 3]]
+    metrics["lateTargets"] = [[3, 3], [3, 3]]
+    metrics["ac"] = [[2, 1], [1, 1]]
+    metrics["acTargets"] = [[1, 1], [1, 1]]
+    metrics["early"] = [[1, 2], [2, 2]]
+    metrics["earlyTargets"] = [[2, 2], [2, 2]]
+
+    data_r3 = build_report_data(run)
+    email_r3 = render_report_email_html(data_r3)
+    assert "軟目標偏差明細" in email_r3
+    assert "共 3 筆" in email_r3
+    assert ">+1</td>" in email_r3
+    assert ">-1</td>" in email_r3
+
+    # Exact-match report-3 shows zero-deviation banner.
+    metrics["late"] = [[3, 3], [3, 3]]
+    metrics["ac"] = [[1, 1], [1, 1]]
+    metrics["early"] = [[2, 2], [2, 2]]
+    email_exact = render_report_email_html(build_report_data(run))
+    assert "無缺口或超標" in email_exact
+
+    # Legacy report-2 frozen payload (without delta/excess keys) renders cleanly under StrictUndefined.
+    metrics["late"] = [[4, 3], [3, 3]]
+    metrics["ac"] = [[2, 1], [1, 1]]
+    metrics["early"] = [[1, 2], [2, 2]]
+    legacy_r2 = build_report_data(run, template_version="report-2")
+    email_r2 = render_report_email_html(legacy_r2)
+    assert "未達軟目標缺口明細" in email_r2
+    assert ">-1</td>" in email_r2
+    assert ">+1</td>" not in email_r2
+
+
