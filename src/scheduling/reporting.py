@@ -1,21 +1,17 @@
-"""Pure versioned report data builder, Jinja2 HTML renderer, and Chromium PDF renderer (D-API-01 / D-API-10).
+"""Pure versioned report data builder and print-ready Jinja2 HTML renderer (D-API-01).
 
-Strictly free of OR-Tools, SQLite, and FastAPI imports.
+Strictly free of OR-Tools, SQLite, FastAPI, and Playwright imports.
 """
 
 from __future__ import annotations
 
+import base64
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import date
 from fractions import Fraction
-import os
-from pathlib import Path
+import hashlib
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
 from typing import Any, Literal
 
 from jinja2 import Environment, StrictUndefined
@@ -40,9 +36,25 @@ _SOURCE_LABELS: dict[str, str] = {
     "EXTRA_BACKFILL": "系統預排休回補",
 }
 
+_PRINT_SCRIPT_BODY = (
+    '(function(){'
+    'var b=document.getElementById("print-report-btn");'
+    'if(b){b.addEventListener("click",function(){window.print();});}'
+    'if(new URLSearchParams(window.location.search).get("print")==="1"){'
+    'window.addEventListener("load",function(){window.print();});'
+    '}'
+    '})();'
+)
+_PRINT_SCRIPT_CSP_HASH = (
+    "'sha256-"
+    + base64.b64encode(hashlib.sha256(_PRINT_SCRIPT_BODY.encode("utf-8")).digest()).decode("ascii")
+    + "'"
+)
+REPORT_HTML_CSP = f"default-src 'none'; style-src 'unsafe-inline'; script-src {_PRINT_SCRIPT_CSP_HASH};"
+
 
 class ReportRenderError(RuntimeError):
-    """Raised when HTML or PDF report rendering fails."""
+    """Raised when HTML report rendering fails."""
 
 
 def _parse_safe_hex(value: Any) -> str | None:
@@ -848,7 +860,7 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+  <meta http-equiv="Content-Security-Policy" content="{{ report_csp | safe }}">
   <title>{{ identity.month }} 月排班報告（{{ identity.runId[:8] }}）</title>
   <style>
     @page {
@@ -863,16 +875,48 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
     body {
       margin: 0;
       padding: 16px 20px;
-      font-family: "Noto Sans CJK TC", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+      font-family: "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", "Noto Sans CJK TC", sans-serif;
       font-size: 12px;
       line-height: 1.45;
       color: #111827;
       background: #ffffff;
     }
+    .print-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 14px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      border: 1px solid #bfdbfe;
+      border-radius: 6px;
+      background: #eff6ff;
+      font-size: 12px;
+      color: #1e3a5f;
+    }
+    .print-btn {
+      padding: 6px 14px;
+      border: 1px solid #1e3a5f;
+      border-radius: 6px;
+      background: #1e3a5f;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .print-btn:hover {
+      background: #0f2942;
+    }
     @media print {
       body {
         padding: 0;
         font-size: 10px;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .no-print {
+        display: none !important;
       }
     }
     h1 {
@@ -1007,6 +1051,10 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <div class="print-toolbar no-print">
+    <span>提示：於瀏覽器列印視窗選擇「另存為 PDF」、方向「橫向（A4）」並勾選「背景圖形」，即可輸出含底色的月班表 PDF。</span>
+    <button type="button" id="print-report-btn" class="print-btn">列印／另存 PDF</button>
+  </div>
   <header class="meta-box">
     <h1>{{ identity.month }} 月診所排班報告</h1>
     <div class="meta-grid">
@@ -1255,6 +1303,7 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
     <p class="ok-banner">本月所有營業時段皆已滿足目標人數，無剩餘待兼職補足名額。</p>
     {% endif %}
   </section>
+  <script>{{ print_script | safe }}</script>
 </body>
 </html>
 """
@@ -1273,81 +1322,10 @@ _REPORT_TEMPLATE = _JINJA_ENV.from_string(_REPORT_HTML_TEMPLATE)
 def render_report_html(report_data: Mapping[str, Any]) -> str:
     """Render frozen versioned report_data into an auto-escaped, print-ready Traditional Chinese HTML5 report."""
     try:
-        return _REPORT_TEMPLATE.render(**dict(report_data))
+        return _REPORT_TEMPLATE.render(
+            **dict(report_data),
+            report_csp=REPORT_HTML_CSP,
+            print_script=_PRINT_SCRIPT_BODY,
+        )
     except Exception as exc:
         raise ReportRenderError(f"Failed rendering report HTML: {exc}") from exc
-
-
-def find_chrome_binary(explicit: str | None = None) -> str:
-    candidates: list[str] = []
-    for raw in (explicit, os.environ.get("SCHEDULING_CHROME_BIN")):
-        if not raw:
-            continue
-        candidates.append(raw)
-        resolved = shutil.which(raw)
-        if resolved:
-            candidates.append(resolved)
-    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(found)
-    for path in candidates:
-        if path and Path(path).is_file() and os.access(path, os.X_OK):
-            return path
-    raise ReportRenderError("No Chrome/Chromium binary available for PDF rendering")
-
-
-def render_html_to_pdf(
-    html: str,
-    *,
-    chrome_binary: str | None = None,
-    timeout_seconds: float = 30.0,
-) -> bytes:
-    """Render frozen HTML to PDF bytes via isolated headless Chrome CLI (D-API-10)."""
-    if not isinstance(html, str) or not html.strip():
-        raise ReportRenderError("Cannot render empty HTML to PDF")
-    binary = find_chrome_binary(chrome_binary)
-    with tempfile.TemporaryDirectory(prefix="scheduling-pdf-") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        html_path = tmp_path / "report.html"
-        pdf_path = tmp_path / "report.pdf"
-        profile_dir = tmp_path / "chrome-profile"
-        html_path.write_text(html, encoding="utf-8")
-
-        cmd = [
-            binary,
-            "--headless=new",
-            f"--user-data-dir={profile_dir}",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--no-pdf-header-footer",
-            f"--print-to-pdf={pdf_path}",
-        ]
-        if sys.platform == "linux":
-            cmd.append("--no-sandbox")
-        cmd.append(html_path.as_uri())
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ReportRenderError(f"PDF rendering timed out after {timeout_seconds}s") from exc
-        except OSError as exc:
-            raise ReportRenderError(f"Failed launching Chrome for PDF rendering: {exc}") from exc
-
-        if proc.returncode != 0 or not pdf_path.is_file():
-            stderr_snippet = (proc.stderr or "").strip()[:300]
-            raise ReportRenderError(
-                f"Chrome PDF rendering failed (exit={proc.returncode}): {stderr_snippet}"
-            )
-        pdf_bytes = pdf_path.read_bytes()
-        if not pdf_bytes.startswith(b"%PDF-"):
-            raise ReportRenderError("Rendered PDF artifact does not start with %PDF- header")
-        return pdf_bytes

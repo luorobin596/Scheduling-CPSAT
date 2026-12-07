@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12.14, <3.13"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -73,7 +73,6 @@ dependencies = [
     { name = "fastapi" },
     { name = "jinja2" },
     { name = "ortools" },
-    { name = "playwright" },
     { name = "pydantic" },
     { name = "uvicorn" },
 ]
@@ -90,7 +89,6 @@ requires-dist = [
     { name = "fastapi", specifier = "==0.163.2" },
     { name = "jinja2", specifier = "==3.1.6" },
     { name = "ortools", specifier = "==9.15.6755" },
-    { name = "playwright", specifier = "==1.65.2" },
     { name = "pydantic", specifier = "==2.14.3" },
     { name = "uvicorn" },
 ]

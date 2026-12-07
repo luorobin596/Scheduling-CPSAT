@@ -46,11 +46,6 @@ from tests.test_execute_saved_month import (
     _save_via_api,
     worker_checkpoint_then_crash,
 )
-from tests.test_render_version_reports import (
-    _extract_pdf_page_count,
-    _extract_pdf_text_and_unicode,
-    _pdf_contains_rgb,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +353,7 @@ def _verify_independent_run(run_view: dict[str, Any], *, enforce_weekly_caps: bo
 # ---------------------------------------------------------------------------
 
 
-def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path: Path):
+def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path: Path, monkeypatch):
     """Task 1.1: Save -> solve -> verify -> browse -> HTML/PDF -> SMTP + interrupt/report-fail/delivery-unknown/restart."""
     db_path = tmp_path / "task_1_1_drills.sqlite3"
 
@@ -396,23 +391,21 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
             assert run1_view["hasFinalSolution"] is True
             _verify_independent_run(run1_view)
 
-            # Auto-generated report -> HTML & PDF download
+            # Auto-generated report -> print-ready HTML & 410 on /pdf
             rep1 = _wait_report_ready(client, run1_id, timeout=30.0)
             html_resp = client.get(f"/api/reports/{rep1['reportId']}")
             assert html_resp.status_code == 200
-            assert "人工驗收甲" in html_resp.text
-            assert run1_view["resultId"] in html_resp.text
+            html1_text = html_resp.text
+            assert "人工驗收甲" in html1_text
+            assert run1_view["resultId"] in html1_text
+            assert "@page" in html1_text and "size: A4 landscape" in html1_text
+            assert ".no-print" in html1_text
 
             pdf_resp = client.get(f"/api/reports/{rep1['reportId']}/pdf")
-            assert pdf_resp.status_code == 200
-            pdf1_bytes = pdf_resp.content
-            assert pdf1_bytes.startswith(b"%PDF-")
-            assert _extract_pdf_page_count(pdf1_bytes) >= 1
-            pdf1_text = _extract_pdf_text_and_unicode(pdf1_bytes)
-            assert "2026-11" in pdf1_text
-            assert "人工驗收甲" in pdf1_text
+            assert pdf_resp.status_code == 410
+            assert pdf_resp.json()["error"]["code"] == "SERVER_PDF_REMOVED"
 
-            # Controlled SMTP delivery
+            # Controlled SMTP delivery (tabular HTML body, zero PDF attachments)
             deliv_resp = client.post(
                 f"/api/reports/{rep1['reportId']}/deliveries",
                 headers={"Idempotency-Key": "t11-deliv-1"},
@@ -426,7 +419,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
             body_html, attachments = _extract_email_parts(smtp.received[0]["raw_bytes"])
             assert "人工驗收甲" in body_html
             assert run1_view["resultId"] in body_html
-            assert len(attachments) == 1 and attachments[0][1] == pdf1_bytes
+            assert attachments == []
 
             # Drill 1: SMTP mid-DATA disconnect -> UNKNOWN (zero auto-resend)
             smtp.mode = "drop_after_data"
@@ -456,36 +449,38 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
             assert crash_view["hasFinalSolution"] is False
             assert crash_view["solution"] is None
 
-        # ---- Phase C: Report PDF failure + retry without creating a new run ----
-        def failing_pdf_renderer(_html: str) -> bytes:
-            raise RuntimeError("Simulated headless Chrome crash")
+        # ---- Phase C: Report HTML failure + retry without creating a new run ----
+        import scheduling.report_service as report_service_mod
 
-        app3 = create_app(db_path, start_executor=True, pdf_renderer=failing_pdf_renderer, mail_sender=sender)
-        with TestClient(app3) as client:
-            r_run2 = client.post(
-                "/api/runs",
-                headers={"Idempotency-Key": "t11-run-report-fail"},
-                json={"configurationId": saved["configurationId"], "seed": 13, "budgetMs": 30000},
-            )
-            assert r_run2.status_code == 202
-            run2_id = r_run2.json()["data"]["runId"]
-            run2_view = _poll_until_terminal(client, run2_id, timeout=30.0)
-            assert run2_view["jobState"] == "COMPLETED"
-            assert run2_view["outcome"] == "SOLVED"
+        def failing_html_renderer(_data: dict[str, Any]) -> str:
+            raise RuntimeError("Simulated HTML template render failure")
 
-            # Wait for auto-report PDF failure
-            deadline = time.monotonic() + 10.0
-            rep2_summary = None
-            while time.monotonic() < deadline:
-                rv = client.get(f"/api/runs/{run2_id}").json()["data"]
-                if rv["report"] and rv["report"]["pdfState"] == "FAILED":
-                    rep2_summary = rv["report"]
-                    break
-                time.sleep(0.05)
-            assert rep2_summary is not None
-            assert rep2_summary["htmlState"] == "READY"
-            assert rep2_summary["pdfState"] == "FAILED"
-            rep2_id = rep2_summary["reportId"]
+        with monkeypatch.context() as mp:
+            mp.setattr(report_service_mod, "render_report_html", failing_html_renderer)
+            app3 = create_app(db_path, start_executor=True, mail_sender=sender)
+            with TestClient(app3) as client:
+                r_run2 = client.post(
+                    "/api/runs",
+                    headers={"Idempotency-Key": "t11-run-report-fail"},
+                    json={"configurationId": saved["configurationId"], "seed": 13, "budgetMs": 30000},
+                )
+                assert r_run2.status_code == 202
+                run2_id = r_run2.json()["data"]["runId"]
+                run2_view = _poll_until_terminal(client, run2_id, timeout=30.0)
+                assert run2_view["jobState"] == "COMPLETED"
+                assert run2_view["outcome"] == "SOLVED"
+
+                deadline = time.monotonic() + 10.0
+                rep2_summary = None
+                while time.monotonic() < deadline:
+                    rv = client.get(f"/api/runs/{run2_id}").json()["data"]
+                    if rv["report"] and rv["report"]["htmlState"] == "FAILED":
+                        rep2_summary = rv["report"]
+                        break
+                    time.sleep(0.05)
+                assert rep2_summary is not None
+                assert rep2_summary["htmlState"] == "FAILED"
+                rep2_id = rep2_summary["reportId"]
 
         # Simulate hard crash: inject stale RUNNING run, SENDING delivery, and QUEUED delivery via Repository
         repo = Repository(db_path)
@@ -517,7 +512,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
 
         received_before_restart = len(smtp.received)
 
-        # ---- Phase D: Process restart recovery + PDF retry without new run + historical readback ----
+        # ---- Phase D: Process restart recovery + HTML retry without new run + historical readback ----
         app4 = create_app(db_path, start_executor=True, mail_sender=sender)
         with TestClient(app4) as client:
             # 1. Zero auto-resends on restart!
@@ -529,13 +524,12 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
             assert client.get(f"/api/deliveries/{stale_queued_id}").json()["data"]["state"] == "FAILED"
             assert client.get(f"/api/runs/{stale_run['runId']}").json()["data"]["jobState"] == "INTERRUPTED"
 
-            # 3. Retry failed PDF on rep2 WITHOUT creating any new run
+            # 3. Retry failed HTML on rep2 WITHOUT creating any new run
             runs_before_retry = client.get("/api/runs?month=2026-11&pageSize=50").json()["data"]["total"]
-            r_retry = client.post(f"/api/reports/{rep2_id}/retry", json={"artifacts": ["pdf"]})
-            assert r_retry.status_code in (200, 202), r_retry.text
-            rep2_ready = _wait_report_ready(client, run2_id, timeout=30.0)
-            assert rep2_ready["pdfState"] == "READY"
-            assert client.get(f"/api/reports/{rep2_id}/pdf").content.startswith(b"%PDF-")
+            r_retry = client.post(f"/api/reports/{rep2_id}/retry", json={"artifacts": ["html"]})
+            assert r_retry.status_code == 200, r_retry.text
+            assert r_retry.json()["data"]["htmlState"] == "READY"
+            assert client.get(f"/api/reports/{rep2_id}").status_code == 200
             runs_after_retry = client.get("/api/runs?month=2026-11&pageSize=50").json()["data"]["total"]
             assert runs_after_retry == runs_before_retry
 
@@ -543,8 +537,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
             run1_after = client.get(f"/api/runs/{run1_id}").json()["data"]
             assert run1_after["resultId"] == run1_view["resultId"]
             assert run1_after["solution"]["validation"]["final"]["verified"] is True
-            assert client.get(f"/api/reports/{rep1['reportId']}").status_code == 200
-            assert client.get(f"/api/reports/{rep1['reportId']}/pdf").content == pdf1_bytes
+            assert client.get(f"/api/reports/{rep1['reportId']}").text == html1_text
             hist_delivs = client.get(f"/api/reports/{rep1['reportId']}/deliveries").json()["data"]["items"]
             states_by_id = {d["deliveryId"]: d["state"] for d in hist_delivs}
             assert states_by_id[deliv1_id] == "SENT"
@@ -622,24 +615,22 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             ]
             assert [a["shiftId"] for a in ft001_dec19] == [SHIFT_A]
 
-            # Verify HTML report, CJK PDF, presentation colors & controlled SMTP attachment
+            # Verify print-ready HTML report, presentation colors, 410 /pdf & controlled SMTP delivery
             rep_s1 = _wait_report_ready(client, run_s1_id, timeout=30.0)
             html_s1 = client.get(f"/api/reports/{rep_s1['reportId']}")
             assert html_s1.status_code == 200
+            html_s1_text = html_s1.text
             for label in ("2026-12", "FT001", "FT002", "FT003", "FT004", "FT005", "小兒", "骨科"):
-                assert label in html_s1.text
-            assert view_s1["resultId"] in html_s1.text
+                assert label in html_s1_text
+            assert view_s1["resultId"] in html_s1_text
+            assert "@page" in html_s1_text and "size: A4 landscape" in html_s1_text
+            assert "print-color-adjust: exact" in html_s1_text
+            assert ".no-print" in html_s1_text
+            assert "#cc0000" in html_s1_text
+            assert "#cfe2f3" in html_s1_text
+            assert "#d9ead3" in html_s1_text
 
-            pdf_s1_bytes = client.get(f"/api/reports/{rep_s1['reportId']}/pdf").content
-            assert pdf_s1_bytes.startswith(b"%PDF-")
-            assert _extract_pdf_page_count(pdf_s1_bytes) >= 2
-            pdf_s1_text = _extract_pdf_text_and_unicode(pdf_s1_bytes)
-            for label in ("2026-12", "FT001", "FT002", "FT003", "FT004", "FT005", "小兒", "骨科"):
-                assert label in pdf_s1_text
-            # Presentation colors: red for 小兒, light blue for personal, light green for systemRest/extra
-            assert _pdf_contains_rgb(pdf_s1_bytes, "#cc0000")
-            assert _pdf_contains_rgb(pdf_s1_bytes, "#cfe2f3")
-            assert _pdf_contains_rgb(pdf_s1_bytes, "#d9ead3")
+            assert client.get(f"/api/reports/{rep_s1['reportId']}/pdf").status_code == 410
 
             r_deliv_s1 = client.post(
                 f"/api/reports/{rep_s1['reportId']}/deliveries",
@@ -653,7 +644,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert len(smtp.received) == 1
             email1_html, email1_att = _extract_email_parts(smtp.received[0]["raw_bytes"])
             assert view_s1["resultId"] in email1_html
-            assert len(email1_att) == 1 and email1_att[0][1] == pdf_s1_bytes
+            assert email1_att == []
 
             # ==== Scenario 2: 2026-12 全院 2026-12-25 (週五) 特殊休診 ====
             cfg_s2 = build_clinic_december_2026_config(
@@ -712,22 +703,17 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert dec31_peds_s2[SHIFT_B]["staffId"] == STAFF_FT003
             assert dec31_peds_s2[SHIFT_B]["source"] == "SUBSTITUTE"
 
-            # Verify HTML report, CJK PDF & controlled SMTP attachment for Scenario 2
+            # Verify print-ready HTML report, 410 /pdf & controlled SMTP delivery for Scenario 2
             rep_s2 = _wait_report_ready(client, run_s2_id, timeout=30.0)
             html_s2 = client.get(f"/api/reports/{rep_s2['reportId']}")
             assert html_s2.status_code == 200
-            assert view_s2["resultId"] in html_s2.text
-            assert "休診" in html_s2.text
-            assert "12/25" in html_s2.text or "2026-12-25" in html_s2.text
-
-            pdf_s2_bytes = client.get(f"/api/reports/{rep_s2['reportId']}/pdf").content
-            assert pdf_s2_bytes.startswith(b"%PDF-")
-            assert _extract_pdf_page_count(pdf_s2_bytes) >= 2
-            pdf_s2_text = _extract_pdf_text_and_unicode(pdf_s2_bytes)
-            assert "2026-12" in pdf_s2_text
-            assert "休診" in pdf_s2_text
-            assert _pdf_contains_rgb(pdf_s2_bytes, "#d9d9d9")
-            assert pdf_s2_bytes != pdf_s1_bytes
+            html_s2_text = html_s2.text
+            assert view_s2["resultId"] in html_s2_text
+            assert "休診" in html_s2_text
+            assert "12/25" in html_s2_text or "2026-12-25" in html_s2_text
+            assert "#d9d9d9" in html_s2_text
+            assert html_s2_text != html_s1_text
+            assert client.get(f"/api/reports/{rep_s2['reportId']}/pdf").status_code == 410
 
             r_deliv_s2 = client.post(
                 f"/api/reports/{rep_s2['reportId']}/deliveries",
@@ -741,7 +727,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert len(smtp.received) == 2
             email2_html, email2_att = _extract_email_parts(smtp.received[1]["raw_bytes"])
             assert view_s2["resultId"] in email2_html
-            assert len(email2_att) == 1 and email2_att[0][1] == pdf_s2_bytes
+            assert email2_att == []
 
         # ==== Restart verification: BOTH 2026-12 versions remain immutable & traceable ====
         app_restarted = create_app(db_path, start_executor=False, mail_sender=sender)
@@ -753,7 +739,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert by_run_id[run_s1_id]["configurationId"] != by_run_id[run_s2_id]["configurationId"]
             assert by_run_id[run_s1_id]["resultId"] != by_run_id[run_s2_id]["resultId"]
 
-            # Historical Version 1 & Version 2 PDFs still match their respective SMTP attachments byte-for-byte
-            assert client.get(f"/api/reports/{rep_s1['reportId']}/pdf").content == email1_att[0][1]
-            assert client.get(f"/api/reports/{rep_s2['reportId']}/pdf").content == email2_att[0][1]
+            # Historical Version 1 & Version 2 frozen HTML reports remain identical after restart
+            assert client.get(f"/api/reports/{rep_s1['reportId']}").text == html_s1_text
+            assert client.get(f"/api/reports/{rep_s2['reportId']}").text == html_s2_text
             assert len(smtp.received) == 2

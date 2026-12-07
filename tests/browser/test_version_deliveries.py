@@ -124,16 +124,13 @@ def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend
     page.locator(f'button[data-run-id="{run_alpha["runId"]}"]').click()
     expect(page.locator("table.schedule-table thead")).to_contain_text("林甲郵件舊版")
 
-    report_panel = page.get_by_role("region", name="本版報告與下載")
-    expect(report_panel.get_by_role("link", name="下載本版 PDF")).to_be_visible(timeout=20000)
+    report_panel = page.get_by_role("region", name="本版報告與列印")
+    expect(report_panel.get_by_role("link", name="列印／另存 PDF")).to_be_visible(timeout=20000)
 
-    # Grab Alpha's downloaded PDF bytes for exact byte comparison with email attachment
-    alpha_pdf_href = report_panel.get_by_role("link", name="下載本版 PDF").get_attribute("href")
-    assert alpha_pdf_href is not None
-    alpha_pdf_bytes = page.request.get(f"{url}{alpha_pdf_href}").body()
-    assert alpha_pdf_bytes.startswith(b"%PDF-")
-
-    # Viewing & downloading must NOT create any delivery intents
+    # Viewing HTML report must NOT create any delivery intents
+    alpha_html_href = report_panel.get_by_role("link", name="開啟本版網頁報告").get_attribute("href")
+    assert alpha_html_href is not None
+    assert page.request.get(f"{url}{alpha_html_href}").status == 200
     expect(report_panel).to_contain_text("本版寄送紀錄（共 0 筆）")
     assert len(smtp.received) == 0
 
@@ -174,7 +171,7 @@ def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend
     assert captured_keys[0] == captured_keys[1]
     assert len(smtp.received) == 1
 
-    # Verify received email matches historical Alpha HTML table & exact PDF bytes
+    # Verify received email matches historical Alpha HTML table with ZERO PDF attachments
     parsed = BytesParser(policy=email_policy.default).parsebytes(smtp.received[0]["raw_bytes"])
     assert smtp.received[0]["rcpt_to"] == ["chief@clinic.test"]
     email_html = parsed.get_body(preferencelist=("html",)).get_content()
@@ -183,8 +180,7 @@ def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend
     assert "林乙郵件新版" not in email_html
     assert run_alpha["resultId"] in email_html
     attachments = list(parsed.iter_attachments())
-    assert len(attachments) == 1
-    assert attachments[0].get_payload(decode=True) == alpha_pdf_bytes
+    assert attachments == []
 
     # 3rd explicit click after accepted send uses a NEW Idempotency-Key -> creates 2nd delivery intent
     send_btn.click()
@@ -217,7 +213,7 @@ def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend
     expect(report_panel).to_contain_text("本版寄送紀錄（共 0 筆）", timeout=10000)
 
 
-def test_browser_unconfigured_smtp_keeps_schedule_and_pdf_usable(page, live_url):
+def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, live_url):
     month = "2030-01"
     cfg = _make_browser_schedule_config(
         month=month,
@@ -229,15 +225,15 @@ def test_browser_unconfigured_smtp_keeps_schedule_and_pdf_usable(page, live_url)
     _, run_info = _save_and_publish_run(page, live_url, cfg, base_config_id=None, seed=71)
 
     page.goto(f"{live_url}/schedules/{run_info['runId']}?month={month}")
-    report_panel = page.get_by_role("region", name="本版報告與下載")
-    expect(report_panel.get_by_role("link", name="下載本版 PDF")).to_be_visible(timeout=20000)
+    report_panel = page.get_by_role("region", name="本版報告與列印")
+    expect(report_panel.get_by_role("link", name="列印／另存 PDF")).to_be_visible(timeout=20000)
 
     report_panel.get_by_label("收件人信箱").fill("admin@clinic.test")
     report_panel.get_by_role("button", name="寄送本版報告").click()
     expect(report_panel.get_by_role("alert")).to_contain_text("尚未設定 SMTP")
     expect(report_panel).to_contain_text("本版寄送紀錄（共 0 筆）")
 
-    # Schedule table and HTML/PDF links remain completely accessible
+    # Schedule table and HTML/print links remain completely accessible
     expect(page.locator("table.schedule-table thead")).to_contain_text("林未設信箱")
     expect(report_panel.get_by_role("link", name="開啟本版網頁報告")).to_be_visible()
-    expect(report_panel.get_by_role("link", name="下載本版 PDF")).to_be_visible()
+    expect(report_panel.get_by_role("link", name="列印／另存 PDF")).to_be_visible()

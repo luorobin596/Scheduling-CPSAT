@@ -241,14 +241,14 @@ export type ReportSummary = {
   templateVersion: string;
   dataState: ReportArtifactState;
   htmlState: ReportArtifactState;
-  pdfState: ReportArtifactState;
+  pdfState?: ReportArtifactState;
   hasHtml?: boolean;
   hasPdf?: boolean;
   pdfSize?: number | null;
   error?: Record<string, {code?: string; message?: string}> | null;
   createdAt?: string | null;
   htmlUrl: string;
-  pdfUrl: string;
+  printUrl?: string;
 };
 
 export type RunView = RunSummary & {

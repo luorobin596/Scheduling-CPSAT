@@ -21,11 +21,7 @@ import pytest
 from scheduling.api import create_app
 from scheduling.repository import Repository
 from tests.test_browse_version_schedules import _make_schedule_month_config
-from tests.test_render_version_reports import (
-    _extract_pdf_page_count,
-    _extract_pdf_text_and_unicode,
-    _publish_solved_run,
-)
+from tests.test_render_version_reports import _publish_solved_run
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +148,7 @@ def _wait_report_ready(client: TestClient, run_id: str, timeout: float = 25.0) -
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         rv = client.get(f"/api/runs/{run_id}").json()["data"]
-        if rv["report"] and rv["report"]["htmlState"] == "READY" and rv["report"]["pdfState"] == "READY":
+        if rv["report"] and rv["report"]["htmlState"] == "READY":
             return rv["report"]
         time.sleep(0.1)
     raise AssertionError(f"Report {rep_id} for run {run_id} did not become READY in time")
@@ -177,7 +173,7 @@ def _wait_delivery_terminal(client: TestClient, delivery_id: str, timeout: float
 # ---------------------------------------------------------------------------
 
 
-def test_task_1_1_deliver_historical_alpha_version_matches_html_and_pdf(tmp_path):
+def test_task_1_1_deliver_historical_alpha_version_sends_html_table_without_pdf_attachment(tmp_path):
     from scheduling.mail import SmtpMailSender, SmtpSettings
 
     db_path = tmp_path / "deliver_alpha.sqlite3"
@@ -219,12 +215,10 @@ def test_task_1_1_deliver_historical_alpha_version_matches_html_and_pdf(tmp_path
             rep_alpha = _wait_report_ready(client, run_alpha["runId"])
             rep_beta = _wait_report_ready(client, run_beta["runId"])
 
-            # Viewing & downloading both versions MUST NOT create any delivery intents (API-AC-005)
+            # Viewing HTML reports MUST NOT create any delivery intents (API-AC-005); /pdf returns 410
             assert client.get(f"/api/reports/{rep_alpha['reportId']}").status_code == 200
-            alpha_pdf_resp = client.get(f"/api/reports/{rep_alpha['reportId']}/pdf")
-            assert alpha_pdf_resp.status_code == 200
-            alpha_downloaded_pdf = alpha_pdf_resp.content
-            assert client.get(f"/api/reports/{rep_beta['reportId']}/pdf").status_code == 200
+            assert client.get(f"/api/reports/{rep_beta['reportId']}").status_code == 200
+            assert client.get(f"/api/reports/{rep_alpha['reportId']}/pdf").status_code == 410
 
             assert client.get(f"/api/reports/{rep_alpha['reportId']}/deliveries").json()["data"]["items"] == []
             assert client.get(f"/api/reports/{rep_beta['reportId']}/deliveries").json()["data"]["items"] == []
@@ -251,7 +245,7 @@ def test_task_1_1_deliver_historical_alpha_version_matches_html_and_pdf(tmp_path
             assert final_deliv["sentAt"] is not None
             assert final_deliv["error"] is None
 
-            # Verify SMTP double received EXACTLY 1 email matching Alpha's HTML table & exact PDF bytes
+            # Verify SMTP double received EXACTLY 1 email matching Alpha's HTML table + plain text and ZERO PDF attachments
             assert len(smtp.received) == 1
             raw_record = smtp.received[0]
             assert raw_record["rcpt_to"] == ["manager@clinic.test"]
@@ -259,6 +253,10 @@ def test_task_1_1_deliver_historical_alpha_version_matches_html_and_pdf(tmp_path
             parsed = BytesParser(policy=email_policy.default).parsebytes(raw_record["raw_bytes"])
             assert "2026-11" in parsed["Subject"]
             assert run_alpha["runId"][:8] in parsed["Subject"]
+
+            plain_part = parsed.get_body(preferencelist=("plain",))
+            assert plain_part is not None
+            assert "林甲舊版寄送" in plain_part.get_content()
 
             html_part = parsed.get_body(preferencelist=("html",))
             assert html_part is not None
@@ -269,16 +267,7 @@ def test_task_1_1_deliver_historical_alpha_version_matches_html_and_pdf(tmp_path
             assert run_alpha["resultId"] in email_html
 
             attachments = list(parsed.iter_attachments())
-            assert len(attachments) == 1
-            att = attachments[0]
-            assert att.get_content_type() == "application/pdf"
-            assert att.get_filename() == f"schedule-2026-11-{run_alpha['runId'][:8]}.pdf"
-            attached_pdf = att.get_payload(decode=True)
-            assert attached_pdf == alpha_downloaded_pdf
-            assert _extract_pdf_page_count(attached_pdf) >= 2
-            pdf_text = _extract_pdf_text_and_unicode(attached_pdf)
-            assert "林甲舊版寄送" in pdf_text
-            assert "林乙新版未寄" not in pdf_text
+            assert attachments == []
 
             # Delivery history for Alpha has 1 record; Beta has 0
             alpha_list = client.get(f"/api/reports/{rep_alpha['reportId']}/deliveries").json()["data"]["items"]
@@ -444,11 +433,11 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
         )
         assert r_unconf.status_code == 409
         assert r_unconf.json()["error"]["code"] == "MAIL_NOT_CONFIGURED"
-        # No spurious delivery created, and schedule + HTML + PDF remain fully usable
+        # No spurious delivery created, and schedule + HTML remain fully usable
         assert client.get(f"/api/reports/{rid}/deliveries").json()["data"]["items"] == []
         assert client.get(f"/api/runs/{run['runId']}").json()["data"]["hasFinalSolution"] is True
         assert client.get(f"/api/reports/{rid}").status_code == 200
-        assert client.get(f"/api/reports/{rid}/pdf").status_code == 200
+        assert client.get(f"/api/reports/{rid}/pdf").status_code == 410
 
     # 2. Definite pre-DATA SMTP rejection -> FAILED; mid-DATA disconnect -> UNKNOWN
     with LocalSmtpDouble() as smtp:
@@ -491,10 +480,9 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
             assert d_unk["error"] is not None
             assert secret_pw not in str(d_unk)
 
-            # Original schedule & ready HTML/PDF remain unaffected
+            # Original schedule & ready HTML remain unaffected
             assert client.get(f"/api/runs/{run['runId']}").json()["data"]["hasFinalSolution"] is True
             assert client.get(f"/api/reports/{rid}").status_code == 200
-            assert client.get(f"/api/reports/{rid}/pdf").status_code == 200
 
         # 3. Simulated crash mid-SENDING and mid-QUEUED -> startup recovery marks SENDING=UNKNOWN, QUEUED=FAILED
         #    and NEVER auto-resends on restart!
@@ -528,7 +516,7 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
 
 
 def test_task_1_3_d_api_01_mail_and_delivery_module_boundaries():
-    """D-API-01: mail.py has zero ortools/sqlite3/fastapi; delivery_service & api have zero ortools."""
+    """D-API-01: mail.py has zero ortools/sqlite3/fastapi/playwright; delivery_service & api have zero ortools/playwright."""
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root / "src")}
 
@@ -536,7 +524,8 @@ def test_task_1_3_d_api_01_mail_and_delivery_module_boundaries():
         "import sys; import scheduling.mail; "
         "bad = [m for m in sys.modules if m == 'ortools' or m.startswith('ortools.') "
         "or m == 'sqlite3' or m.startswith('sqlite3.') "
-        "or m == 'fastapi' or m.startswith('fastapi.')]; "
+        "or m == 'fastapi' or m.startswith('fastapi.') "
+        "or m == 'playwright' or m.startswith('playwright.')]; "
         "assert not bad, f'Forbidden imports in mail.py: {bad}'"
     )
     proc1 = subprocess.run([sys.executable, "-c", code_mail], env=env, capture_output=True, text=True)
@@ -544,8 +533,9 @@ def test_task_1_3_d_api_01_mail_and_delivery_module_boundaries():
 
     code_service_api = (
         "import sys; import scheduling.delivery_service, scheduling.api; "
-        "bad = [m for m in sys.modules if m == 'ortools' or m.startswith('ortools.')]; "
-        "assert not bad, f'Forbidden ortools imports in delivery_service/api: {bad}'"
+        "bad = [m for m in sys.modules if m == 'ortools' or m.startswith('ortools.') "
+        "or m == 'playwright' or m.startswith('playwright.')]; "
+        "assert not bad, f'Forbidden ortools/playwright imports in delivery_service/api: {bad}'"
     )
     proc2 = subprocess.run([sys.executable, "-c", code_service_api], env=env, capture_output=True, text=True)
     assert proc2.returncode == 0, proc2.stderr
@@ -593,7 +583,6 @@ def test_review_hardening_email_xss_css_sanitization_and_password_redaction(tmp_
         smtp.mode = "reject_auth"
         msg = build_report_email(
             report_data=data,
-            pdf_bytes=b"%PDF-1.4\n%%EOF\n",
             from_address="clinic@example.test",
             recipient="boss@clinic.test",
         )
@@ -639,13 +628,13 @@ def test_review_hardening_report_not_ready_replay_after_smtp_cleared_and_stop_sa
     cfg = _make_schedule_month_config(month="2026-11", staff1_name="邊界檢核員")
     _, run = _publish_solved_run(repo, scope, cfg, seed=121)
 
-    # 1. Report with PENDING PDF -> 409 REPORT_NOT_READY
+    # 1. Report with PENDING HTML -> 409 REPORT_NOT_READY
     pending_rep = repo.create_report(
         scope,
         result_id=run["resultId"],
         data={"month": "2026-11"},
-        html="<html>ok</html>",
-        html_state="READY",
+        html=None,
+        html_state="PENDING",
         pdf_state="PENDING",
     )
 
@@ -665,19 +654,9 @@ def test_review_hardening_report_not_ready_replay_after_smtp_cleared_and_stop_sa
             assert r_not_ready.status_code == 409
             assert r_not_ready.json()["error"]["code"] == "REPORT_NOT_READY"
 
-            # Make report PDF ready, create & send delivery under key K
-            repo.update_report_artifact(
-                scope,
-                pending_rep["reportId"],
-                artifact="pdf",
-                state="READY",
-                content=b"%PDF-1.4\n%%EOF\n",
-                expected_result_id=run["resultId"],
-            )
-            # Replace data with valid report_data so build_report_email succeeds cleanly
+            # Create a second template version with valid frozen report_data & READY HTML (pdf_state still PENDING!)
             from scheduling.reporting import build_report_data
             full_run = repo.get_run(scope, run["runId"])
-            # Create a second template version with valid frozen report_data & PDF
             ready_rep = repo.create_report(
                 scope,
                 result_id=run["resultId"],
@@ -685,8 +664,7 @@ def test_review_hardening_report_not_ready_replay_after_smtp_cleared_and_stop_sa
                 data=build_report_data(full_run),
                 html="<html>ok</html>",
                 html_state="READY",
-                pdf_bytes=b"%PDF-1.4\n%%EOF\n",
-                pdf_state="READY",
+                pdf_state="PENDING",
             )
             replay_key = f"replay-after-unconf-{uuid4()}"
             r1 = client.post(
