@@ -1,0 +1,99 @@
+name: Staffing Certification
+
+on:
+  schedule:
+    # Daily 03:00 Asia/Taipei (19:00 UTC): certified matrix; Sundays also run random-leave fuzz.
+    - cron: "0 19 * * 1-6"
+    - cron: "0 19 * * 0"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Certification suite to run (pure in-memory, never touches production DB)"
+        required: true
+        default: "certified"
+        type: choice
+        options:
+          - certified
+          - fuzz
+          - all
+      fuzz_samples:
+        description: "Random-leave fuzz samples per archetype (used when suite is fuzz or all)"
+        required: false
+        default: "8"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staffing-certification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  certify:
+    name: Pure-Backend Staffing Certification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Resolve suite selection
+        id: suite
+        env:
+          INPUT_SUITE: ${{ inputs.suite }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SELECTED="$INPUT_SUITE"
+          elif [ "$SCHEDULE_CRON" = "0 19 * * 0" ]; then
+            SELECTED="all"
+          else
+            SELECTED="certified"
+          fi
+          echo "selected=$SELECTED" >> "$GITHUB_OUTPUT"
+
+      - name: Run Layer 1 infeasible boundary checks
+        env:
+          STAFFING_REPORT_DIR: reports/staffing
+        run: uv run --locked pytest tests/test_layer1_infeasible_boundaries.py -v
+
+      - name: Run full staffing_certified matrix
+        if: steps.suite.outputs.selected == 'certified' || steps.suite.outputs.selected == 'all'
+        env:
+          STAFFING_REPORT_DIR: reports/staffing
+        run: uv run --locked pytest -m staffing_certified -v
+
+      - name: Run random-leave staffing_fuzz suite
+        if: steps.suite.outputs.selected == 'fuzz' || steps.suite.outputs.selected == 'all'
+        env:
+          STAFFING_REPORT_DIR: reports/staffing
+          FUZZ_SAMPLES_PER_ARCHETYPE: ${{ inputs.fuzz_samples || '8' }}
+        run: uv run --locked pytest -m staffing_fuzz -v
+
+      - name: Publish certification summary to Step Summary
+        if: always()
+        run: |
+          for f in reports/staffing/certification-report.md reports/staffing/fuzz-report.md; do
+            if [ -f "$f" ]; then
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload staffing certification report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staffing-certification-reports-${{ steps.suite.outputs.selected }}-${{ github.run_id }}
+          path: reports/staffing/
+          if-no-files-found: warn
+          retention-days: 30
