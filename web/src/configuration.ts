@@ -69,6 +69,87 @@ export type FixedAssignment = {
   allowSubstitution: boolean;
 };
 
+export type FixedDraftRow = {
+  templateId: string;
+  roleId: string;
+  weekday: number | null;
+  shiftId: string;
+  staffId: string;
+  allowSubstitution: boolean;
+};
+
+export function fixedToDraftRows(fixed: FixedAssignment[]): FixedDraftRow[] {
+  return fixed.map(f => ({
+    templateId: f.templateId,
+    roleId: f.roleId,
+    weekday: f.weekday,
+    shiftId: f.shiftId,
+    staffId: f.staffId,
+    allowSubstitution: f.allowSubstitution,
+  }));
+}
+
+export function isFixedRowBlank(row: FixedDraftRow): boolean {
+  return !row.roleId && row.weekday === null && !row.shiftId && !row.staffId;
+}
+
+export function isFixedRowComplete(row: FixedDraftRow): row is FixedAssignment {
+  return Boolean(row.roleId && row.weekday !== null && row.shiftId && row.staffId);
+}
+
+export function extractCompleteFixedAssignments(rows: FixedDraftRow[]): FixedAssignment[] {
+  return rows.filter(isFixedRowComplete).map(row => ({
+    templateId: row.templateId,
+    roleId: row.roleId,
+    weekday: row.weekday,
+    shiftId: row.shiftId,
+    staffId: row.staffId,
+    allowSubstitution: row.allowSubstitution,
+  }));
+}
+
+export function validateFixedDraftRows(rows: FixedDraftRow[], config?: Configuration): FormattedError[] {
+  const roleIds = config ? new Set(config.roles.map(r => r.roleId)) : null;
+  const shiftIds = config ? new Set(config.shifts.map(s => s.shiftId)) : null;
+  const staffIds = config ? new Set(config.staff.map(s => s.staffId)) : null;
+  const errors: FormattedError[] = [];
+  const seenKeys = new Map<string, number>();
+  rows.forEach((rawRow, idx) => {
+    const rowNum = idx + 1;
+    const effectiveRoleId = !roleIds || roleIds.has(rawRow.roleId) ? rawRow.roleId : "";
+    const effectiveShiftId = !shiftIds || shiftIds.has(rawRow.shiftId) ? rawRow.shiftId : "";
+    const effectiveStaffId = !staffIds || staffIds.has(rawRow.staffId) ? rawRow.staffId : "";
+    const row: FixedDraftRow = {
+      ...rawRow,
+      roleId: effectiveRoleId,
+      weekday: effectiveShiftId ? rawRow.weekday : null,
+      shiftId: effectiveShiftId,
+      staffId: effectiveStaffId,
+    };
+    if (isFixedRowBlank(row)) return;
+    if (!isFixedRowComplete(row)) {
+      errors.push({
+        sectionId: "section-fixed",
+        sectionLabel: "每週固定班",
+        message: `每週固定班第 ${rowNum} 列尚未填寫完整，請補齊固定職務、固定時段與固定人員，或移除該列`,
+      });
+      return;
+    }
+    const key = `${row.weekday}|${row.shiftId}|${row.staffId}`;
+    const firstRow = seenKeys.get(key);
+    if (firstRow !== undefined) {
+      errors.push({
+        sectionId: "section-fixed",
+        sectionLabel: "每週固定班",
+        message: `每週固定班第 ${rowNum} 列與第 ${firstRow} 列重複（同一員工不得重複固定於相同時段）`,
+      });
+    } else {
+      seenKeys.set(key, rowNum);
+    }
+  });
+  return errors;
+}
+
 export type LeaveDay = {
   date: string;
   kind: "FULL_OFF" | "PARTIAL_OFF";

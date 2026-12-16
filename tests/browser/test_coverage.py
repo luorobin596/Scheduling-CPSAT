@@ -122,3 +122,52 @@ def test_single_role_bulk_coverage_and_per_shift_overrides(page, live_url):
     slots = data["configuration"]["coverage"]["slots"]
     assert {slot["weekday"]: (slot["targetCount"], slot["minimumFullTime"], slot["maximumCount"])
             for slot in slots} == {1: (2, 1, 2), 2: (3, 1, 3)}
+
+
+def test_pediatric_preset_defaults_to_red_text_and_supports_role_color_editing(page, live_url, artificial):
+    # 1. Enabling 兒童 preset on a fresh month automatically writes #cc0000 to presentation.roleTextColors.
+    page.goto(live_url + "/settings?month=2031-01")
+    page.get_by_label("早（A）", exact=True).check()
+    page.get_by_label("週一 早", exact=True).check()
+    presets = page.get_by_role("group", name="啟用職務", exact=True)
+    presets.get_by_role("checkbox", name="骨科", exact=True).check()
+    presets.get_by_role("checkbox", name="兒童", exact=True).check()
+
+    ortho = page.get_by_role("group", name="骨科", exact=True)
+    peds = page.get_by_role("group", name="兒童", exact=True)
+    expect(ortho.get_by_label("班別字色")).to_have_value("")
+    expect(peds.get_by_label("班別字色")).to_have_value("#cc0000")
+
+    page.get_by_label("骨科 全選營業時段").check()
+    page.get_by_label("兒童 全選營業時段").check()
+    ortho.get_by_role("group", name="套用所有已選時段").get_by_label("需求人數").fill("2")
+    ortho.get_by_role("group", name="套用所有已選時段").get_by_label("最低正職人數").fill("1")
+    peds.get_by_role("group", name="套用所有已選時段").get_by_label("需求人數").fill("1")
+    peds.get_by_role("group", name="套用所有已選時段").get_by_label("最低正職人數").fill("1")
+    page.get_by_role("button", name="儲存全部設定").click()
+    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+
+    saved = page.request.get(live_url + "/api/configuration?month=2031-01").json()["data"]["configuration"]
+    role_ids = {r["name"]: r["roleId"] for r in saved["roles"]}
+    assert saved["presentation"]["roleTextColors"] == {role_ids["兒童"]: "#cc0000"}
+
+    # 2. Legacy saved 小兒 without color can be updated to red via 班別字色 selector and persisted.
+    artificial["period"]["month"] = "2031-02"
+    artificial["roles"][0]["name"] = "小兒"
+    artificial["presentation"]["roleTextColors"] = {}
+    assert page.request.put(
+        live_url + "/api/configuration",
+        data={"baseConfigurationId": None, "configuration": artificial},
+        headers={"Idempotency-Key": "setup-legacy-peds-color"},
+    ).ok
+    page.goto(live_url + "/settings?month=2031-02")
+    legacy_peds = page.get_by_role("group", name="小兒", exact=True)
+    expect(legacy_peds.get_by_label("班別字色")).to_have_value("")
+    legacy_peds.get_by_label("班別字色").select_option("#cc0000")
+    page.get_by_role("button", name="儲存全部設定").click()
+    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.reload()
+    expect(legacy_peds.get_by_label("班別字色")).to_have_value("#cc0000")
+    saved_legacy = page.request.get(live_url + "/api/configuration?month=2031-02").json()["data"]["configuration"]
+    assert saved_legacy["presentation"]["roleTextColors"] == {artificial["roles"][0]["roleId"]: "#cc0000"}
+

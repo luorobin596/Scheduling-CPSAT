@@ -10,7 +10,7 @@
 flowchart TB
     User["排班管理者"]
     subgraph Local["現況 · 本機應用（階段 1–5 已接通）"]
-        UI["React 設定、工作進度與歷次班表／報告／寄送頁（/settings、/runs/:runId、/schedules/:runId）"]
+        UI["React 設定、工作進度、歷次班表／報告／寄送與建議人數頁（/settings、/runs/:runId、/schedules/:runId、/staffing-guide）"]
         API["FastAPI 設定、工作、報告與寄送 API（/api/configuration、/api/runs、/api/reports、/api/deliveries）"]
         Input["Pydantic 契約、日曆衝突檢核與缺漏確認"]
         Runner["RunExecutor · 啟動復原、條件認領與獨立驗證"]
@@ -109,13 +109,14 @@ Scheduling-CPSAT/
 │   ├── schema.sql           SQLite 結構 migration v1（工作空間、設定、員工與冪等）
 │   ├── schema_v2.sql        SQLite 結構 migration v2（runs 與 run_results）
 │   └── schema_v3.sql        SQLite 結構 migration v3（reports 與 deliveries）
+├── .github/workflows/       GitHub Actions：PR 快速閘門（ci.yml）與跨規模人力認證排程（staffing-certification.yml）
 ├── web/
-│   ├── src/                 React 入口、設定元件、工作進度頁（RunStatus）、歷次班表與報告／寄送頁（ScheduleView）
+│   ├── src/                 React 入口、設定元件、工作進度頁（RunStatus）、歷次班表與報告／寄送頁（ScheduleView）、建議人數說明頁（StaffingGuide）
 │   ├── index.html           Vite 頁面入口
 │   ├── package.json         前端依賴與建置命令
 │   └── package-lock.json    前端依賴鎖檔
-├── tests/                   契約、保存交易、求解、同版報告與受控寄送的應用測試
-│   ├── browser/             瀏覽器操作、報告列印與受控寄送驗收
+├── tests/                   契約、保存交易、求解、跨規模人力認證（test_staffing_certification.py／test_layer1_infeasible_boundaries.py）、同版報告與受控寄送的應用測試
+│   ├── browser/             瀏覽器操作、建議人數頁、報告列印與受控寄送驗收
 │   └── fixtures/            人工可核對的案例
 ├── validation/              獨立的環境與數值界限實驗
 ├── data/                    本機執行資料，Git 已忽略

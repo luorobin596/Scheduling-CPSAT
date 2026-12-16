@@ -16,9 +16,17 @@ import {
 } from "./configuration";
 
 const ROLE_PRESETS = [
-  {name: "骨科", savedNames: ["骨科"]},
-  {name: "兒童", savedNames: ["兒童", "小兒"]},
-];
+  {name: "骨科", savedNames: ["骨科"], defaultColor: undefined},
+  {name: "兒童", savedNames: ["兒童", "小兒"], defaultColor: "#cc0000"},
+] as const;
+
+const ROLE_COLOR_OPTIONS = [
+  {value: "", label: "預設黑色"},
+  {value: "#cc0000", label: "紅色（#cc0000）"},
+  {value: "#1d4ed8", label: "藍色（#1d4ed8）"},
+  {value: "#7c3aed", label: "紫色（#7c3aed）"},
+  {value: "#0f766e", label: "深綠（#0f766e）"},
+] as const;
 
 const PER_SHIFT_FIELDS = [
   {key: "targetCount", label: "需求人數"},
@@ -60,6 +68,16 @@ export function RoleSettings({
         ...baseCoverage,
         slots: rebuildSlots(nextRoles, open, baseCoverage),
       },
+    });
+  }
+
+  function setRoleTextColor(roleId: string, color: string) {
+    const nextColors = {...config.presentation.roleTextColors};
+    if (color) nextColors[roleId] = color;
+    else delete nextColors[roleId];
+    change({
+      ...config,
+      presentation: {...config.presentation, roleTextColors: nextColors},
     });
   }
 
@@ -132,7 +150,7 @@ export function RoleSettings({
       {notice && <p role="alert">{notice}</p>}
       <fieldset>
         <legend>啟用職務</legend>
-        {ROLE_PRESETS.map(({name, savedNames}) => {
+        {ROLE_PRESETS.map(({name, savedNames, defaultColor}) => {
           const role = savedNames.map(savedName => roles.find(r => r.name === savedName)).find(Boolean);
           return (
             <label key={name}>
@@ -142,7 +160,17 @@ export function RoleSettings({
                 onChange={event => {
                   if (event.target.checked) {
                     setNotice("");
-                    updateRoles([...roles, {roleId: crypto.randomUUID(), name, weeklyOpen: []}]);
+                    const newRoleId = crypto.randomUUID();
+                    const nextPresentation = defaultColor
+                      ? {
+                          ...config.presentation,
+                          roleTextColors: {
+                            ...config.presentation.roleTextColors,
+                            [newRoleId]: defaultColor,
+                          },
+                        }
+                      : config.presentation;
+                    updateRoles([...roles, {roleId: newRoleId, name, weeklyOpen: []}], nextPresentation);
                   } else if (role) {
                     removeRole(role);
                   }
@@ -183,24 +211,52 @@ export function RoleSettings({
           </select>
         </label>
       )}
-      {roles.map(r => (
+      {roles.map(r => {
+        const rawColor = config.presentation.roleTextColors[r.roleId] ?? "";
+        const matchedOption = ROLE_COLOR_OPTIONS.find(
+          opt => opt.value.toLowerCase() === rawColor.toLowerCase(),
+        );
+        const colorValue = matchedOption ? matchedOption.value : rawColor;
+        const hasCustomColor = Boolean(rawColor) && !matchedOption;
+        return (
         <fieldset key={r.roleId}>
           <legend>{r.name}</legend>
-          <label>
-            <input
-              type="checkbox"
-              aria-label={r.name + " 全選營業時段"}
-              checked={
-                open.some(w => w.shiftIds.length > 0) &&
-                open.every(w => w.shiftIds.every(s => isCellOpen(r.weeklyOpen, w.weekday, s)))
-              }
-              onChange={e => setWeekly(r.roleId, e.target.checked ? structuredClone(open) : [])}
-            />
-            全選營業時段
-          </label>
-          <button type="button" onClick={() => removeRole(r)}>
-            刪除職務
-          </button>
+          <div className="role-toolbar">
+            <label>
+              <input
+                type="checkbox"
+                aria-label={r.name + " 全選營業時段"}
+                checked={
+                  open.some(w => w.shiftIds.length > 0) &&
+                  open.every(w => w.shiftIds.every(s => isCellOpen(r.weeklyOpen, w.weekday, s)))
+                }
+                onChange={e => setWeekly(r.roleId, e.target.checked ? structuredClone(open) : [])}
+              />
+              全選營業時段
+            </label>
+            <label className="role-color-field">
+              班別字色{" "}
+              <span
+                className="role-color-swatch"
+                aria-hidden="true"
+                style={{backgroundColor: rawColor || "#111827"}}
+              />
+              <select
+                value={colorValue}
+                onChange={e => setRoleTextColor(r.roleId, e.target.value)}
+              >
+                {ROLE_COLOR_OPTIONS.map(opt => (
+                  <option key={opt.value || "default"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                {hasCustomColor && <option value={rawColor}>自訂（{rawColor}）</option>}
+              </select>
+            </label>
+            <button type="button" onClick={() => removeRole(r)}>
+              刪除職務
+            </button>
+          </div>
           {open.map(w => (
             <div key={w.weekday}>
               {DAYS[w.weekday]}{" "}
@@ -245,7 +301,8 @@ export function RoleSettings({
             />
           )}
         </fieldset>
-      ))}
+        );
+      })}
       {shared && orderedSlots.length > 0 && (
         <fieldset>
           <legend>同時段共用需求</legend>

@@ -16,3 +16,8 @@ dev = ["pytest==9.2.0", "httpx==0.28.1", "pytest-playwright==0.10.0"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "staffing_smoke: Fast staffing boundary & representative certified checks for PR CI",
+    "staffing_certified: Full multi-scale N=2..6 staffing certification matrix (pure in-memory)",
+    "staffing_fuzz: Deterministic random-leave fuzz stress tests across certified clinic archetypes",
+]
