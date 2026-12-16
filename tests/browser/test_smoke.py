@@ -7,7 +7,7 @@ def test_settings_entry(page, live_url):
     assert response.ok
     expect(page.get_by_role("heading", name="排班設定")).to_be_visible()
     navigation = page.get_by_role("navigation", name="主要導覽")
-    expect(navigation.get_by_role("link")).to_have_text(["排班設定", "月班表與版本"])
+    expect(navigation.get_by_role("link")).to_have_text(["排班設定", "月班表與版本", "建議人數"])
     settings = navigation.get_by_role("link", name="排班設定")
     schedules = navigation.get_by_role("link", name="月班表與版本")
     expect(settings).to_have_attribute("aria-current", "page")

@@ -3,6 +3,7 @@ import {createRoot} from "react-dom/client";
 import {Settings} from "./Settings";
 import {RunStatus} from "./RunStatus";
 import {ScheduleView} from "./ScheduleView";
+import {StaffingGuide} from "./StaffingGuide";
 import "./style.css";
 
 function matchParam(pathname: string, prefix: string): string | null {
@@ -40,7 +41,8 @@ function App() {
   const runId = matchParam(pathname, "runs");
   const scheduleRunId = matchParam(pathname, "schedules");
   const isSchedules = pathname === "/schedules" || pathname === "/schedules/" || scheduleRunId !== null;
-  const isSettings = runId === null && !isSchedules;
+  const isStaffingGuide = pathname === "/staffing-guide" || pathname === "/staffing-guide/";
+  const isSettings = runId === null && !isSchedules && !isStaffingGuide;
   const urlMonth = new URLSearchParams(search).get("month");
 
   return (
@@ -67,6 +69,16 @@ function App() {
           >
             月班表與版本
           </a>
+          <a
+            href="/staffing-guide"
+            aria-current={isStaffingGuide ? "page" : undefined}
+            onClick={event => {
+              event.preventDefault();
+              if (!isStaffingGuide) navigate("/staffing-guide");
+            }}
+          >
+            建議人數
+          </a>
         </nav>
         <span>本機工作空間</span>
       </header>
@@ -75,6 +87,8 @@ function App() {
           <RunStatus runId={runId} onNavigate={navigate} />
         ) : isSchedules ? (
           <ScheduleView initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
+        ) : isStaffingGuide ? (
+          <StaffingGuide />
         ) : (
           <Settings onNavigate={navigate} />
         )}
