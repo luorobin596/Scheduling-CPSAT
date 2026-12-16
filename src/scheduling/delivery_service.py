@@ -120,7 +120,7 @@ class DeliveryService:
             return replayed
 
         # 2. New delivery creation checks.
-        if report["dataState"] != "READY" or report["htmlState"] != "READY" or report["pdfState"] != "READY":
+        if report["dataState"] != "READY" or report["htmlState"] != "READY":
             raise Conflict("REPORT_NOT_READY")
         if not self._mail_sender.is_configured or not self._mail_sender.from_address:
             raise Conflict("MAIL_NOT_CONFIGURED")
@@ -169,14 +169,14 @@ class DeliveryService:
             except (Conflict, NotFound):
                 return
 
-            # 2. Load frozen report data and PDF bytes strictly by report_id.
-            report = self.repository.get_report(scope, report_id, include_pdf=True)
-            if report is None or report["pdfState"] != "READY" or not report.get("pdfBytes"):
+            # 2. Load frozen report data strictly by report_id.
+            report = self.repository.get_report(scope, report_id)
+            if report is None or report["dataState"] != "READY" or report["htmlState"] != "READY":
                 self._mark_terminal(
                     scope,
                     delivery_id,
                     new_state="FAILED",
-                    error={"code": "REPORT_NOT_READY", "message": "選定版本的報告或 PDF 尚未就緒"},
+                    error={"code": "REPORT_NOT_READY", "message": "選定版本的網頁報告尚未就緒"},
                 )
                 return
 
@@ -193,7 +193,6 @@ class DeliveryService:
             try:
                 msg = build_report_email(
                     report_data=report["data"],
-                    pdf_bytes=report["pdfBytes"],
                     from_address=from_addr,
                     recipient=recipient,
                 )

@@ -306,7 +306,7 @@ _EMAIL_HTML_TEMPLATE = """<!DOCTYPE html>
       求解狀態：<strong>{{ identity.solverStatusLabel }}</strong>（已證明前綴 {{ identity.provenPrefix }} / {{ identity.totalObjectives }}）{% if identity.stopReason %} ｜ 停止原因：<code>{{ identity.stopReason }}</code>{% endif %}
     </p>
     <p style="margin:6px 0 0;font-size:12px;color:#1e3a5f;">
-      本信件內文表格與隨附 PDF 皆取自同一凍結版本快照；正常工時／達成率／單節／週班型採正常快照口徑，回補／總工時／週六最終分配與剩餘缺額採最終出勤口徑。
+      本信件內文表格取自凍結版本快照；正常工時／達成率／單節／週班型採正常快照口徑，回補／總工時／週六最終分配與剩餘缺額採最終出勤口徑。
     </p>
   </div>
 
@@ -478,33 +478,23 @@ def render_report_email_text(report_data: Mapping[str, Any]) -> str:
         )
     shortfalls = (report_data.get("remainingShortfalls") or {}).get("items", ())
     lines.append("")
-    lines.append(f"待兼職補足剩餘名額：共 {len(shortfalls)} 筆。完整表格與月班表請見本信 HTML 表格與隨附 PDF。")
+    lines.append(f"待兼職補足剩餘名額：共 {len(shortfalls)} 筆。完整表格與月班表請見本信 HTML 表格，或於系統網頁報告中列印／另存 PDF。")
     return "\n".join(lines)
 
 
 def build_report_email(
     *,
     report_data: Mapping[str, Any],
-    pdf_bytes: bytes,
     from_address: str,
     recipient: str,
-    filename: str | None = None,
 ) -> EmailMessage:
-    """Build multipart MIME email containing plain text, inline-styled HTML tables, and the frozen version PDF."""
+    """Build multipart/alternative MIME email containing plain text and inline-styled HTML tables."""
     clean_from = validate_email_recipient(from_address)
     clean_to = validate_email_recipient(recipient)
-    if not isinstance(pdf_bytes, (bytes, bytearray)) or not bytes(pdf_bytes).startswith(b"%PDF-"):
-        raise ValueError("pdf_bytes must be a valid PDF payload")
 
     identity = report_data["identity"]
     safe_month = "".join(ch for ch in str(identity["month"]) if ch.isdigit() or ch == "-")
     safe_run = "".join(ch for ch in str(identity["runId"])[:8] if ch.isalnum())
-    default_filename = f"schedule-{safe_month}-{safe_run}.pdf"
-    if filename is not None:
-        cleaned_name = "".join(ch for ch in str(filename) if 0x20 <= ord(ch) < 0x7F and ch not in '/\\";')
-        att_filename = cleaned_name.strip() or default_filename
-    else:
-        att_filename = default_filename
 
     msg = EmailMessage()
     msg["From"] = clean_from
@@ -512,10 +502,4 @@ def build_report_email(
     msg["Subject"] = f"[{safe_month}] 診所排班報告（版本 {safe_run}）"
     msg.set_content(render_report_email_text(report_data), subtype="plain", charset="utf-8")
     msg.add_alternative(render_report_email_html(report_data), subtype="html", charset="utf-8")
-    msg.add_attachment(
-        bytes(pdf_bytes),
-        maintype="application",
-        subtype="pdf",
-        filename=att_filename,
-    )
     return msg

@@ -6,16 +6,13 @@ from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import threading
 import time
 from uuid import uuid4
-import zlib
 
 from fastapi.testclient import TestClient
-import pytest
 
 from scheduling.api import create_app
 from scheduling.backfill import solve_full_month
@@ -23,148 +20,6 @@ from scheduling.contracts import Configuration
 from scheduling.repository import Repository
 from tests.conftest import uid
 from tests.test_browse_version_schedules import _make_schedule_month_config
-
-
-# ---------------------------------------------------------------------------
-# Pure-Python PDF inspection helpers (no external poppler/pdftotext required)
-# ---------------------------------------------------------------------------
-
-
-def _decompress_pdf_streams(pdf_bytes: bytes) -> list[bytes]:
-    streams: list[bytes] = []
-    for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, flags=re.S):
-        raw = match.group(1)
-        try:
-            streams.append(zlib.decompress(raw))
-        except zlib.error:
-            streams.append(raw)
-    return streams
-
-
-def _extract_pdf_page_count(pdf_bytes: bytes) -> int:
-    # Count leaf /Page objects (excluding /Pages catalog nodes).
-    return len(re.findall(rb"/Type\s*/Page(?![sA-Za-z])", pdf_bytes))
-
-
-def _parse_tounicode_cmap(data: bytes) -> dict[str, str]:
-    text = data.decode("latin1", errors="ignore")
-    cmap: dict[str, str] = {}
-    if "beginbfchar" in text:
-        for block in re.findall(r"beginbfchar(.*?)endbfchar", text, flags=re.S):
-            for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
-                cmap[src.upper()] = bytes.fromhex(dst).decode("utf-16-be", errors="ignore")
-    if "beginbfrange" in text:
-        for block in re.findall(r"beginbfrange(.*?)endbfrange", text, flags=re.S):
-            for start_h, end_h, dst_h in re.findall(
-                r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block
-            ):
-                width = len(start_h)
-                start_i, end_i = int(start_h, 16), int(end_h, 16)
-                base_cp = int(dst_h, 16)
-                for offset, code in enumerate(range(start_i, end_i + 1)):
-                    key = f"{code:0{width}X}"
-                    try:
-                        cmap[key] = chr(base_cp + offset)
-                    except ValueError:
-                        pass
-    return cmap
-
-
-def _extract_pdf_text_and_unicode(pdf_bytes: bytes) -> str:
-    """Decode text shown in PDF content streams using each font's own /ToUnicode CMap."""
-    objects: dict[int, bytes] = {}
-    for m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)\bendobj\b", pdf_bytes, flags=re.S):
-        objects[int(m.group(1))] = m.group(2)
-
-    def _obj_stream(obj_num: int) -> bytes:
-        body = objects.get(obj_num, b"")
-        sm = re.search(rb"stream\r?\n(.*?)\r?\nendstream", body, flags=re.S)
-        if not sm:
-            return b""
-        raw = sm.group(1)
-        try:
-            return zlib.decompress(raw)
-        except zlib.error:
-            return raw
-
-    # Map font object number -> ToUnicode CMap
-    font_obj_cmaps: dict[int, dict[str, str]] = {}
-    for obj_num, body in objects.items():
-        tu = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", body)
-        if tu:
-            font_obj_cmaps[obj_num] = _parse_tounicode_cmap(_obj_stream(int(tu.group(1))))
-
-    # Map font resource name (e.g. "F1") -> ToUnicode CMap from /Font << /F1 12 0 R ... >>
-    font_name_cmaps: dict[str, dict[str, str]] = {}
-    for body in objects.values():
-        for fm in re.finditer(rb"/Font\s*<<(.*?)>>", body, flags=re.S):
-            for ref in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", fm.group(1)):
-                fname = ref.group(1).decode("ascii")
-                fobj = int(ref.group(2))
-                if fobj in font_obj_cmaps:
-                    font_name_cmaps[fname] = font_obj_cmaps[fobj]
-
-    def _decode_hex(hex_str: str, cmap: dict[str, str]) -> str:
-        hx = hex_str.upper()
-        widths = sorted({len(k) for k in cmap}, reverse=True) or [4]
-        out: list[str] = []
-        idx = 0
-        while idx < len(hx):
-            matched = False
-            for w in widths:
-                chunk = hx[idx : idx + w]
-                if len(chunk) == w and chunk in cmap:
-                    out.append(cmap[chunk])
-                    idx += w
-                    matched = True
-                    break
-            if not matched:
-                idx += 2
-        return "".join(out)
-
-    import unicodedata
-
-    pieces: list[str] = []
-    op_re = re.compile(
-        r"/(F\d+)\s+[0-9.]+\s+Tf|(\[[^\]]*\]\s*TJ)|<([0-9A-Fa-f]+)>\s*Tj|\(((?:\\.|[^\\)])*)\)\s*Tj"
-    )
-    for data in _decompress_pdf_streams(pdf_bytes):
-        if b"BT" not in data or b"ET" not in data:
-            continue
-        text = data.decode("latin1", errors="ignore")
-        active_cmap: dict[str, str] = {}
-        for m in op_re.finditer(text):
-            if m.group(1) is not None:
-                active_cmap = font_name_cmaps.get(m.group(1), {})
-            elif m.group(2) is not None:
-                for part in re.finditer(r"<([0-9A-Fa-f]+)>|\(((?:\\.|[^\\)])*)\)", m.group(2)):
-                    if part.group(1) is not None:
-                        pieces.append(_decode_hex(part.group(1), active_cmap))
-                    elif part.group(2) is not None:
-                        pieces.append(part.group(2))
-            elif m.group(3) is not None:
-                pieces.append(_decode_hex(m.group(3), active_cmap))
-            elif m.group(4) is not None:
-                pieces.append(m.group(4))
-        pieces.append("\n")
-    return unicodedata.normalize("NFKC", "".join(pieces))
-
-
-def _pdf_contains_rgb(pdf_bytes: bytes, hex_color: str, *, tolerance: float = 0.02) -> bool:
-    raw = hex_color.lstrip("#")
-    target = (int(raw[0:2], 16) / 255.0, int(raw[2:4], 16) / 255.0, int(raw[4:6], 16) / 255.0)
-    rgb_re = re.compile(r"([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)\s+(?:rg|RG|scn|SCN|sc|SC)\b")
-    for data in _decompress_pdf_streams(pdf_bytes):
-        text = data.decode("latin1", errors="ignore")
-        for r_s, g_s, b_s in rgb_re.findall(text):
-            r, g, b = float(r_s), float(g_s), float(b_s)
-            if (
-                abs(r - target[0]) <= tolerance
-                and abs(g - target[1]) <= tolerance
-                and abs(b - target[2]) <= tolerance
-            ):
-                return True
-    return False
 
 
 def _make_152_8_168_synthetic_run() -> dict:
@@ -715,21 +570,28 @@ def test_task_1_1_report_data_and_html_metrics_152_8_168():
     assert "週六最終分配" in html
     assert "待兼職補足剩餘名額" in html
     assert "@page" in html
+    assert "size: A4 landscape" in html
     assert "print-color-adjust: exact" in html
+    assert ".no-print" in html
+    assert 'id="print-report-btn"' in html
+    assert "列印／另存 PDF" in html
+    assert "window.print()" in html
     assert "#cc0000" in html
     assert "#d9ead3" in html
     assert "#cfe2f3" in html
 
 
 # ---------------------------------------------------------------------------
-# Task 1.2: Report HTTP routes (READY / PENDING / BUILDING / FAILED / 404),
+# Task 1.2: Report HTTP routes (READY / PENDING / FAILED / 404 / 410 /pdf),
 #           startup recovery, AND UI-REQ-018 delta scenario:
-#           Alpha HTML READY + Alpha PDF FAILS -> Beta published -> Alpha retry
-#           produces Alpha's PDF (matching Alpha HTML, NOT Beta) with zero new runs!
+#           Alpha HTML FAILS -> Beta published -> Alpha retry rebuilds Alpha's
+#           HTML strictly from Alpha's frozen data (NOT Beta) with zero new runs!
 # ---------------------------------------------------------------------------
 
 
 def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
+    from scheduling.reporting import build_report_data
+
     db_path = tmp_path / "reports_api.sqlite3"
     repo = Repository(db_path)
     scope = repo.workspace()
@@ -752,40 +614,26 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         budget_ms=5000,
     )
 
-    # Controllable PDF renderer: first attempt fails, second attempt uses a gate (to test 202 BUILDING),
-    # then generates a real PDF via headless Chrome!
-    from scheduling.reporting import render_html_to_pdf
-
-    mode = {"behavior": "fail"}
-    gate_started = threading.Event()
-    gate_release = threading.Event()
-    captured_htmls: list[str] = []
-
-    def controlled_pdf_renderer(html: str) -> bytes:
-        captured_htmls.append(html)
-        if mode["behavior"] == "fail":
-            raise RuntimeError("Simulated Chromium crash on first PDF attempt")
-        if mode["behavior"] == "block_then_real":
-            gate_started.set()
-            assert gate_release.wait(timeout=15.0)
-        return render_html_to_pdf(html)
-
-    app = create_app(db_path, start_executor=False, pdf_renderer=controlled_pdf_renderer)
+    app = create_app(db_path, start_executor=False)
     with TestClient(app) as client:
         # 1. Unpublished run -> 409 RESULT_NOT_FINALIZED
         r_unpub = client.post(f"/api/runs/{queued_run['runId']}/report")
         assert r_unpub.status_code == 409
         assert r_unpub.json()["error"]["code"] == "RESULT_NOT_FINALIZED"
 
-        # 2. Missing run / report -> 404
+        # 2. Missing run / report -> 404; /pdf endpoint -> 410 SERVER_PDF_REMOVED
         assert client.post(f"/api/runs/{uuid4()}/report").status_code == 404
         assert client.get(f"/api/reports/{uuid4()}").status_code == 404
-        assert client.get(f"/api/reports/{uuid4()}/pdf").status_code == 404
+        missing_pdf_id = uuid4()
+        r_gone = client.get(f"/api/reports/{missing_pdf_id}/pdf")
+        assert r_gone.status_code == 410
+        assert r_gone.json()["error"]["code"] == "SERVER_PDF_REMOVED"
+        assert r_gone.json()["error"]["details"] == [{"printUrl": f"/api/reports/{missing_pdf_id}?print=1"}]
         assert client.post(f"/api/reports/{uuid4()}/retry").status_code == 404
 
-        # 3. A saved legacy report remains accessible while the default resolves to a new template.
+        # 3. A saved legacy report remains accessible while the default resolves to report-3.
         legacy = client.post(f"/api/runs/{run_alpha['runId']}/report", json={"templateVersion": "report-1"})
-        assert legacy.status_code in (200, 202)
+        assert legacy.status_code == 200
         legacy_report = legacy.json()["data"]
         legacy_url = f"/api/reports/{legacy_report['reportId']}"
         legacy_html = client.get(legacy_url)
@@ -793,51 +641,38 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         assert "第 1 週（晚／AC／早／非自願單）" in legacy_html.text
         assert client.get(f"/api/runs/{run_alpha['runId']}").json()["data"]["report"] is None
 
-        # Trigger the updated Alpha report while PDF renderer is set to fail.
-        r_create = client.post(f"/api/runs/{run_alpha['runId']}/report")
-        assert r_create.status_code in (200, 202)
-        alpha_report = r_create.json()["data"]
-        alpha_report_id = alpha_report["reportId"]
-        assert alpha_report["resultId"] == run_alpha["resultId"]
-        assert alpha_report["templateVersion"] == "report-3"
+        # Seed Alpha report-3 with FAILED HTML (frozen data READY) to test snapshot-bound retry after Beta is published
+        alpha_frozen_data = build_report_data(repo.get_run(scope, run_alpha["runId"]))
+        alpha_failed = repo.create_report(
+            scope,
+            result_id=run_alpha["resultId"],
+            data=alpha_frozen_data,
+            template_version="report-3",
+            data_state="READY",
+            html_state="FAILED",
+            pdf_state="PENDING",
+            error={"html": {"code": "HTML_RENDER_FAILED", "message": "simulated html render failure"}},
+        )
+        alpha_report_id = alpha_failed["reportId"]
         assert alpha_report_id != legacy_report["reportId"]
         assert client.get(legacy_url).text == legacy_html.text
 
-        # Wait until Alpha PDF transitions to FAILED while HTML stays READY
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            rv = client.get(f"/api/runs/{run_alpha['runId']}").json()["data"]
-            if rv["report"] and rv["report"]["pdfState"] == "FAILED":
-                break
-            time.sleep(0.05)
-
         rv_alpha = client.get(f"/api/runs/{run_alpha['runId']}").json()["data"]
-        assert rv_alpha["report"]["htmlState"] == "READY"
-        assert rv_alpha["report"]["pdfState"] == "FAILED"
+        assert rv_alpha["report"]["htmlState"] == "FAILED"
         assert rv_alpha["report"]["error"] is not None
+        assert rv_alpha["report"]["printUrl"] == f"/api/reports/{alpha_report_id}?print=1"
 
-        # Alpha HTML is 200 READY; Alpha PDF is 409 REPORT_NOT_READY
-        r_alpha_html = client.get(f"/api/reports/{alpha_report_id}")
-        assert r_alpha_html.status_code == 200
-        assert "text/html" in r_alpha_html.headers["content-type"]
-        alpha_html_text = r_alpha_html.text
-        assert "林甲舊版" in alpha_html_text
-        assert run_alpha["resultId"] in alpha_html_text
-        assert "第 1 週（11/1～11/7）" in alpha_html_text
-        assert '<th scope="col" class="boundary-week">第 5 週（11/29～12/5）</th>' in alpha_html_text
+        r_alpha_html_failed = client.get(f"/api/reports/{alpha_report_id}")
+        assert r_alpha_html_failed.status_code == 409
+        assert r_alpha_html_failed.json()["error"]["code"] == "REPORT_NOT_READY"
 
-        r_alpha_pdf_failed = client.get(f"/api/reports/{alpha_report_id}/pdf")
-        assert r_alpha_pdf_failed.status_code == 409
-        assert r_alpha_pdf_failed.json()["error"]["code"] == "REPORT_NOT_READY"
-
-        # 4. Publish Beta (乙版) for the SAME month while Alpha PDF is FAILED!
+        # 4. Publish Beta (乙版) for the SAME month while Alpha HTML is FAILED!
         beta_cfg = _make_schedule_month_config(
             month="2026-11",
             staff1_name="林乙新版",
             mon_a_target=2,
             staff1_leave_days=[],
         )
-        # Preserve employee numbers from Alpha config so save succeeds cleanly
         for s_new, s_old in zip(beta_cfg["staff"], saved_alpha["configuration"]["staff"], strict=True):
             s_new["employeeNumber"] = s_old["employeeNumber"]
         _, run_beta = _publish_solved_run(
@@ -847,43 +682,28 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         runs_before_retry = repo.list_runs(scope, "2026-11")["total"]
         assert runs_before_retry == 3  # Alpha + queued + Beta
 
-        # 5. Retry Alpha PDF (block briefly to verify 202 BUILDING state on GET /pdf!)
-        mode["behavior"] = "block_then_real"
+        # 5. Retry Alpha HTML -> rebuilds strictly from Alpha's frozen data (林甲舊版, NOT 林乙新版) with zero new runs!
         r_retry = client.post(f"/api/reports/{alpha_report_id}/retry")
-        assert r_retry.status_code == 202
+        assert r_retry.status_code == 200
         retry_meta = r_retry.json()["data"]
         assert retry_meta["reportId"] == alpha_report_id
         assert retry_meta["resultId"] == run_alpha["resultId"]
-        assert retry_meta["pdfState"] in ("PENDING", "BUILDING")
+        assert retry_meta["htmlState"] == "READY"
 
-        assert gate_started.wait(timeout=10.0)
-        r_building = client.get(f"/api/reports/{alpha_report_id}/pdf")
-        assert r_building.status_code == 202
-        assert r_building.json()["data"]["pdfState"] == "BUILDING"
+        r_alpha_html = client.get(f"/api/reports/{alpha_report_id}")
+        assert r_alpha_html.status_code == 200
+        assert "text/html" in r_alpha_html.headers["content-type"]
+        alpha_html_text = r_alpha_html.text
+        assert "林甲舊版" in alpha_html_text
+        assert "林乙新版" not in alpha_html_text
+        assert run_alpha["resultId"] in alpha_html_text
+        assert "第 1 週（11/1～11/7）" in alpha_html_text
+        assert '<th scope="col" class="boundary-week">第 5 週（11/29～12/5）</th>' in alpha_html_text
 
-        # Release gate so real Chromium PDF finishes rendering
-        gate_release.set()
-
-        deadline = time.monotonic() + 25.0
-        while time.monotonic() < deadline:
-            r_pdf = client.get(f"/api/reports/{alpha_report_id}/pdf")
-            if r_pdf.status_code == 200:
-                break
-            time.sleep(0.1)
-
-        assert r_pdf.status_code == 200
-        assert r_pdf.headers["content-type"].startswith("application/pdf")
-        assert f"schedule-2026-11-{run_alpha['runId'][:8]}.pdf" in r_pdf.headers["content-disposition"]
-        alpha_pdf_bytes = r_pdf.content
-        assert alpha_pdf_bytes.startswith(b"%PDF-")
-
-        # Verify Alpha PDF matches Alpha HTML (林甲舊版, Alpha resultId) and NOT Beta (林乙新版)!
-        alpha_pdf_text = _extract_pdf_text_and_unicode(alpha_pdf_bytes)
-        assert "林甲舊版" in alpha_pdf_text
-        assert "林乙新版" not in alpha_pdf_text
-        assert run_alpha["resultId"][:8] in alpha_pdf_text
-        assert "11/29" in alpha_pdf_text and "12/5" in alpha_pdf_text
-        assert _pdf_contains_rgb(alpha_pdf_bytes, "#f1f3f5")
+        # /pdf endpoint always returns 410 SERVER_PDF_REMOVED
+        r_pdf_gone = client.get(f"/api/reports/{alpha_report_id}/pdf")
+        assert r_pdf_gone.status_code == 410
+        assert r_pdf_gone.json()["error"]["code"] == "SERVER_PDF_REMOVED"
 
         # Verify persisted report still points to the Alpha result and no new runs were created.
         persisted = repo.get_report(scope, alpha_report_id)
@@ -892,7 +712,6 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         assert persisted["runId"] == run_alpha["runId"]
         assert persisted["templateVersion"] == "report-3"
         assert persisted["htmlState"] == "READY"
-        assert persisted["pdfState"] == "READY"
         assert repo.list_runs(scope, "2026-11")["total"] == runs_before_retry
 
         # 6. Cross-workspace isolation: report from another workspace is 404 in LOCAL workspace
@@ -916,7 +735,6 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
             html_state="READY",
         )
         assert client.get(f"/api/reports/{other_rep['reportId']}").status_code == 404
-        assert client.get(f"/api/reports/{other_rep['reportId']}/pdf").status_code == 404
         assert client.post(f"/api/reports/{other_rep['reportId']}/retry").status_code == 404
 
 
@@ -933,61 +751,68 @@ def test_task_1_2_startup_recovery_resets_stale_building_reports(tmp_path):
         scope,
         result_id=run["resultId"],
         data={"month": "2026-11"},
-        html="<html><body>frozen</body></html>",
-        html_state="READY",
-        pdf_state="BUILDING",
+        html=None,
+        html_state="BUILDING",
+        pdf_state="PENDING",
     )
-    assert rep["pdfState"] == "BUILDING"
+    assert rep["htmlState"] == "BUILDING"
 
     svc = ReportService(repo)
     recovered = svc.start()
     try:
-        assert rep["reportId"] in recovered["resetPdfReportIds"]
+        assert rep["reportId"] in recovered["resetHtmlReportIds"]
         after = repo.get_report(scope, rep["reportId"])
         assert after is not None
-        assert after["htmlState"] == "READY"
+        assert after["htmlState"] == "PENDING"
         assert after["pdfState"] == "PENDING"
     finally:
         svc.stop()
 
 
 # ---------------------------------------------------------------------------
-# Task 1.3 (Backend): Real headless Chrome PDF verification — CJK glyphs,
-#           multi-page pagination, pastel source tints, red role color, numbers,
-#           and D-API-01 zero-ortools / zero-sqlite3 / zero-fastapi boundaries
+# Task 1.3 (Backend): Print-ready HTML verification — CJK system font stack,
+#           @media print A4 landscape & .no-print, pastel tints, red role color,
+#           CSP SHA-256 hash script, and D-API-01 zero-ortools/playwright boundaries
 # ---------------------------------------------------------------------------
 
 
-def test_task_1_3_real_pdf_cjk_pagination_colors_and_values():
-    from scheduling.reporting import build_report_data, render_html_to_pdf, render_report_html
+def test_task_1_3_print_ready_html_cjk_pagination_colors_and_csp():
+    from scheduling.reporting import REPORT_HTML_CSP, build_report_data, render_report_html
 
     run = _make_152_8_168_synthetic_run()
-    # Replace XSS string with clean CJK name for exact PDF glyph check
     run["inputSnapshot"]["configuration"]["staff"][0]["name"] = "林甲測試"
     data = build_report_data(run)
     html = render_report_html(data)
-    pdf_bytes = render_html_to_pdf(html)
 
-    assert pdf_bytes.startswith(b"%PDF-")
-    assert len(pdf_bytes) > 5_000
-
-    # Schedule table + break-before:page statistics section -> multi-page PDF (>= 2 pages)
-    page_count = _extract_pdf_page_count(pdf_bytes)
-    assert page_count >= 2, f"Expected multi-page PDF, got {page_count} pages"
-
-    # Traditional Chinese text and key numerical metrics decoded from ToUnicode CMaps
-    decoded = _extract_pdf_text_and_unicode(pdf_bytes)
-    for expected_snippet in ("2026-11", "月班表", "林甲測試", "陳乙", "152", "160", "168", "90.5%", "週六最終分配"):
-        assert expected_snippet in decoded, f"Missing {expected_snippet!r} in decoded PDF text: {decoded[:500]!r}"
-
-    # Verify pastel source background colors (#cfe2f3 personal, #d9ead3 backfill) and red role text (#cc0000)
-    assert _pdf_contains_rgb(pdf_bytes, "#cfe2f3"), "PDF missing personal-request pastel blue (#cfe2f3)"
-    assert _pdf_contains_rgb(pdf_bytes, "#d9ead3"), "PDF missing backfill pastel green (#d9ead3)"
-    assert _pdf_contains_rgb(pdf_bytes, "#cc0000"), "PDF missing explicit role red text (#cc0000)"
+    for expected_snippet in (
+        "2026-11",
+        "月班表",
+        "林甲測試",
+        "陳乙",
+        "152",
+        "160",
+        "168",
+        "90.5%",
+        "週六最終分配",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "Noto Sans TC",
+        "size: A4 landscape",
+        "print-color-adjust: exact",
+        ".no-print",
+        "break-before: page",
+        "列印／另存 PDF",
+        'id="print-report-btn"',
+        REPORT_HTML_CSP,
+        "#cfe2f3",
+        "#d9ead3",
+        "#cc0000",
+    ):
+        assert expected_snippet in html, f"Missing {expected_snippet!r} in rendered HTML"
 
 
 def test_task_1_3_d_api_01_reporting_module_boundaries():
-    """D-API-01: reporting.py has zero ortools/sqlite3/fastapi; report_service & api have zero ortools."""
+    """D-API-01: reporting.py has zero ortools/sqlite3/fastapi/playwright; report_service & api have zero ortools/playwright."""
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root / "src")}
 
@@ -995,7 +820,8 @@ def test_task_1_3_d_api_01_reporting_module_boundaries():
         "import sys; import scheduling.reporting; "
         "bad = [m for m in sys.modules if m == 'ortools' or m.startswith('ortools.') "
         "or m == 'sqlite3' or m.startswith('sqlite3.') "
-        "or m == 'fastapi' or m.startswith('fastapi.')]; "
+        "or m == 'fastapi' or m.startswith('fastapi.') "
+        "or m == 'playwright' or m.startswith('playwright.')]; "
         "assert not bad, f'Forbidden imports in reporting.py: {bad}'"
     )
     proc1 = subprocess.run([sys.executable, "-c", code_reporting], env=env, capture_output=True, text=True)
@@ -1003,15 +829,16 @@ def test_task_1_3_d_api_01_reporting_module_boundaries():
 
     code_service_api = (
         "import sys; import scheduling.report_service, scheduling.api; "
-        "bad = [m for m in sys.modules if m == 'ortools' or m.startswith('ortools.')]; "
-        "assert not bad, f'Forbidden ortools imports in report_service/api: {bad}'"
+        "bad = [m for m in sys.modules if m == 'ortools' or m.startswith('ortools.') "
+        "or m == 'playwright' or m.startswith('playwright.')]; "
+        "assert not bad, f'Forbidden ortools/playwright imports in report_service/api: {bad}'"
     )
     proc2 = subprocess.run([sys.executable, "-c", code_service_api], env=env, capture_output=True, text=True)
     assert proc2.returncode == 0, proc2.stderr
 
 
 def test_review_hardening_status_codes_html_failed_retry_and_security_headers(tmp_path):
-    from scheduling.reporting import build_report_data, render_html_to_pdf
+    from scheduling.reporting import REPORT_HTML_CSP, build_report_data
 
     db_path = tmp_path / "hardening_api.sqlite3"
     repo = Repository(db_path)
@@ -1032,7 +859,7 @@ def test_review_hardening_status_codes_html_failed_retry_and_security_headers(tm
     )
     rid = rep["reportId"]
 
-    app = create_app(db_path, start_executor=False, pdf_renderer=render_html_to_pdf)
+    app = create_app(db_path, start_executor=False)
     with TestClient(app) as client:
         # Unsupported templateVersion -> 422
         r_bad_tpl = client.post(f"/api/runs/{run['runId']}/report", json={"templateVersion": "report-99"})
@@ -1043,39 +870,31 @@ def test_review_hardening_status_codes_html_failed_retry_and_security_headers(tm
         assert r_existing_failed.status_code == 409
         assert r_existing_failed.json()["error"]["code"] == "REPORT_NOT_READY"
 
-        # Retrying ONLY pdf while htmlState == FAILED -> 409 (cannot build PDF without HTML)
+        # Retrying deprecated pdf artifact -> 422 validation error
         r_pdf_only = client.post(f"/api/reports/{rid}/retry", json={"artifacts": ["pdf"]})
-        assert r_pdf_only.status_code == 409
-        assert r_pdf_only.json()["error"]["code"] == "REPORT_NOT_READY"
+        assert r_pdf_only.status_code == 422
 
-        # Retrying html + pdf -> rebuilds HTML from frozen data synchronously & schedules PDF -> 202
-        r_both = client.post(f"/api/reports/{rid}/retry", json={"artifacts": ["html", "pdf"]})
-        assert r_both.status_code in (200, 202)
-        assert r_both.json()["data"]["htmlState"] == "READY"
+        # Retrying html -> rebuilds HTML from frozen data synchronously -> 200 READY
+        r_html_retry = client.post(f"/api/reports/{rid}/retry", json={"artifacts": ["html"]})
+        assert r_html_retry.status_code == 200
+        assert r_html_retry.json()["data"]["htmlState"] == "READY"
 
-        # Verify CSP + nosniff + Cache-Control headers on HTML and PDF
+        # Verify CSP + nosniff + Cache-Control headers on HTML and 410 on /pdf
         r_html = client.get(f"/api/reports/{rid}")
         assert r_html.status_code == 200
         assert r_html.headers.get("x-content-type-options") == "nosniff"
-        assert "default-src 'none'" in r_html.headers.get("content-security-policy", "")
+        assert r_html.headers.get("content-security-policy") == REPORT_HTML_CSP
         assert r_html.headers.get("cache-control") == "no-store"
 
-        deadline = time.monotonic() + 20.0
-        while time.monotonic() < deadline:
-            r_pdf = client.get(f"/api/reports/{rid}/pdf")
-            if r_pdf.status_code == 200:
-                break
-            time.sleep(0.1)
-        assert r_pdf.status_code == 200
-        assert r_pdf.headers.get("x-content-type-options") == "nosniff"
-        assert r_pdf.content.startswith(b"%PDF-")
+        r_pdf = client.get(f"/api/reports/{rid}/pdf")
+        assert r_pdf.status_code == 410
+        assert r_pdf.json()["error"]["code"] == "SERVER_PDF_REMOVED"
 
 
-def test_review_hardening_concurrent_pdf_shutdown_rollback_and_css_safety(tmp_path):
-    from scheduling.report_service import ReportService
+def test_review_hardening_zero_capacity_and_css_safety():
     from scheduling.reporting import build_report_data, render_report_html
 
-    # 1. Zero-capacity staff, default-black primary role token (no inline color), and CSS injection safety
+    # Zero-capacity staff, default-black primary role token (no inline color), and CSS injection safety
     syn = _make_152_8_168_synthetic_run()
     syn["finalSnapshot"]["staffSummaries"][1]["capacityMinutes"] = 0
     syn["finalSnapshot"]["staffSummaries"][1]["normalRatio"] = None
@@ -1091,43 +910,6 @@ def test_review_hardening_concurrent_pdf_shutdown_rollback_and_css_safety(tmp_pa
     # Primary role 骨科 token A has NO inline color style; explicit role 小兒 token C has #cc0000
     assert "<span>A</span>" in html
     assert '<span style="color: #cc0000">C</span>' in html
-
-    # 2. Concurrent real Chrome PDF rendering under max_workers=2 (--user-data-dir isolation)
-    db_path = tmp_path / "concurrent_pdf.sqlite3"
-    repo = Repository(db_path)
-    scope = repo.workspace()
-    cfg1 = _make_schedule_month_config(month="2026-11", staff1_name="併發甲")
-    saved1, run1 = _publish_solved_run(repo, scope, cfg1, seed=81)
-    cfg2 = _make_schedule_month_config(month="2026-11", staff1_name="併發乙")
-    for s_new, s_old in zip(cfg2["staff"], saved1["configuration"]["staff"], strict=True):
-        s_new["employeeNumber"] = s_old["employeeNumber"]
-    _, run2 = _publish_solved_run(repo, scope, cfg2, base_id=saved1["configurationId"], seed=82)
-
-    svc = ReportService(repo, max_workers=2)
-    svc.start()
-    try:
-        rep1 = svc.ensure_report_for_run(scope, run1["runId"], background_pdf=True)
-        rep2 = svc.ensure_report_for_run(scope, run2["runId"], background_pdf=True)
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            r1 = repo.get_report(scope, rep1["reportId"], include_pdf=True)
-            r2 = repo.get_report(scope, rep2["reportId"], include_pdf=True)
-            if r1 and r2 and r1["pdfState"] == "READY" and r2["pdfState"] == "READY":
-                break
-            time.sleep(0.1)
-        assert r1 is not None and r1["pdfState"] == "READY" and r1["pdfBytes"].startswith(b"%PDF-")
-        assert r2 is not None and r2["pdfState"] == "READY" and r2["pdfBytes"].startswith(b"%PDF-")
-    finally:
-        svc.stop()
-
-    # 3. After stop(), triggering background PDF does NOT orphan report in BUILDING
-    cfg3 = _make_schedule_month_config(month="2026-12", staff1_name="關機保護")
-    for s_new, s_old in zip(cfg3["staff"], saved1["configuration"]["staff"], strict=True):
-        s_new["employeeNumber"] = s_old["employeeNumber"]
-    _, run3 = _publish_solved_run(repo, scope, cfg3, seed=83)
-    rep3 = svc.ensure_report_for_run(scope, run3["runId"], background_pdf=True)
-    assert rep3["htmlState"] == "READY"
-    assert rep3["pdfState"] == "PENDING"
 
 
 def test_review_hardening_post_publish_hook_failure_preserves_schedule(tmp_path):

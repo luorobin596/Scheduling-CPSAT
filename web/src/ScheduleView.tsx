@@ -207,12 +207,11 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
   );
   const totalPages = Math.max(1, Math.ceil(totalVersions / PAGE_SIZE));
 
-  // Detect whether the selected version has a missing report or a post-restart resumable PENDING artifact
+  // Detect whether the selected version has a missing report or a post-restart resumable PENDING HTML artifact
   const hasResumablePendingReport = Boolean(
     activeDetail?.hasFinalSolution &&
       activeDetail.report &&
-      (activeDetail.report.htmlState === "PENDING" ||
-        (activeDetail.report.htmlState === "READY" && activeDetail.report.pdfState === "PENDING")),
+      activeDetail.report.htmlState === "PENDING",
   );
 
   // Auto-ensure or auto-resume report once for a published version with missing or post-restart PENDING artifacts
@@ -269,8 +268,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
   const reportInProgress = Boolean(
     activeDetail?.hasFinalSolution &&
       activeDetail.report &&
-      (activeDetail.report.htmlState === "BUILDING" ||
-        (activeDetail.report.htmlState === "READY" && activeDetail.report.pdfState === "BUILDING")),
+      activeDetail.report.htmlState === "BUILDING",
   );
 
   useEffect(() => {
@@ -307,11 +305,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
             }
             const nextReport = body.data.report;
             setRunDetail(prev => (prev && prev.runId === targetRunId ? {...prev, report: nextReport} : prev));
-            const stillRunning = Boolean(
-              nextReport &&
-                (nextReport.htmlState === "BUILDING" ||
-                  (nextReport.htmlState === "READY" && nextReport.pdfState === "BUILDING")),
-            );
+            const stillRunning = Boolean(nextReport && nextReport.htmlState === "BUILDING");
             if (stillRunning) {
               scheduleNext();
             }
@@ -612,16 +606,13 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
             </div>
           </div>
 
-          <section className="report-panel" aria-label="本版報告與下載">
-            <h3>本版報告與下載</h3>
+          <section className="report-panel" aria-label="本版報告與列印">
+            <h3>本版報告與列印</h3>
             {activeDetail.report ? (
               <>
                 <p className="schedule-meta">
                   對應結果：<code>{activeDetail.report.resultId.slice(0, 8)}</code> · 範本版本：
                   <code>{activeDetail.report.templateVersion}</code>
-                  {activeDetail.report.pdfState === "READY" && activeDetail.report.pdfSize
-                    ? ` · PDF 大小約 ${Math.max(1, Math.round(activeDetail.report.pdfSize / 1024))} KB`
-                    : ""}
                 </p>
                 <div className="report-status-row" role="status">
                   <span>
@@ -630,50 +621,36 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
                       {artifactStateLabel(activeDetail.report.htmlState)}
                     </span>
                   </span>
-                  <span>
-                    PDF 報告：{" "}
-                    <span className={`report-badge report-badge-${activeDetail.report.pdfState}`}>
-                      {artifactStateLabel(activeDetail.report.pdfState)}
-                    </span>
-                  </span>
                 </div>
-                {(activeDetail.report.htmlState === "FAILED" || activeDetail.report.pdfState === "FAILED") && (
+                {activeDetail.report.htmlState === "FAILED" && (
                   <div role="alert" className="error-summary">
-                    <strong>本版報告部分產物失敗</strong>：
-                    {[
-                      activeDetail.report.error?.html?.message
-                        ? `網頁報告（${activeDetail.report.error.html.message}）`
-                        : activeDetail.report.htmlState === "FAILED"
-                          ? "網頁報告產生失敗"
-                          : "",
-                      activeDetail.report.error?.pdf?.message
-                        ? `PDF（${activeDetail.report.error.pdf.message}）`
-                        : activeDetail.report.pdfState === "FAILED"
-                          ? "PDF 產生失敗"
-                          : "",
-                    ]
-                      .filter(Boolean)
-                      .join("；")}
+                    <strong>本版網頁報告產生失敗</strong>：
+                    {activeDetail.report.error?.html?.message ?? "網頁報告產生失敗"}
                     。可從本版凍結快照直接重試，不會重新排班。
                   </div>
                 )}
                 <div className="action-bar">
                   {activeDetail.report.htmlState === "READY" && (
-                    <a
-                      className="btn-link"
-                      href={activeDetail.report.htmlUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      開啟本版網頁報告
-                    </a>
+                    <>
+                      <a
+                        className="btn-link"
+                        href={activeDetail.report.htmlUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        開啟本版網頁報告
+                      </a>
+                      <a
+                        className="btn-link"
+                        href={activeDetail.report.printUrl ?? `${activeDetail.report.htmlUrl}?print=1`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        列印／另存 PDF
+                      </a>
+                    </>
                   )}
-                  {activeDetail.report.pdfState === "READY" && (
-                    <a className="btn-link" href={activeDetail.report.pdfUrl} download>
-                      下載本版 PDF
-                    </a>
-                  )}
-                  {(activeDetail.report.htmlState === "FAILED" || activeDetail.report.pdfState === "FAILED") && (
+                  {activeDetail.report.htmlState === "FAILED" && (
                     <button type="button" onClick={handleRetryReport} disabled={reportBusy}>
                       {reportBusy ? "正在重試本版報告…" : "重試產生本版報告"}
                     </button>

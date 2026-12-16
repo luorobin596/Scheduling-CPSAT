@@ -39,7 +39,7 @@ function mergeDeliveries(existing: DeliveryItem[], incoming: DeliveryItem[]): De
  */
 export function ReportDeliveryPanel({report, formatCreatedAt}: Props) {
   const reportId = report.reportId;
-  const isReportReady = report.htmlState === "READY" && report.pdfState === "READY";
+  const isReportReady = report.htmlState === "READY";
 
   const [deliveries, setDeliveries] = useState<DeliveryItem[]>([]);
   const [deliveriesLoading, setDeliveriesLoading] = useState(false);
@@ -213,7 +213,7 @@ export function ReportDeliveryPanel({report, formatCreatedAt}: Props) {
     <>
       {isReportReady && (
         <section className="delivery-box" aria-label="寄送本版報告">
-          <h4>寄送本版報告（表格式內文＋同版 PDF 附件）</h4>
+          <h4>寄送表格式班表郵件（同版凍結報告）</h4>
           <form className="action-bar" onSubmit={handleSendDelivery}>
             <label>
               收件人信箱{" "}
@@ -251,7 +251,7 @@ export function ReportDeliveryPanel({report, formatCreatedAt}: Props) {
         )}
         {!deliveriesLoading && deliveries.length === 0 && (
           <p className="schedule-meta">
-            此版本尚無寄送紀錄（單純檢視網頁報告或下載 PDF 不會建立寄送意圖）。
+            此版本尚無寄送紀錄（單純檢視網頁報告或列印／另存 PDF 不會建立寄送意圖）。
           </p>
         )}
         {deliveries.length > 0 && (
