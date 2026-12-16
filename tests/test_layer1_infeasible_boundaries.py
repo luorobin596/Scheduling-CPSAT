@@ -1,16 +1,12 @@
 """Layer 1 verification: infeasible boundary rejection and actionable diagnostics (CPF-REQ-031-L1).
 
-Prerequisites:
-  - 2026-12-02-add-actionable-infeasibility-diagnostics (CPF-REQ-030)
-
-Fixed weekly targets: 1 AC / 2 other late / 2 early (Mon-Fri).
-Outputs: openspec/changes/2026-12-02-verify-infeasible-boundary-diagnostics/layer1-report.json
+Covers 7 typical infeasible clinic configurations ensuring safe rejection and
+structured diagnostics within tight time bounds. Writes layer1-report.json only
+when STAFFING_REPORT_DIR is set.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 import time
 from typing import Any
 
@@ -19,32 +15,25 @@ import pytest
 
 from scheduling.backfill import solve_full_month
 from scheduling.contracts import Configuration
-from tests.test_backend_scenario_matrix import (
+from tests.staffing_matrix_helpers import (
     ROLE_ORTHO,
     ROLE_PEDS,
     SHIFT_A,
     SHIFT_B,
     SHIFT_C,
-    _add_peds_role_and_fixed,
-    _base_ortho_config,
+    add_peds_role_and_fixed as _add_peds_role_and_fixed,
+    base_ortho_config as _base_ortho_config,
+    write_json_report,
 )
 
-REPORT_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "openspec"
-    / "changes"
-    / "archive"
-    / "2026-12-02-verify-infeasible-boundary-diagnostics"
-    / "layer1-report.json"
-)
+pytestmark = pytest.mark.staffing_smoke
 
 
 @pytest.fixture(scope="module")
 def l1_records():
     records: list[dict[str, Any]] = []
     yield records
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json_report("layer1-report.json", records)
 
 
 def _record(

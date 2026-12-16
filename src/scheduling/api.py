@@ -606,6 +606,10 @@ def create_app(
     def schedules_page(run_id: str | None = None):
         return FileResponse(ROOT / "web/dist/index.html")
 
+    @app.get("/staffing-guide", include_in_schema=False)
+    def staffing_guide_page():
+        return FileResponse(ROOT / "web/dist/index.html")
+
     app.mount("/", StaticFiles(directory=ROOT / "web/dist", html=True, check_dir=False), name="web")
     return app
 
