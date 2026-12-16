@@ -6,11 +6,15 @@ import {AdvancedSettings} from "./AdvancedSettings";
 import {MonthlyRequests} from "./MonthlyRequests";
 import {ModeSettings} from "./ModeSettings";
 import {
+  extractCompleteFixedAssignments,
+  fixedToDraftRows,
   formatApiErrors,
   validateDraft,
+  validateFixedDraftRows,
   type ApiErrorDetail,
   type Configuration,
   type EffectivePolicy,
+  type FixedDraftRow,
   type FormattedError,
 } from "./configuration";
 import type {CreateRunAccepted, MissingConfirmationDetail} from "./runs";
@@ -57,6 +61,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
   const [reloadToken, setReloadToken] = useState(0);
   const [saved, setSaved] = useState<Saved | null>(null);
   const [draft, setDraft] = useState<Configuration | null>(null);
+  const [fixedRows, setFixedRows] = useState<FixedDraftRow[]>([]);
   const [status, setStatus] = useState("");
   const [statusInRequests, setStatusInRequests] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -72,7 +77,8 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
   const loadedMonthRef = useRef("");
   const errorSummaryRef = useRef<HTMLDivElement>(null);
   const missingDialogRef = useRef<HTMLDivElement>(null);
-  const dirty = draft !== saved?.configuration && draft !== null;
+  const fixedRowIssues = validateFixedDraftRows(fixedRows, draft ?? undefined);
+  const dirty = (draft !== saved?.configuration && draft !== null) || fixedRowIssues.length > 0;
   const usesLegacyDailyMinimums = saved?.configuration.coverage.dailyDistinctMinimums?.some(rule => rule.minimumCount > 0) ?? false;
 
   useEffect(() => {
@@ -89,6 +95,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
     if (switchingMonth) {
       setSaved(null);
       setDraft(null);
+      setFixedRows([]);
       setErrors([]);
       setConflictDetected(false);
       setPendingMissing(null);
@@ -111,6 +118,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
           loadedMonthRef.current = month;
           setSaved(body.data);
           setDraft(body.data.configuration);
+          setFixedRows(fixedToDraftRows(body.data.configuration.fixedAssignments));
           setErrors([]);
           setConflictDetected(false);
           setLoadFailed(false);
@@ -151,10 +159,23 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
     setDraft(next);
   }
 
+  function updateFixedRows(nextRows: FixedDraftRow[]) {
+    setFixedRows(nextRows);
+    if (!draft) return;
+    const nextFixed = extractCompleteFixedAssignments(nextRows);
+    const sameFixed = JSON.stringify(draft.fixedAssignments) === JSON.stringify(nextFixed);
+    if (!sameFixed) {
+      edit({...draft, fixedAssignments: nextFixed});
+    } else {
+      setErrors([]);
+      setRunError("");
+    }
+  }
+
   async function save(fromRequests = false) {
     if (!draft || !saved || busy || launching) return;
     setStatusInRequests(fromRequests);
-    const issues = validateDraft(draft);
+    const issues = [...validateDraft(draft), ...validateFixedDraftRows(fixedRows, draft)];
     if (issues.length) {
       setErrors(issues);
       setStatus(issues.map(i => i.message).join(" · "));
@@ -197,6 +218,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       }
       setSaved(result.data);
       setDraft(result.data.configuration);
+      setFixedRows(fixedToDraftRows(result.data.configuration.fixedAssignments));
       requestKey.current = "";
       runRequestKey.current = "";
       confirmedRunKey.current = "";
@@ -396,7 +418,12 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
           <fieldset aria-labelledby="settings-title" disabled={busy || launching}>
             <BusinessSettings key={formKey} config={draft} change={edit} />
             <RoleSettings config={draft} change={edit} />
-            <StaffSettings config={draft} change={edit} />
+            <StaffSettings
+              config={draft}
+              fixedRows={fixedRows}
+              change={edit}
+              onFixedRowsChange={updateFixedRows}
+            />
             <div id="section-requests" tabIndex={-1}>
               <MonthlyRequests key={formKey} config={draft} change={edit} onSave={() => void save(true)}
                 saveMessage={statusInRequests ? status : undefined} />
