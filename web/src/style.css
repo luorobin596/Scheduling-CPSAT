@@ -70,6 +70,19 @@ th,td {padding: .5rem; border: 1px solid #c5d2ca; text-align: center; vertical-a
 .staff-remove:hover {background: #fdecea;}
 .staff-edit-row {background: #f6f8f5;}
 .staff-editor {min-inline-size: 0; max-inline-size: calc(100vw - 4rem); border: 0; margin: 0; padding: .5rem;}
+.role-toolbar {display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-bottom: .35rem;}
+.role-color-field {display: inline-flex; align-items: center; gap: .4rem;}
+.role-color-swatch {display: inline-block; inline-size: .9rem; block-size: .9rem; border-radius: .2rem; border: 1px solid #94a3b8; flex-shrink: 0;}
+.fixed-empty-hint {margin: .25rem 0 .75rem; font-size: .92rem; color: #3f5a55;}
+.fixed-rows {list-style: none; padding: 0; margin: 0 0 .75rem; display: flex; flex-direction: column; gap: .55rem;}
+.fixed-row {background: white; border: 1px solid #c5d2ca; border-radius: .45rem; padding: .55rem .75rem;}
+.fixed-row-fields {display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .85rem;}
+.fixed-row-fields label {margin: .15rem 0;}
+.fixed-row-fields .staff-remove {margin-left: auto;}
+.fixed-row-error {display: block; margin-top: .35rem; font-size: .86rem; font-weight: 600;}
+.fixed-actions {margin-top: .4rem;}
+.fixed-add-button {background: white; color: #164b41; border: 1px dashed #245f51; font-weight: 600;}
+.fixed-add-button:hover {background: #e8f3ee;}
 .count-field input {width: 4rem;}
 .coverage-bulk {min-inline-size: 0;}
 .coverage-bulk p {margin: .25rem 0 .5rem;}

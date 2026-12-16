@@ -318,13 +318,14 @@ def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(p
         emp = page.get_by_role("group", name=name, exact=True)
         emp.get_by_label("骨科", exact=True).check()
 
-    # 4. Weekly fixed template for 正職甲
+    # 4. Weekly fixed template for 正職甲 (inline + row, allowSubstitution defaults to checked)
     fixed = page.get_by_role("group", name="每週固定班")
-    fixed.get_by_label("固定職務").select_option(label="骨科")
-    fixed.get_by_label("固定時段").select_option(label="週一 早")
-    fixed.get_by_label("固定人員").select_option(label="正職甲")
-    fixed.get_by_label("允許代班").check()
-    fixed.get_by_role("button", name="加入週模板").click()
+    fixed.get_by_role("button", name="新增固定班").click()
+    fixed_row = fixed.locator(".fixed-row").nth(0)
+    fixed_row.get_by_label("固定職務").select_option(label="骨科")
+    fixed_row.get_by_label("固定時段").select_option(label="週一 早")
+    fixed_row.get_by_label("固定人員").select_option(label="正職甲")
+    expect(fixed_row.get_by_label("允許代班")).to_be_checked()
 
     # 5. Monthly requests: 正職甲 explicitly submitted with no leave; 正職乙 left unsubmitted
     req_group = page.get_by_role("group", name="個人月排休")
