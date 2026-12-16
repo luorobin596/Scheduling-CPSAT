@@ -381,7 +381,7 @@ _EMAIL_HTML_TEMPLATE = """<!DOCTYPE html>
     </tbody>
   </table>
 
-  <h2 style="font-size:14px;color:#0f2942;border-bottom:2px solid #1e3a5f;padding-bottom:3px;margin:14px 0 6px;">三、未達軟目標缺口明細（正常快照，共 {{ weeklyTargets.softTargetGaps | length }} 筆）</h2>
+  <h2 style="font-size:14px;color:#0f2942;border-bottom:2px solid #1e3a5f;padding-bottom:3px;margin:14px 0 6px;">{% if templateVersion == 'report-3' %}三、軟目標偏差明細（未達軟目標／超標，正常快照，共 {{ weeklyTargets.softTargetGaps | length }} 筆）{% else %}三、未達軟目標缺口明細（正常快照，共 {{ weeklyTargets.softTargetGaps | length }} 筆）{% endif %}</h2>
   {% if weeklyTargets.softTargetGaps %}
   <table cellpadding="4" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:14px;font-size:12px;">
     <thead>
@@ -396,19 +396,20 @@ _EMAIL_HTML_TEMPLATE = """<!DOCTYPE html>
     </thead>
     <tbody>
       {% for gap in weeklyTargets.softTargetGaps %}
+      {% set diff = gap.actual - gap.target %}
       <tr>
         <td style="border:1px solid #cbd5e1;text-align:left;">{{ gap.staffLabel }}</td>
         <td style="border:1px solid #cbd5e1;text-align:center;">第 {{ gap.weekNumber }} 週</td>
         <td style="border:1px solid #cbd5e1;text-align:center;">{{ gap.metricLabel }}</td>
         <td style="border:1px solid #cbd5e1;text-align:center;">{{ gap.target }}</td>
         <td style="border:1px solid #cbd5e1;text-align:center;">{{ gap.actual }}</td>
-        <td style="border:1px solid #cbd5e1;text-align:center;color:#9b1c1c;font-weight:700;">-{{ gap.deficit }}</td>
+        <td style="border:1px solid #cbd5e1;text-align:center;color:#9b1c1c;font-weight:700;">{% if diff > 0 %}+{{ diff }}{% else %}{{ diff }}{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
   {% else %}
-  <p style="margin:4px 0 12px;color:#164b41;">所有正職員工於各完整週皆已達成調整後週班型軟目標，無缺口。</p>
+  <p style="margin:4px 0 12px;color:#164b41;">{% if templateVersion == 'report-3' %}所有正職員工於各完整週皆已精準達成調整後週班型軟目標，無缺口或超標。{% else %}所有正職員工於各完整週皆已達成調整後週班型軟目標，無缺口。{% endif %}</p>
   {% endif %}
 
   <h2 style="font-size:14px;color:#0f2942;border-bottom:2px solid #1e3a5f;padding-bottom:3px;margin:14px 0 6px;">四、待兼職補足剩餘名額（最終班口徑，共 {{ remainingShortfalls['items'] | length }} 筆）</h2>

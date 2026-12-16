@@ -16,8 +16,8 @@ from typing import Any, Literal
 
 from jinja2 import Environment, StrictUndefined
 
-ReportTemplateVersion = Literal["report-1", "report-2"]
-DEFAULT_REPORT_TEMPLATE_VERSION: ReportTemplateVersion = "report-2"
+ReportTemplateVersion = Literal["report-1", "report-2", "report-3"]
+DEFAULT_REPORT_TEMPLATE_VERSION: ReportTemplateVersion = "report-3"
 WEEKDAY_LABELS: tuple[str, ...] = ("日", "一", "二", "三", "四", "五", "六")
 DEFAULT_PASTEL_TINTS: dict[str, str] = {
     "personal": "#cfe2f3",
@@ -654,7 +654,7 @@ def build_report_data(
     raw_weeks = list(wt.get("weeks", ()))
     week_numbers = [int(w) + 1 if isinstance(w, int) else idx + 1 for idx, w in enumerate(raw_weeks)]
     week_columns = []
-    if template_version == "report-2":
+    if template_version in ("report-2", "report-3"):
         days_by_week: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
         for day in all_days:
             days_by_week[day["weekIndex"]].append(day)
@@ -674,6 +674,7 @@ def build_report_data(
 
     weekly_rows: list[dict[str, Any]] = []
     soft_target_gaps: list[dict[str, Any]] = []
+    include_over_target = template_version == "report-3"
 
     for sid in ordered_stat_ids:
         s_idx = staff_idx_by_id[sid]
@@ -688,39 +689,44 @@ def build_report_data(
             early_tgt = int((metrics.get("earlyTargets") or [[]])[w_idx][s_idx])
             wk_singles = int((metrics.get("weeklySingles") or [[]])[w_idx][s_idx])
 
-            weeks_list.append(
-                {
-                    "weekNumber": w_num,
-                    "lateActual": late_act,
-                    "lateTarget": late_tgt,
-                    "lateDeficit": max(0, late_tgt - late_act),
-                    "acActual": ac_act,
-                    "acTarget": ac_tgt,
-                    "acDeficit": max(0, ac_tgt - ac_act),
-                    "earlyActual": early_act,
-                    "earlyTarget": early_tgt,
-                    "earlyDeficit": max(0, early_tgt - early_act),
-                    "weeklySingles": wk_singles,
-                }
-            )
+            week_entry: dict[str, Any] = {
+                "weekNumber": w_num,
+                "lateActual": late_act,
+                "lateTarget": late_tgt,
+                "lateDeficit": max(0, late_tgt - late_act),
+                "acActual": ac_act,
+                "acTarget": ac_tgt,
+                "acDeficit": max(0, ac_tgt - ac_act),
+                "earlyActual": early_act,
+                "earlyTarget": early_tgt,
+                "earlyDeficit": max(0, early_tgt - early_act),
+                "weeklySingles": wk_singles,
+            }
+            if include_over_target:
+                week_entry["lateExcess"] = max(0, late_act - late_tgt)
+                week_entry["acExcess"] = max(0, ac_act - ac_tgt)
+                week_entry["earlyExcess"] = max(0, early_act - early_tgt)
+            weeks_list.append(week_entry)
             for key, key_label, act_val, tgt_val in (
                 ("late", "晚班", late_act, late_tgt),
                 ("ac", "AC 組合", ac_act, ac_tgt),
                 ("early", "早班", early_act, early_tgt),
             ):
-                if act_val < tgt_val:
-                    soft_target_gaps.append(
-                        {
-                            "staffId": sid,
-                            "staffLabel": label,
-                            "weekNumber": w_num,
-                            "metricKey": key,
-                            "metricLabel": key_label,
-                            "target": tgt_val,
-                            "actual": act_val,
-                            "deficit": tgt_val - act_val,
-                        }
-                    )
+                if (include_over_target and act_val != tgt_val) or (not include_over_target and act_val < tgt_val):
+                    gap_entry: dict[str, Any] = {
+                        "staffId": sid,
+                        "staffLabel": label,
+                        "weekNumber": w_num,
+                        "metricKey": key,
+                        "metricLabel": key_label,
+                        "target": tgt_val,
+                        "actual": act_val,
+                        "deficit": max(0, tgt_val - act_val),
+                    }
+                    if include_over_target:
+                        gap_entry["excess"] = max(0, act_val - tgt_val)
+                        gap_entry["delta"] = act_val - tgt_val
+                    soft_target_gaps.append(gap_entry)
 
         weekly_rows.append({"staffId": sid, "staffLabel": label, "weeks": weeks_list})
 
@@ -837,7 +843,7 @@ def build_report_data(
         "weeklyTargets": {
             "snapshotScope": "NORMAL",
             "weekNumbers": week_numbers,
-            **({"weekColumns": week_columns} if template_version == "report-2" else {}),
+            **({"weekColumns": week_columns} if template_version in ("report-2", "report-3") else {}),
             "rows": weekly_rows,
             "softTargetGaps": soft_target_gaps,
         },
@@ -1014,7 +1020,7 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
     .pt-cell {
       background: #f8fafc;
     }
-    {% if templateVersion == 'report-2' %}
+    {% if templateVersion in ('report-2', 'report-3') %}
     .boundary-week {
       background-color: #f1f3f5;
     }
@@ -1165,23 +1171,23 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
       </tbody>
     </table>
 
-    <h2>三、完整週班型目標與未達軟目標明細（正常快照口徑）</h2>
+    <h2>{% if templateVersion == 'report-3' %}三、完整週班型目標與軟目標偏差明細（正常快照口徑）{% else %}三、完整週班型目標與未達軟目標明細（正常快照口徑）{% endif %}</h2>
     {% if scheduleTable.virtualBoundaryDayCount > 0 %}
-    {% if templateVersion == 'report-2' %}
+    {% if templateVersion in ('report-2', 'report-3') %}
     <p class="scope-note">淺灰色欄位包含月外補齊日，共 {{ scheduleTable.virtualBoundaryDayCount }} 天。月外日期僅供週班型計算，當月實際出勤以月班表為準。</p>
     {% else %}
     <p class="scope-note">完整週計算包含 {{ scheduleTable.virtualBoundaryDayCount }} 天月外邊界補齊日（不列入當月出勤列）。</p>
     {% endif %}
     {% endif %}
     {% if weeklyTargets.rows %}
-    {% if templateVersion == 'report-2' %}
-    <p class="scope-note">晚班、AC、早班以「實際天數／目標天數」顯示，單為非自願單節次數。</p>
+    {% if templateVersion in ('report-2', 'report-3') %}
+    <p class="scope-note">晚班、AC、早班以「實際天數／目標天數」顯示，單為非自願單節次數{% if templateVersion == 'report-3' %}；紅字標示實際不等於目標（少排或超標）{% endif %}。</p>
     {% endif %}
     <table>
       <thead>
         <tr>
           <th>正職員工</th>
-          {% if templateVersion == 'report-2' %}
+          {% if templateVersion in ('report-2', 'report-3') %}
           {% for week in weeklyTargets.weekColumns %}
           <th scope="col"{% if week.includesBoundaryDays %} class="boundary-week"{% endif %}>第 {{ week.weekNumber }} 週（{{ week.dateRange }}）</th>
           {% endfor %}
@@ -1197,10 +1203,13 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
         <tr>
           <th scope="row" class="text-left">{{ row.staffLabel }}</th>
           {% for w in row.weeks %}
-          <td class="num{% if templateVersion == 'report-2' and weeklyTargets.weekColumns[loop.index0].includesBoundaryDays %} boundary-week{% endif %}">
-            晚 <span class="{% if w.lateDeficit > 0 %}gap-highlight{% endif %}">{{ w.lateActual }}/{{ w.lateTarget }}</span> ·
-            AC <span class="{% if w.acDeficit > 0 %}gap-highlight{% endif %}">{{ w.acActual }}/{{ w.acTarget }}</span> ·
-            早 <span class="{% if w.earlyDeficit > 0 %}gap-highlight{% endif %}">{{ w.earlyActual }}/{{ w.earlyTarget }}</span> ·
+          {% set late_hl = (w.lateActual != w.lateTarget) if templateVersion == 'report-3' else (w.lateDeficit > 0) %}
+          {% set ac_hl = (w.acActual != w.acTarget) if templateVersion == 'report-3' else (w.acDeficit > 0) %}
+          {% set early_hl = (w.earlyActual != w.earlyTarget) if templateVersion == 'report-3' else (w.earlyDeficit > 0) %}
+          <td class="num{% if templateVersion in ('report-2', 'report-3') and weeklyTargets.weekColumns[loop.index0].includesBoundaryDays %} boundary-week{% endif %}">
+            晚 <span class="{% if late_hl %}gap-highlight{% endif %}">{{ w.lateActual }}/{{ w.lateTarget }}</span> ·
+            AC <span class="{% if ac_hl %}gap-highlight{% endif %}">{{ w.acActual }}/{{ w.acTarget }}</span> ·
+            早 <span class="{% if early_hl %}gap-highlight{% endif %}">{{ w.earlyActual }}/{{ w.earlyTarget }}</span> ·
             單 {{ w.weeklySingles }}
           </td>
           {% endfor %}
@@ -1210,7 +1219,7 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
     </table>
     {% endif %}
 
-    <h3>未達軟目標缺口明細（共 {{ weeklyTargets.softTargetGaps | length }} 筆）</h3>
+    <h3>{% if templateVersion == 'report-3' %}軟目標偏差明細（未達軟目標／超標，共 {{ weeklyTargets.softTargetGaps | length }} 筆）{% else %}未達軟目標缺口明細（共 {{ weeklyTargets.softTargetGaps | length }} 筆）{% endif %}</h3>
     {% if weeklyTargets.softTargetGaps %}
     <table>
       <thead>
@@ -1225,19 +1234,20 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
       </thead>
       <tbody>
         {% for gap in weeklyTargets.softTargetGaps %}
+        {% set diff = gap.actual - gap.target %}
         <tr>
           <td class="text-left">{{ gap.staffLabel }}</td>
           <td>第 {{ gap.weekNumber }} 週</td>
           <td>{{ gap.metricLabel }}</td>
           <td class="num">{{ gap.target }}</td>
           <td class="num">{{ gap.actual }}</td>
-          <td class="num gap-highlight">-{{ gap.deficit }}</td>
+          <td class="num gap-highlight">{% if diff > 0 %}+{{ diff }}{% else %}{{ diff }}{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
     {% else %}
-    <p class="ok-banner">所有正職員工於各完整週皆已達成調整後週班型軟目標，無缺口。</p>
+    <p class="ok-banner">{% if templateVersion == 'report-3' %}所有正職員工於各完整週皆已精準達成調整後週班型軟目標，無缺口或超標。{% else %}所有正職員工於各完整週皆已達成調整後週班型軟目標，無缺口。{% endif %}</p>
     {% endif %}
 
     <h2>四、週六最終分配（最終班口徑）</h2>
