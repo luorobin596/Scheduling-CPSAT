@@ -54,25 +54,31 @@ def _terminate_process(proc: Any, *, term_timeout: float = 2.0, kill_timeout: fl
 
 
 class RunExecutor:
-    """Single-worker local background run coordinator."""
+    """Single-worker local background run coordinator supporting both persistent and ephemeral guest runs."""
 
     def __init__(
         self,
         repository: Repository,
         *,
+        ephemeral_store: Any = None,
         worker_target: Callable[[Mapping[str, Any], Any], None] | None = None,
         poll_interval: float = 0.05,
         on_run_published: Callable[[str, str], None] | None = None,
+        on_ephemeral_run_published: Callable[[str, str], None] | None = None,
     ) -> None:
         self.repository = repository
+        self.ephemeral_store = ephemeral_store
         self.worker_target = worker_target or _default_worker_entry
         self.poll_interval = poll_interval
         self.on_run_published = on_run_published
+        self.on_ephemeral_run_published = on_ephemeral_run_published
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active_lock = threading.Lock()
         self._active_process: Any = None
+        self._active_run_id: str | None = None
+        self._cancelled_run_ids: set[str] = set()
         self._started = False
         self.last_recovery: dict[str, Any] | None = None
 
@@ -92,6 +98,18 @@ class RunExecutor:
     def notify(self) -> None:
         """Wake dispatcher immediately when a new run is enqueued."""
         self._wake_event.set()
+
+    def cancel_runs(self, run_ids: set[str]) -> None:
+        """Best-effort termination of an active worker process belonging to cleared guest runs."""
+        if not run_ids:
+            return
+        proc = None
+        with self._active_lock:
+            self._cancelled_run_ids.update(run_ids)
+            if self._active_run_id in run_ids:
+                proc = self._active_process
+        if proc is not None and proc.is_alive():
+            _terminate_process(proc, term_timeout=0.5, kill_timeout=0.5)
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Gracefully stop dispatcher and terminate any active child solver process."""
@@ -114,24 +132,42 @@ class RunExecutor:
             _terminate_process(proc, term_timeout=0.5, kill_timeout=1.0)
         self._started = False
 
+    def _claim_next(self) -> tuple[Any, Callable[[str, str], None] | None, str, dict[str, Any]] | None:
+        claimed = self.repository.claim_next_queued_run()
+        if claimed is not None:
+            scope, run = claimed
+            return self.repository, self.on_run_published, scope, run
+        if self.ephemeral_store is not None:
+            guest_claimed = self.ephemeral_store.claim_next_queued_run()
+            if guest_claimed is not None:
+                scope, run = guest_claimed
+                return self.ephemeral_store, self.on_ephemeral_run_published, scope, run
+        return None
+
     def _dispatch_loop(self) -> None:
         while not self._stop_event.is_set():
+            claimed_store: Any = None
             claimed_scope: str | None = None
             claimed_run_id: str | None = None
             try:
                 self._wake_event.clear()
-                claimed = self.repository.claim_next_queued_run()
+                claimed = self._claim_next()
                 if claimed is None:
                     self._wake_event.wait(timeout=self.poll_interval)
                     continue
-                claimed_scope, run = claimed
+                claimed_store, publish_hook, claimed_scope, run = claimed
                 claimed_run_id = str(run["runId"])
-                self._execute_claimed_run(claimed_scope, run)
+                self._execute_claimed_run(claimed_store, publish_hook, claimed_scope, run)
             except Exception as exc:
                 logger.exception("Unhandled error in run executor dispatch loop")
-                if claimed_scope is not None and claimed_run_id is not None and not self._stop_event.is_set():
+                if (
+                    claimed_store is not None
+                    and claimed_scope is not None
+                    and claimed_run_id is not None
+                    and not self._stop_event.is_set()
+                ):
                     try:
-                        self.repository.transition_run_state(
+                        claimed_store.transition_run_state(
                             claimed_scope,
                             claimed_run_id,
                             expected_states=("RUNNING",),
@@ -148,7 +184,13 @@ class RunExecutor:
                         logger.debug("Best-effort transition to FAILED after dispatcher error failed", exc_info=True)
                 self._stop_event.wait(timeout=self.poll_interval)
 
-    def _execute_claimed_run(self, scope: str, run: Mapping[str, Any]) -> None:
+    def _execute_claimed_run(
+        self,
+        store: Any,
+        publish_hook: Callable[[str, str], None] | None,
+        scope: str,
+        run: Mapping[str, Any],
+    ) -> None:
         run_id = str(run["runId"])
         input_snapshot = run["inputSnapshot"]
         payload = {
@@ -173,7 +215,11 @@ class RunExecutor:
             if etype == "progress":
                 progress_update = dict(event.get("progress") or {})
                 progress_update.setdefault("elapsedMs", int((monotonic() - started) * 1000))
-                self.repository.update_run_progress(scope, run_id, progress=progress_update)
+                try:
+                    store.update_run_progress(scope, run_id, progress=progress_update)
+                except (NotFound, Conflict):
+                    terminal_recorded = True
+                    return True
                 return False
 
             if etype == "normal_checkpoint":
@@ -186,7 +232,7 @@ class RunExecutor:
                     progress_update.setdefault("elapsedMs", int((monotonic() - started) * 1000))
                     if solver_info is not None:
                         progress_update["solverInfo"] = solver_info
-                    self.repository.save_normal_checkpoint(
+                    store.save_normal_checkpoint(
                         scope,
                         run_id,
                         month_input,
@@ -199,14 +245,14 @@ class RunExecutor:
                     if exc.code in _BENIGN_STATE_CONFLICTS:
                         terminal_recorded = True
                         return True
-                    self._record_validation_failure(scope, run_id, started, exc)
+                    self._record_validation_failure(store, scope, run_id, started, exc)
                     terminal_recorded = True
                     return True
                 except NotFound:
                     terminal_recorded = True
                     return True
                 except (SnapshotValidationError, KeyError, ValueError, TypeError) as exc:
-                    self._record_validation_failure(scope, run_id, started, exc)
+                    self._record_validation_failure(store, scope, run_id, started, exc)
                     terminal_recorded = True
                     return True
 
@@ -218,7 +264,7 @@ class RunExecutor:
                     verifying_progress["phase"] = "VERIFYING"
                     verifying_progress["objectiveStage"] = "VERIFYING"
                     verifying_progress.setdefault("elapsedMs", int((monotonic() - started) * 1000))
-                    self.repository.update_run_progress(scope, run_id, progress=verifying_progress)
+                    store.update_run_progress(scope, run_id, progress=verifying_progress)
 
                     normal_payload = event["normalPayload"]
                     final_payload = event["finalPayload"]
@@ -235,7 +281,7 @@ class RunExecutor:
                     done_progress["elapsedMs"] = int((monotonic() - started) * 1000)
                     if solver_info is not None:
                         done_progress["solverInfo"] = solver_info
-                    self.repository.publish_final_result(
+                    store.publish_final_result(
                         scope,
                         run_id,
                         month_input,
@@ -244,9 +290,9 @@ class RunExecutor:
                         solver_info=solver_info,
                         progress=done_progress,
                     )
-                    if self.on_run_published is not None:
+                    if publish_hook is not None:
                         try:
-                            self.on_run_published(scope, run_id)
+                            publish_hook(scope, run_id)
                         except Exception:
                             logger.warning(
                                 "Post-publish report hook failed for run %s; published schedule unaffected",
@@ -259,14 +305,14 @@ class RunExecutor:
                     if exc.code in _BENIGN_STATE_CONFLICTS:
                         terminal_recorded = True
                         return True
-                    self._record_validation_failure(scope, run_id, started, exc)
+                    self._record_validation_failure(store, scope, run_id, started, exc)
                     terminal_recorded = True
                     return True
                 except NotFound:
                     terminal_recorded = True
                     return True
                 except (SnapshotValidationError, KeyError, ValueError, TypeError) as exc:
-                    self._record_validation_failure(scope, run_id, started, exc)
+                    self._record_validation_failure(store, scope, run_id, started, exc)
                     terminal_recorded = True
                     return True
 
@@ -281,7 +327,7 @@ class RunExecutor:
                     progress_update["diagnostics"] = list(event["diagnostics"])
                 err_obj = event.get("error")
                 try:
-                    self.repository.transition_run_state(
+                    store.transition_run_state(
                         scope,
                         run_id,
                         expected_states=("RUNNING",),
@@ -292,11 +338,11 @@ class RunExecutor:
                     )
                 except Conflict as exc:
                     if exc.code not in _BENIGN_STATE_CONFLICTS:
-                        self._record_validation_failure(scope, run_id, started, exc)
+                        self._record_validation_failure(store, scope, run_id, started, exc)
                 except NotFound:
                     pass
                 except (ValueError, TypeError) as exc:
-                    self._record_validation_failure(scope, run_id, started, exc)
+                    self._record_validation_failure(store, scope, run_id, started, exc)
                 terminal_recorded = True
                 return True
 
@@ -304,9 +350,11 @@ class RunExecutor:
 
         try:
             with self._active_lock:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or run_id in self._cancelled_run_ids:
+                    self._cancelled_run_ids.discard(run_id)
                     return
                 self._active_process = proc
+                self._active_run_id = run_id
             proc.start()
 
             while not self._stop_event.is_set():
@@ -342,10 +390,14 @@ class RunExecutor:
             if proc.is_alive():
                 _terminate_process(proc, term_timeout=1.0, kill_timeout=1.0)
 
-            if not terminal_recorded:
+            with self._active_lock:
+                was_cancelled = run_id in self._cancelled_run_ids
+                self._cancelled_run_ids.discard(run_id)
+
+            if not terminal_recorded and not was_cancelled:
                 exit_code = proc.exitcode
                 try:
-                    self.repository.transition_run_state(
+                    store.transition_run_state(
                         scope,
                         run_id,
                         expected_states=("RUNNING",),
@@ -367,20 +419,23 @@ class RunExecutor:
         finally:
             with self._active_lock:
                 self._active_process = None
+                self._active_run_id = None
             try:
                 event_queue.cancel_join_thread()
                 event_queue.close()
             except Exception:
                 pass
 
-    def _record_validation_failure(self, scope: str, run_id: str, started: float, exc: Exception) -> None:
+    def _record_validation_failure(
+        self, store: Any, scope: str, run_id: str, started: float, exc: Exception
+    ) -> None:
         details = (
             [{"message": err} for err in exc.errors]
             if isinstance(exc, SnapshotValidationError)
             else [{"message": str(exc)}]
         )
         try:
-            self.repository.transition_run_state(
+            store.transition_run_state(
                 scope,
                 run_id,
                 expected_states=("RUNNING",),

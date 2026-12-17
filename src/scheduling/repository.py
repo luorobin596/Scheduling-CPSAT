@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from .contracts import Configuration
+from .calendar import expand
+from .contracts import (
+    ClinicSettingsPayload,
+    Configuration,
+    MonthlyLeavePayload,
+    combine_configuration,
+)
 from .domain import FinalSnapshot, NormalSnapshot
 from .policy import POLICY_VERSION, effective_policy
 from .report_store import (
@@ -35,6 +41,7 @@ MIGRATIONS = (
     (1, Path(__file__).with_name("schema.sql")),
     (2, Path(__file__).with_name("schema_v2.sql")),
     (3, Path(__file__).with_name("schema_v3.sql")),
+    (4, Path(__file__).with_name("schema_v4.sql")),
 )
 _ACTIVE_RUN_STATES = ("QUEUED", "RUNNING")
 _TERMINAL_RUN_STATES = frozenset({"COMPLETED", "FAILED", "INTERRUPTED"})
@@ -165,6 +172,10 @@ class Repository(ReportDeliveryMixin):
             for version, script in MIGRATIONS:
                 if version not in applied:
                     db.executescript(script.read_text(encoding="utf-8"))
+                    db.execute("PRAGMA foreign_keys=ON")
+                    fk_issues = db.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk_issues:
+                        raise RuntimeError(f"Foreign key check failed after migration v{version}: {fk_issues!r}")
             db.execute(
                 "INSERT OR IGNORE INTO workspaces VALUES (?,?,?)",
                 (LOCAL_WORKSPACE, "LOCAL", datetime.now(UTC).isoformat()),
@@ -279,6 +290,287 @@ class Repository(ReportDeliveryMixin):
                 db.execute("INSERT INTO staff_registry VALUES (?,?,?,?)", (staff_id, scope, next_number, now))
                 person["employeeNumber"] = next_number
                 next_number += 1
+
+    # ------------------------------------------------------------------
+    # Split persistent storage (clinic_settings + monthly_leaves, API-REQ-014)
+    # ------------------------------------------------------------------
+
+    def get_clinic_settings(self, scope: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT schema_version, policy_version, content_json, content_hash, updated_at
+                FROM clinic_settings WHERE workspace_id=?""",
+                (scope,),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["content_json"])
+        return {
+            "exists": True,
+            "schemaVersion": row["schema_version"],
+            "policyVersion": row["policy_version"],
+            "clinicSettings": payload["clinicSettings"],
+            "effectivePolicy": payload["effectivePolicy"],
+            "contentHash": row["content_hash"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def upsert_clinic_settings(self, scope: str, model: ClinicSettingsPayload) -> dict[str, Any]:
+        clinic_data = model.model_dump(mode="json", by_alias=True)
+        now = datetime.now(UTC).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ws = db.execute("SELECT id FROM workspaces WHERE id=?", (scope,)).fetchone()
+            if ws is None:
+                raise NotFound("WORKSPACE_NOT_FOUND")
+            self.allocate_staff(db, scope, clinic_data["staff"], now)
+            policy = effective_policy(clinic_data)
+            snapshot = {"clinicSettings": clinic_data, "effectivePolicy": policy}
+            content_json = encoded(snapshot)
+            content_hash = digest(snapshot)
+            db.execute(
+                """INSERT INTO clinic_settings(
+                    workspace_id, schema_version, policy_version, content_json, content_hash, updated_at
+                ) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(workspace_id) DO UPDATE SET
+                    schema_version=excluded.schema_version,
+                    policy_version=excluded.policy_version,
+                    content_json=excluded.content_json,
+                    content_hash=excluded.content_hash,
+                    updated_at=excluded.updated_at""",
+                (scope, 1, POLICY_VERSION, content_json, content_hash, now),
+            )
+            return {
+                "exists": True,
+                "schemaVersion": 1,
+                "policyVersion": POLICY_VERSION,
+                "clinicSettings": clinic_data,
+                "effectivePolicy": policy,
+                "contentHash": content_hash,
+                "updatedAt": now,
+            }
+
+    def get_monthly_leave(self, scope: str, month: str) -> dict[str, Any]:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT content_json, content_hash, updated_at
+                FROM monthly_leaves WHERE workspace_id=? AND month=?""",
+                (scope, month),
+            ).fetchone()
+        if row is None:
+            return {
+                "exists": False,
+                "month": month,
+                "closedDates": [],
+                "requests": [],
+                "contentHash": None,
+                "updatedAt": None,
+            }
+        content = json.loads(row["content_json"])
+        return {
+            "exists": True,
+            "month": month,
+            "closedDates": list(content.get("closedDates", ())),
+            "requests": list(content.get("requests", ())),
+            "contentHash": row["content_hash"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def upsert_monthly_leave(self, scope: str, model: MonthlyLeavePayload) -> dict[str, Any]:
+        leave_data = model.model_dump(mode="json", by_alias=True)
+        month = leave_data["month"]
+        now = datetime.now(UTC).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clinic_row = db.execute(
+                "SELECT content_json FROM clinic_settings WHERE workspace_id=?",
+                (scope,),
+            ).fetchone()
+            if clinic_row is None:
+                raise NotFound("CLINIC_SETTINGS_NOT_FOUND")
+            clinic_payload = json.loads(clinic_row["content_json"])["clinicSettings"]
+            combined = combine_configuration(clinic_payload, leave_data)
+            expand(combined)
+            stored = {
+                "closedDates": list(leave_data["closedDates"]),
+                "requests": list(leave_data["requests"]),
+            }
+            content_json = encoded(stored)
+            content_hash = digest(stored)
+            db.execute(
+                """INSERT INTO monthly_leaves(
+                    workspace_id, month, content_json, content_hash, updated_at
+                ) VALUES (?,?,?,?,?)
+                ON CONFLICT(workspace_id, month) DO UPDATE SET
+                    content_json=excluded.content_json,
+                    content_hash=excluded.content_hash,
+                    updated_at=excluded.updated_at""",
+                (scope, month, content_json, content_hash, now),
+            )
+            return {
+                "exists": True,
+                "month": month,
+                "closedDates": stored["closedDates"],
+                "requests": stored["requests"],
+                "contentHash": content_hash,
+                "updatedAt": now,
+            }
+
+    def create_run_from_split_storage(
+        self,
+        scope: str,
+        *,
+        month: str,
+        key: str,
+        seed: int = 0,
+        budget_ms: int = 60_000,
+        accept_missing_requests: bool = False,
+        confirmed_missing_staff_ids: Sequence[str | UUID] = (),
+    ) -> dict[str, Any]:
+        if not isinstance(key, str) or not key:
+            raise ValueError("Idempotency key must be a non-empty string")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("seed must be an integer")
+        if isinstance(budget_ms, bool) or not isinstance(budget_ms, int) or budget_ms <= 0:
+            raise ValueError("budget_ms must be a positive integer")
+        if not isinstance(accept_missing_requests, bool):
+            raise ValueError("accept_missing_requests must be a boolean")
+
+        confirmed_sorted = tuple(sorted({str(UUID(str(sid))) for sid in confirmed_missing_staff_ids}))
+        now = datetime.now(UTC).isoformat()
+
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clinic_row = db.execute(
+                "SELECT schema_version, policy_version, content_json, content_hash FROM clinic_settings WHERE workspace_id=?",
+                (scope,),
+            ).fetchone()
+            if clinic_row is None:
+                raise NotFound("CLINIC_SETTINGS_NOT_FOUND")
+            leave_row = db.execute(
+                "SELECT content_json, content_hash FROM monthly_leaves WHERE workspace_id=? AND month=?",
+                (scope, month),
+            ).fetchone()
+            clinic_content = json.loads(clinic_row["content_json"])
+            clinic_data = clinic_content["clinicSettings"]
+            policy = clinic_content["effectivePolicy"]
+            leave_content = (
+                json.loads(leave_row["content_json"])
+                if leave_row is not None
+                else {"closedDates": [], "requests": []}
+            )
+            leave_hash = leave_row["content_hash"] if leave_row is not None else None
+            request_hash = digest(
+                {
+                    "month": month,
+                    "clinicHash": clinic_row["content_hash"],
+                    "leaveHash": leave_hash,
+                    "seed": seed,
+                    "budgetMs": budget_ms,
+                    "acceptMissingRequests": accept_missing_requests,
+                    "confirmedMissingStaffIds": list(confirmed_sorted),
+                }
+            )
+            replay = db.execute(
+                """SELECT request_hash, response_json FROM idempotency_requests
+                WHERE workspace_id=? AND operation='run_create_split' AND request_key=?""",
+                (scope, key),
+            ).fetchone()
+            if replay:
+                if replay["request_hash"] != request_hash:
+                    raise Conflict("IDEMPOTENCY_CONFLICT")
+                receipt = json.loads(replay["response_json"])
+                run_row = db.execute(
+                    """SELECT id, configuration_id, month, mode, seed, budget_ms,
+                              input_json, input_hash, created_at
+                    FROM runs WHERE workspace_id=? AND id=?""",
+                    (scope, receipt["runId"]),
+                ).fetchone()
+                if run_row is None:
+                    raise NotFound("RUN_NOT_FOUND")
+                return _format_creation_receipt(run_row)
+
+            combined_model = combine_configuration(
+                clinic_data,
+                {
+                    "month": month,
+                    "closedDates": list(leave_content.get("closedDates", ())),
+                    "requests": list(leave_content.get("requests", ())),
+                },
+            )
+            expand(combined_model)
+            configuration = combined_model.model_dump(mode="json", by_alias=True)
+            mode = configuration["mode"]
+            if mode != "COMFORT":
+                raise ValueError("MODE_NOT_AVAILABLE")
+
+            actual_missing = missing_request_staff_ids(configuration)
+            if actual_missing:
+                if not accept_missing_requests or confirmed_sorted != actual_missing:
+                    raise Conflict(
+                        "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
+                        details={"month": month, "missingStaffIds": list(actual_missing)},
+                    )
+            elif confirmed_sorted:
+                raise Conflict(
+                    "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
+                    details={"month": month, "missingStaffIds": []},
+                )
+
+            input_snapshot = build_input_snapshot(
+                configuration_id=None,
+                configuration=configuration,
+                effective_policy=policy,
+                schema_version=clinic_row["schema_version"],
+                policy_version=clinic_row["policy_version"],
+                seed=seed,
+                budget_ms=budget_ms,
+                accept_missing_requests=accept_missing_requests,
+                confirmed_missing_staff_ids=confirmed_sorted,
+                missing_staff_ids=actual_missing,
+            )
+            input_json = encoded(input_snapshot)
+            input_hash = digest(input_snapshot)
+            progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
+            run_id = str(uuid4())
+
+            db.execute(
+                """INSERT INTO runs(
+                    id, workspace_id, configuration_id, month, mode,
+                    input_json, input_hash, seed, budget_ms,
+                    job_state, outcome, progress_json,
+                    created_at, started_at, finished_at, error_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    run_id,
+                    scope,
+                    None,
+                    month,
+                    mode,
+                    input_json,
+                    input_hash,
+                    seed,
+                    budget_ms,
+                    "QUEUED",
+                    None,
+                    encoded(progress),
+                    now,
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            db.execute(
+                "INSERT INTO idempotency_requests VALUES (?,'run_create_split',?,?,202,?,?)",
+                (scope, key, request_hash, encoded({"runId": run_id}), now),
+            )
+            run_row = db.execute(
+                """SELECT id, configuration_id, month, mode, seed, budget_ms,
+                          input_json, input_hash, created_at
+                FROM runs WHERE workspace_id=? AND id=?""",
+                (scope, run_id),
+            ).fetchone()
+            return _format_creation_receipt(run_row)
 
     # ------------------------------------------------------------------
     # Run & version persistence (T18 storage, API-REQ-003/004/011)

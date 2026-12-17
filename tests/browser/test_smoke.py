@@ -21,7 +21,7 @@ def test_settings_entry(page, live_url):
     expect(page_heading).to_be_visible()
     title_left = page_heading.bounding_box()["x"]
 
-    page.get_by_label("排班月份").fill("2027-01")
+    page.get_by_label("排班月份").fill("2028-06")
     business_heading = page.get_by_role("heading", name="營業設定")
     expect(business_heading).to_be_visible()
     section_navigation = page.get_by_role("navigation", name="設定段落")
@@ -33,7 +33,7 @@ def test_settings_entry(page, live_url):
     sidebar = section_navigation.bounding_box()
     first_link = section_navigation.get_by_role("link", name="營業設定").bounding_box()
     second_link = section_navigation.get_by_role("link", name="職務與需求").bounding_box()
-    settings_frame = page.get_by_role("group", name="排班設定", exact=True).bounding_box()
+    settings_frame = page.get_by_role("group", name="診所設定參數", exact=True).bounding_box()
     assert page_heading.bounding_box()["x"] == sidebar["x"] == title_left
     assert sidebar["y"] == settings_frame["y"] == first_link["y"]
     assert sidebar["x"] + sidebar["width"] < business_heading.bounding_box()["x"]
@@ -46,12 +46,12 @@ def test_settings_entry(page, live_url):
     assert 0 <= pinned_sidebar["y"] < sidebar["y"]
 
     section_navigation.get_by_role("link", name="排班模式").click()
-    expect(page).to_have_url(f"{live_url}/settings?month=2027-01#section-mode")
+    expect(page).to_have_url(f"{live_url}/settings?month=2028-06#section-mode")
     expect(page.locator("#section-mode")).to_be_in_viewport()
     assert section_navigation.bounding_box() == pinned_sidebar
 
     page.set_viewport_size({"width": 390, "height": 700})
-    page.goto(f"{live_url}/settings?month=2027-01")
+    page.goto(f"{live_url}/settings?month=2028-06")
     expect(section_navigation).to_be_visible()
     first_link = section_navigation.get_by_role("link", name="營業設定").bounding_box()
     second_link = section_navigation.get_by_role("link", name="職務與需求").bounding_box()

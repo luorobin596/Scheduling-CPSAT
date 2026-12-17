@@ -22,6 +22,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from tests.conftest import authenticated_client
 
 from scheduling.api import create_app
 from scheduling.contracts import Configuration
@@ -369,7 +370,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
 
         # ---- Phase A: Complete local happy path (artificial month 2026-11) ----
         app1 = create_app(db_path, start_executor=True, mail_sender=sender)
-        with TestClient(app1) as client:
+        with authenticated_client(app1) as client:
             cfg = _make_schedule_month_config(
                 month="2026-11",
                 staff1_name="人工驗收甲",
@@ -435,7 +436,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
 
         # ---- Phase B: Worker abnormal exit drill (RUNNING -> FAILED with normal checkpoint preserved & unpublished) ----
         app2 = create_app(db_path, worker_target=worker_checkpoint_then_crash, start_executor=True, mail_sender=sender)
-        with TestClient(app2) as client:
+        with authenticated_client(app2) as client:
             r_crash = client.post(
                 "/api/runs",
                 headers={"Idempotency-Key": "t11-run-crash"},
@@ -458,7 +459,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
         with monkeypatch.context() as mp:
             mp.setattr(report_service_mod, "render_report_html", failing_html_renderer)
             app3 = create_app(db_path, start_executor=True, mail_sender=sender)
-            with TestClient(app3) as client:
+            with authenticated_client(app3) as client:
                 r_run2 = client.post(
                     "/api/runs",
                     headers={"Idempotency-Key": "t11-run-report-fail"},
@@ -514,7 +515,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
 
         # ---- Phase D: Process restart recovery + HTML retry without new run + historical readback ----
         app4 = create_app(db_path, start_executor=True, mail_sender=sender)
-        with TestClient(app4) as client:
+        with authenticated_client(app4) as client:
             # 1. Zero auto-resends on restart!
             time.sleep(0.25)
             assert len(smtp.received) == received_before_restart
@@ -566,7 +567,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
         )
 
         app = create_app(db_path, start_executor=True, mail_sender=sender)
-        with TestClient(app) as client:
+        with authenticated_client(app) as client:
             # ==== Scenario 1: 2026-12 無特殊全院休診 (closedDates=[]) ====
             cfg_s1 = build_clinic_december_2026_config(closed_dates=[])
             saved_s1 = _save_via_api(client, cfg_s1, key="clinic-2026-12-s1-cfg")
@@ -731,7 +732,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
 
         # ==== Restart verification: BOTH 2026-12 versions remain immutable & traceable ====
         app_restarted = create_app(db_path, start_executor=False, mail_sender=sender)
-        with TestClient(app_restarted) as client:
+        with authenticated_client(app_restarted) as client:
             listed = client.get("/api/runs?month=2026-12&publishedOnly=true&pageSize=20").json()["data"]
             assert listed["total"] == 2
             by_run_id = {item["runId"]: item for item in listed["items"]}

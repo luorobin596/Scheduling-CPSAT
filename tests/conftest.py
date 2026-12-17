@@ -112,3 +112,57 @@ def artificial():
         "presentation": {"roleTextColors": {}, "sourceColors": {}},
     }
     return deepcopy(config)
+
+
+def bind_session_for_workspace(db_path, workspace_id: str | None = None, *, email: str = "test.admin@clinic.tw") -> str:
+    """Create a real SQLite auth_sessions row bound to the target workspace and return the raw cookie token."""
+    from datetime import UTC, datetime, timedelta
+    import secrets
+    from uuid import uuid4
+
+    from scheduling.auth import hash_session_token
+    from scheduling.repository import LOCAL_WORKSPACE, Repository
+
+    repo = Repository(db_path)
+    scope = workspace_id or LOCAL_WORKSPACE
+    now_dt = datetime.now(UTC)
+    now = now_dt.isoformat()
+    expires_at = (now_dt + timedelta(days=7)).isoformat()
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hash_session_token(raw_token)
+
+    with repo.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT id FROM users WHERE workspace_id=?", (scope,)).fetchone()
+        if existing is None:
+            user_id = str(uuid4())
+            db.execute(
+                """INSERT INTO users(id, google_sub, email, name, picture_url, workspace_id, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (user_id, f"test-sub-{scope}", email, "測試管理者", None, scope, now, now),
+            )
+        else:
+            user_id = existing["id"]
+        db.execute(
+            """INSERT INTO auth_sessions(id, token_hash, user_id, workspace_id, created_at, expires_at, revoked_at)
+            VALUES (?,?,?,?,?,?,NULL)""",
+            (str(uuid4()), token_hash, user_id, scope, now, expires_at),
+        )
+    return raw_token
+
+
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def authenticated_client(app, *, workspace_id: str | None = None):
+    """Yield a FastAPI TestClient authenticated via a real SQLite session cookie for the target workspace."""
+    from fastapi.testclient import TestClient
+    from scheduling.auth import SESSION_COOKIE_NAME
+
+    with TestClient(app) as client:
+        token = bind_session_for_workspace(app.state.repository.path, workspace_id=workspace_id)
+        client.cookies.set(SESSION_COOKIE_NAME, token)
+        yield client
+
+

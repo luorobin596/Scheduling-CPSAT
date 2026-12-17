@@ -302,7 +302,7 @@ _EMAIL_HTML_TEMPLATE = """<!DOCTYPE html>
   <div style="border:1px solid #cbd5e1;border-radius:6px;padding:10px 14px;background:#f8fafc;margin-bottom:14px;">
     <h1 style="margin:0 0 6px;font-size:18px;color:#0f2942;">{{ identity.month }} 月診所排班報告</h1>
     <p style="margin:0;font-size:12px;color:#334155;">
-      工作版本：<code>{{ identity.runId }}</code> ｜ 結果識別：<code>{{ identity.resultId }}</code> ｜ 設定版本：<code>{{ identity.configurationId }}</code> ｜ 報告範本：<code>{{ templateVersion }}</code><br>
+      工作版本：<code>{{ identity.runId }}</code> ｜ 結果識別：<code>{{ identity.resultId }}</code> ｜ 設定快照：<code>{{ identity.configurationId or (identity.inputHash[:12] if identity.inputHash else '-') }}</code> ｜ 報告範本：<code>{{ templateVersion }}</code><br>
       求解狀態：<strong>{{ identity.solverStatusLabel }}</strong>（已證明前綴 {{ identity.provenPrefix }} / {{ identity.totalObjectives }}）{% if identity.stopReason %} ｜ 停止原因：<code>{{ identity.stopReason }}</code>{% endif %}
     </p>
     <p style="margin:6px 0 0;font-size:12px;color:#1e3a5f;">

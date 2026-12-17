@@ -1,5 +1,6 @@
 import {useEffect, useState} from "react";
 import {createRoot} from "react-dom/client";
+import {AuthProvider, useAuth} from "./auth";
 import {Settings} from "./Settings";
 import {RunStatus} from "./RunStatus";
 import {ScheduleView} from "./ScheduleView";
@@ -21,8 +22,10 @@ function readLocation(): {pathname: string; search: string} {
   return {pathname: location.pathname, search: location.search};
 }
 
-function App() {
+function AppShell() {
   const [loc, setLoc] = useState(readLocation);
+  const {status, oauthConfigured, user, authEpoch, loginWithGoogle, logout} = useAuth();
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     const onPopState = () => setLoc(readLocation());
@@ -35,6 +38,17 @@ function App() {
     const parsed = new URL(to, location.origin);
     setLoc({pathname: parsed.pathname, search: parsed.search});
     window.scrollTo(0, 0);
+  }
+
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await logout();
+      navigate("/settings");
+    } finally {
+      setLoggingOut(false);
+    }
   }
 
   const {pathname, search} = loc;
@@ -80,20 +94,56 @@ function App() {
             建議人數
           </a>
         </nav>
-        <span>本機工作空間</span>
+        <div className="header-auth" aria-label="帳號登入狀態">
+          {status === "loading" ? (
+            <span className="auth-status-text">載入帳號狀態…</span>
+          ) : status === "authenticated" && user ? (
+            <>
+              <span className="auth-user-label" title={user.email}>
+                {user.name ? `${user.name}（${user.email}）` : user.email}
+              </span>
+              <button
+                type="button"
+                className="header-auth-btn"
+                disabled={loggingOut}
+                onClick={() => void handleLogout()}
+              >
+                {loggingOut ? "登出中…" : "登出"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="header-auth-btn"
+              disabled={!oauthConfigured}
+              title={oauthConfigured ? "使用 Google 帳號登入並保存診所設定與歷史班表" : "伺服器尚未設定 Google OAuth 憑證"}
+              onClick={() => loginWithGoogle(pathname + search)}
+            >
+              使用 Google 帳號登入
+            </button>
+          )}
+        </div>
       </header>
       <main>
         {runId ? (
-          <RunStatus runId={runId} onNavigate={navigate} />
+          <RunStatus key={`${authEpoch}-${runId}`} runId={runId} onNavigate={navigate} />
         ) : isSchedules ? (
-          <ScheduleView initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
+          <ScheduleView key={authEpoch} initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
         ) : isStaffingGuide ? (
           <StaffingGuide />
         ) : (
-          <Settings onNavigate={navigate} />
+          <Settings key={authEpoch} onNavigate={navigate} />
         )}
       </main>
     </>
+  );
+}
+
+function App() {
+  return (
+    <AuthProvider>
+      <AppShell />
+    </AuthProvider>
   );
 }
 

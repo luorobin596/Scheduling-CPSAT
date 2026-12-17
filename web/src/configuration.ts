@@ -591,14 +591,94 @@ export function validateDraft(config: Configuration): FormattedError[] {
 }
 
 function sectionForPath(path: string): { id: string; label: string } {
-  const top = path.replace(/^body\./, "").replace(/^configuration\./, "").split(".")[0];
+  const top = path
+    .replace(/^body\./, "")
+    .replace(/^configuration\./, "")
+    .replace(/^clinicSettings\./, "")
+    .replace(/^monthlyLeave\./, "")
+    .split(".")[0];
   if (top === "fixedAssignments") return { id: "section-fixed", label: "每週固定班" };
   if (top === "staff") return { id: "section-staff", label: "員工與固定班" };
   if (top === "roles" || top === "coverage") return { id: "section-roles", label: "職務與需求" };
   if (top === "roleBindings") return { id: "section-bindings", label: "進階設定" };
-  if (top === "requests" || top === "period") return { id: "section-requests", label: "每月排休" };
+  if (top === "requests" || top === "period" || top === "closedDates") return { id: "section-requests", label: "當月排休" };
   if (top === "comfortPolicy" || top === "mode") return { id: "section-mode", label: "排班模式與週目標" };
   return { id: "section-business", label: "營業設定" };
+}
+
+export type ClinicSettings = Omit<Configuration, "period" | "requests">;
+
+export type MonthlyLeave = {
+  month: string;
+  closedDates: string[];
+  requests: StaffRequest[];
+};
+
+export function createEmptyClinicSettings(): ClinicSettings {
+  return {
+    schemaVersion: 1,
+    calendar: {timezone: "Asia/Taipei", closedWeekdays: [], weeklyOpen: []},
+    shifts: [],
+    roles: [],
+    coverage: {countingMode: "INDEPENDENT", slots: [], dailyDistinctMinimums: null},
+    staff: [],
+    fixedAssignments: [],
+    mode: "COMFORT",
+    roleBindings: {extraRoleIds: null, specialPairRoleId: null},
+    comfortPolicy: {
+      applicableWeekdays: [],
+      acTarget: 0,
+      otherLateTarget: 0,
+      earlyTarget: 0,
+      patternMapping: {late: [], early: [], combination: [], other: []},
+    },
+    presentation: {
+      roleTextColors: {},
+      sourceColors: {
+        personal: "#cfe2f3",
+        systemRest: "#d9ead3",
+        extra: "#d9ead3",
+        roleClosure: "#f4cccc",
+        clinicClosure: "#d9d9d9",
+      },
+    },
+  };
+}
+
+export function createEmptyConfiguration(month: string): Configuration {
+  return {
+    ...createEmptyClinicSettings(),
+    period: {month, closedDates: []},
+    requests: [],
+  };
+}
+
+export function extractClinicSettings(config: Configuration): ClinicSettings {
+  return {
+    schemaVersion: config.schemaVersion,
+    calendar: config.calendar,
+    shifts: config.shifts,
+    roles: config.roles,
+    coverage: {...config.coverage, dailyDistinctMinimums: null},
+    staff: config.staff,
+    fixedAssignments: config.fixedAssignments,
+    mode: config.mode,
+    roleBindings: config.roleBindings,
+    comfortPolicy: config.comfortPolicy,
+    presentation: config.presentation,
+  };
+}
+
+export function extractMonthlyLeave(config: Configuration): MonthlyLeave {
+  return {
+    month: config.period.month,
+    closedDates: config.period.closedDates,
+    requests: config.requests,
+  };
+}
+
+export function validateClinicOnlyDraft(config: Configuration): FormattedError[] {
+  return validateDraft({...config, period: {...config.period, closedDates: []}, requests: []});
 }
 
 export function formatApiErrors(config: Configuration, fallback: string, details: ApiErrorDetail[]): FormattedError[] {

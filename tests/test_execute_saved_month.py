@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from tests.conftest import authenticated_client
 import pytest
 
 from scheduling.api import create_app
@@ -343,7 +344,7 @@ def test_missing_requests_confirmation_stale_and_idempotent_replay(tmp_path: Pat
     db_path = tmp_path / "runs.sqlite3"
     app = create_app(db_path)
 
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         cfg = _make_legal_month_config(unsubmitted_indices=(0, 1))
         saved = _save_via_api(client, cfg, key="cfg-v1")
         cfg_id = saved["configurationId"]
@@ -441,7 +442,7 @@ def test_missing_requests_confirmation_stale_and_idempotent_replay(tmp_path: Pat
 def test_post_runs_rejects_hours_target_and_unknown_resources(tmp_path: Path):
     """D-API-08: HOURS_TARGET -> 422 MODE_NOT_AVAILABLE, unknown config/run -> 404."""
     app = create_app(tmp_path / "errors.sqlite3")
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-1")
 
         # Direct HOURS_TARGET mode rejected with 422 MODE_NOT_AVAILABLE
@@ -486,7 +487,7 @@ def test_real_spawn_solver_optimal_infeasible_feasible_and_timeout_outcomes(tmp_
     """T18 / API-REQ-012: distinguish OPTIMAL, FEASIBLE, INFEASIBLE, NO_SOLUTION_FOUND via RunView."""
     # 1. Real OPTIMAL + real INFEASIBLE + FIFO 2 queued runs on same app
     app = create_app(tmp_path / "outcomes.sqlite3")
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         legal_saved = _save_via_api(client, _make_legal_month_config(month="2026-11"), key="cfg-legal")
         infeas_saved = _save_via_api(client, _make_infeasible_month_config(month="2026-12"), key="cfg-infeas")
 
@@ -537,7 +538,7 @@ def test_real_spawn_solver_optimal_infeasible_feasible_and_timeout_outcomes(tmp_
 
     # 2. FEASIBLE (partial prefix / time limit reached)
     app_feas = create_app(tmp_path / "feas.sqlite3", worker_target=worker_emit_feasible_partial)
-    with TestClient(app_feas) as client:
+    with authenticated_client(app_feas) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-f")
         r = client.post("/api/runs", headers={"Idempotency-Key": "run-f"}, json={"configurationId": saved["configurationId"]})
         assert r.status_code == 202
@@ -552,7 +553,7 @@ def test_real_spawn_solver_optimal_infeasible_feasible_and_timeout_outcomes(tmp_
 
     # 3. NO_SOLUTION_FOUND (timeout without any feasible solution)
     app_timeout = create_app(tmp_path / "timeout.sqlite3", worker_target=worker_emit_timeout_no_solution)
-    with TestClient(app_timeout) as client:
+    with authenticated_client(app_timeout) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-t")
         r = client.post("/api/runs", headers={"Idempotency-Key": "run-t"}, json={"configurationId": saved["configurationId"]})
         assert r.status_code == 202
@@ -610,7 +611,7 @@ def test_restart_recovery_marks_running_interrupted_and_requeues_queued(tmp_path
 
     # Boot a fresh FastAPI application instance against the same SQLite DB -> startup recovery triggers!
     app = create_app(db_path)
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         v_interrupted = client.get(f"/api/runs/{run_running['runId']}").json()["data"]
         assert v_interrupted["jobState"] == "INTERRUPTED"
         assert v_interrupted["outcome"] is None
@@ -631,7 +632,7 @@ def test_worker_crash_after_normal_checkpoint_marks_failed_and_keeps_unpublished
     """T18 worker fault: child crashes after normal checkpoint -> FAILED, checkpoint kept for diagnosis, unpublished."""
     db_path = tmp_path / "crash.sqlite3"
     app = create_app(db_path, worker_target=worker_checkpoint_then_crash)
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-crash")
         r = client.post(
             "/api/runs",
@@ -735,7 +736,7 @@ def test_independent_verification_rejects_tampered_worker_snapshot(tmp_path: Pat
     """D-API-01 / API-REQ-012: tampered normal/final snapshots and checkpoint mismatch must fail deterministically."""
     # 1. Tampered normal checkpoint
     app1 = create_app(tmp_path / "tamper1.sqlite3", worker_target=worker_tampered_normal_checkpoint)
-    with TestClient(app1) as client:
+    with authenticated_client(app1) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-tamper-1")
         r = client.post(
             "/api/runs",
@@ -753,7 +754,7 @@ def test_independent_verification_rejects_tampered_worker_snapshot(tmp_path: Pat
 
     # 2. Tampered finalPayload after valid normal checkpoint
     app2 = create_app(tmp_path / "tamper2.sqlite3", worker_target=worker_tampered_final_result)
-    with TestClient(app2) as client:
+    with authenticated_client(app2) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-tamper-2")
         r = client.post(
             "/api/runs",
@@ -771,7 +772,7 @@ def test_independent_verification_rejects_tampered_worker_snapshot(tmp_path: Pat
 
     # 3. Mismatched normalPayload in final_result (NORMAL_CHECKPOINT_MISMATCH) must NOT stick in RUNNING
     app3 = create_app(tmp_path / "tamper3.sqlite3", worker_target=worker_checkpoint_then_mismatched_final)
-    with TestClient(app3) as client:
+    with authenticated_client(app3) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-tamper-3")
         r = client.post(
             "/api/runs",
@@ -792,7 +793,7 @@ def test_elapsed_ms_advances_while_running_and_stage_not_stuck_on_verifying(tmp_
     """Wall-clock elapsedMs advances during RUNNING; COMPLETED run objectiveStage is not stuck on VERIFYING."""
     db_path = tmp_path / "elapsed.sqlite3"
     app = create_app(db_path, start_executor=False)
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-elapsed")
         r = client.post(
             "/api/runs",
@@ -811,7 +812,7 @@ def test_elapsed_ms_advances_while_running_and_stage_not_stuck_on_verifying(tmp_
 
     # Also confirm completed real solve does not leave objectiveStage stuck at VERIFYING
     app_real = create_app(tmp_path / "stage.sqlite3")
-    with TestClient(app_real) as client:
+    with authenticated_client(app_real) as client:
         saved = _save_via_api(client, _make_legal_month_config(), key="cfg-stage")
         r = client.post(
             "/api/runs",

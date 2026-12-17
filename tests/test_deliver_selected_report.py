@@ -16,6 +16,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from tests.conftest import authenticated_client
 import pytest
 
 from scheduling.api import create_app
@@ -211,7 +212,7 @@ def test_task_1_1_deliver_historical_alpha_version_sends_html_table_without_pdf_
             )
         )
         app = create_app(db_path, start_executor=False, mail_sender=sender)
-        with TestClient(app) as client:
+        with authenticated_client(app) as client:
             rep_alpha = _wait_report_ready(client, run_alpha["runId"])
             rep_beta = _wait_report_ready(client, run_beta["runId"])
 
@@ -298,7 +299,7 @@ def test_task_1_2_idempotent_replay_explicit_resend_and_isolation(tmp_path):
             SmtpSettings(host=smtp.host, port=smtp.port, from_address="clinic@example.test", security="NONE")
         )
         app = create_app(db_path, start_executor=False, mail_sender=sender)
-        with TestClient(app) as client:
+        with authenticated_client(app) as client:
             rep = _wait_report_ready(client, run["runId"])
             rid = rep["reportId"]
 
@@ -422,7 +423,7 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
 
     # 1. Unconfigured SMTP -> 409 MAIL_NOT_CONFIGURED, schedule & HTML/PDF still work!
     app_unconf = create_app(db_path, start_executor=False)
-    with TestClient(app_unconf) as client:
+    with authenticated_client(app_unconf) as client:
         rep = _wait_report_ready(client, run["runId"])
         rid = rep["reportId"]
 
@@ -453,7 +454,7 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
             )
         )
         app = create_app(db_path, start_executor=False, mail_sender=sender)
-        with TestClient(app) as client:
+        with authenticated_client(app) as client:
             # 2a. Definite pre-DATA rejection (550 User unknown) -> FAILED
             smtp.mode = "reject_rcpt"
             r_fail = client.post(
@@ -645,7 +646,7 @@ def test_review_hardening_report_not_ready_replay_after_smtp_cleared_and_stop_sa
         monkeypatch.setenv("SMTP_SECURITY", "NONE")
 
         app = create_app(db_path, start_executor=False)
-        with TestClient(app) as client:
+        with authenticated_client(app) as client:
             r_not_ready = client.post(
                 f"/api/reports/{pending_rep['reportId']}/deliveries",
                 headers={"Idempotency-Key": f"nr-{uuid4()}"},

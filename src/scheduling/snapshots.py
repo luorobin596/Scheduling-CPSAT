@@ -66,7 +66,7 @@ def missing_request_staff_ids(configuration: Mapping[str, Any]) -> tuple[str, ..
 
 def build_input_snapshot(
     *,
-    configuration_id: str,
+    configuration_id: str | None,
     configuration: Mapping[str, Any],
     effective_policy: Mapping[str, Any],
     schema_version: int,
@@ -83,7 +83,7 @@ def build_input_snapshot(
         "schemaVersion": int(schema_version),
         "policyVersion": str(policy_version),
         "modelVersion": str(model_version),
-        "configurationId": str(configuration_id),
+        "configurationId": str(configuration_id) if configuration_id is not None else None,
         "month": str(configuration["period"]["month"]),
         "mode": str(configuration["mode"]),
         "configuration": deepcopy(dict(configuration)),

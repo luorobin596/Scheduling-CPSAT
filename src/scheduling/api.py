@@ -1,20 +1,23 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+import json
 import os
 from pathlib import Path
 import sqlite3
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import FastAPI, Header, Query
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field
+from pydantic import Field, model_validator
 
+from .auth import AuthService, GoogleOAuthClient, OAuthError, SESSION_COOKIE_NAME
 from .calendar import RequestConflict, expand
-from .contracts import Configuration, Month, Payload
+from .contracts import ClinicSettingsPayload, Configuration, Month, MonthlyLeavePayload, Payload
 from .delivery_service import DeliveryService
+from .ephemeral import EphemeralGuestStore
 from .policy import default_presentation
 from .report_service import ReportService
 from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_CSP, ReportTemplateVersion
@@ -22,6 +25,7 @@ from .repository import Conflict, NotFound, Repository
 from .runner import RunExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
+GUEST_SESSION_HEADER = "X-Guest-Session-Id"
 
 
 class Save(Payload):
@@ -29,8 +33,34 @@ class Save(Payload):
     configuration: Configuration
 
 
+class SaveClinicSettings(Payload):
+    clinic_settings: ClinicSettingsPayload
+
+
+class SaveMonthlyLeave(Payload):
+    monthly_leave: MonthlyLeavePayload
+
+
 class CreateRun(Payload):
-    configuration_id: UUID
+    configuration_id: UUID | None = None
+    month: Month | None = None
+    accept_missing_requests: bool = Field(default=False, strict=True)
+    confirmed_missing_staff_ids: list[UUID] = Field(default_factory=list)
+    seed: int = Field(default=0, strict=True)
+    budget_ms: int = Field(default=60_000, strict=True, gt=0, le=600_000)
+    mode: Literal["COMFORT"] | None = None
+
+    @model_validator(mode="after")
+    def require_target(self):
+        if self.configuration_id is None and self.month is None:
+            raise ValueError("必須指定 month 或 configurationId")
+        if self.configuration_id is not None and self.month is not None:
+            raise ValueError("不可同時指定 month 與 configurationId")
+        return self
+
+
+class CreateGuestRun(Payload):
+    configuration: Configuration
     accept_missing_requests: bool = Field(default=False, strict=True)
     confirmed_missing_staff_ids: list[UUID] = Field(default_factory=list)
     seed: int = Field(default=0, strict=True)
@@ -50,7 +80,7 @@ class CreateDeliveryRequest(Payload):
     recipient: str = Field(min_length=1, max_length=320)
 
 
-def draft(month):
+def default_clinic_settings():
     return {
         "schemaVersion": 1,
         "calendar": {"timezone": "Asia/Taipei", "closedWeekdays": [], "weeklyOpen": []},
@@ -59,8 +89,6 @@ def draft(month):
         "coverage": {"countingMode": "INDEPENDENT", "slots": [], "dailyDistinctMinimums": None},
         "staff": [],
         "fixedAssignments": [],
-        "requests": [],
-        "period": {"month": month, "closedDates": []},
         "mode": "COMFORT",
         "roleBindings": {"extraRoleIds": None, "specialPairRoleId": None},
         "comfortPolicy": {
@@ -74,8 +102,34 @@ def draft(month):
     }
 
 
+def draft(month):
+    return {
+        **default_clinic_settings(),
+        "requests": [],
+        "period": {"month": month, "closedDates": []},
+    }
+
+
 def error(status, code, message, details=()):
     return JSONResponse({"error": {"code": code, "message": message, "details": list(details)}}, status_code=status)
+
+
+def _is_cookie_secure(request: Request) -> bool:
+    env_flag = os.environ.get("COOKIE_SECURE", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
+        return False
+    return request.url.scheme == "https"
+
+
+def _parse_guest_session_header(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return str(UUID(raw.strip()))
+    except ValueError:
+        return None
 
 
 def _format_report_summary(report: dict[str, Any]) -> dict[str, Any]:
@@ -155,7 +209,7 @@ def _format_run_summary(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> dict[str, Any]:
+def _format_run_view(run: dict[str, Any], *, store: Any, scope: str) -> dict[str, Any]:
     progress = run.get("progress") or {}
     summary = _format_run_summary(run)
     input_snapshot = run.get("inputSnapshot") or {}
@@ -171,7 +225,7 @@ def _format_run_view(run: dict[str, Any], *, repo: Repository, scope: str) -> di
     )
     report_summary = None
     if has_final and run.get("resultId"):
-        default_rep = repo.get_report_by_result(
+        default_rep = store.get_report_by_result(
             scope, run["resultId"], template_version=DEFAULT_REPORT_TEMPLATE_VERSION
         )
         if default_rep is not None:
@@ -199,16 +253,33 @@ def _format_delivery_view(delivery: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _build_missing_staff_list(staff_list: list[dict[str, Any]], missing_ids: list[str]) -> list[dict[str, Any]]:
+    lookup = {str(p["staffId"]): p for p in staff_list}
+    return [
+        {
+            "staffId": sid,
+            "employeeNumber": lookup.get(sid, {}).get("employeeNumber"),
+            "name": lookup.get(sid, {}).get("name", sid),
+        }
+        for sid in missing_ids
+    ]
+
+
 def create_app(
     database=None,
     *,
     worker_target=None,
     start_executor: bool = True,
     mail_sender=None,
+    oauth_client: GoogleOAuthClient | None = None,
+    guest_ttl_seconds: float | None = None,
 ):
     storage: Repository | None = None
+    auth_service_ref: AuthService | None = None
+    guest_store_ref: EphemeralGuestStore | None = None
     executor_ref: RunExecutor | None = None
     report_service_ref: ReportService | None = None
+    guest_report_service_ref: ReportService | None = None
     delivery_service_ref: DeliveryService | None = None
 
     def repository() -> Repository:
@@ -220,12 +291,33 @@ def create_app(
             app.state.repository = storage
         return storage
 
+    def auth_service() -> AuthService:
+        nonlocal auth_service_ref
+        if auth_service_ref is None:
+            auth_service_ref = AuthService(repository(), oauth_client=oauth_client)
+            app.state.auth_service = auth_service_ref
+        return auth_service_ref
+
+    def guest_store() -> EphemeralGuestStore:
+        nonlocal guest_store_ref
+        if guest_store_ref is None:
+            guest_store_ref = EphemeralGuestStore(ttl_seconds=guest_ttl_seconds)
+            app.state.guest_store = guest_store_ref
+        return guest_store_ref
+
     def reports() -> ReportService:
         nonlocal report_service_ref
         if report_service_ref is None:
             report_service_ref = ReportService(repository())
             app.state.report_service = report_service_ref
         return report_service_ref
+
+    def guest_reports() -> ReportService:
+        nonlocal guest_report_service_ref
+        if guest_report_service_ref is None:
+            guest_report_service_ref = ReportService(guest_store())
+            app.state.guest_report_service = guest_report_service_ref
+        return guest_report_service_ref
 
     def deliveries() -> DeliveryService:
         nonlocal delivery_service_ref
@@ -239,23 +331,46 @@ def create_app(
         if executor_ref is None:
             executor_ref = RunExecutor(
                 repository(),
+                ephemeral_store=guest_store(),
                 worker_target=worker_target,
                 on_run_published=lambda scope, run_id: reports().ensure_report_for_run(scope, run_id),
+                on_ephemeral_run_published=lambda scope, run_id: guest_reports().ensure_report_for_run(scope, run_id),
             )
             app.state.executor = executor_ref
         return executor_ref
 
+    def resolve_auth_session(request: Request) -> dict[str, Any] | None:
+        raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+        return auth_service().resolve_session(raw_token)
+
+    def resolve_run_context(request: Request) -> tuple[bool, Any, ReportService, str] | None:
+        """Return (is_authenticated, store, report_service, scope) or None if neither session nor guest header."""
+        session = resolve_auth_session(request)
+        if session is not None:
+            return True, repository(), reports(), session["workspaceId"]
+        guest_sid = _parse_guest_session_header(request.headers.get(GUEST_SESSION_HEADER))
+        if guest_sid is not None:
+            return False, guest_store(), guest_reports(), guest_sid
+        return None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         repo = repository()
+        auth_svc = auth_service()
+        g_store = guest_store()
         rep_svc = reports()
+        g_rep_svc = guest_reports()
         deliv_svc = deliveries()
         runner = executor()
         _app.state.repository = repo
+        _app.state.auth_service = auth_svc
+        _app.state.guest_store = g_store
         _app.state.report_service = rep_svc
+        _app.state.guest_report_service = g_rep_svc
         _app.state.delivery_service = deliv_svc
         _app.state.executor = runner
         rep_svc.start()
+        g_rep_svc.start()
         deliv_svc.start()
         if start_executor:
             runner.start()
@@ -265,6 +380,7 @@ def create_app(
             if start_executor:
                 runner.stop()
             deliv_svc.stop()
+            g_rep_svc.stop()
             rep_svc.stop()
 
     app = FastAPI(title="診所排班", lifespan=lifespan)
@@ -300,35 +416,212 @@ def create_app(
             return error(503, "DATABASE_BUSY", "資料庫忙碌，請重試")
         return error(500, "INTERNAL_ERROR", "資料庫操作失敗")
 
-    @app.get("/api/configuration")
-    def read(month: Month):
+    # ------------------------------------------------------------------
+    # Google OAuth 2.0 Authentication & Session Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/api/auth/me")
+    def auth_me(request: Request):
+        auth = auth_service()
+        session = resolve_auth_session(request)
+        if session is None:
+            return JSONResponse(
+                {
+                    "data": {
+                        "authenticated": False,
+                        "oauthConfigured": auth.is_oauth_configured(),
+                        "user": None,
+                    }
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {
+                "data": {
+                    "authenticated": True,
+                    "oauthConfigured": auth.is_oauth_configured(),
+                    "user": {
+                        "userId": session["userId"],
+                        "workspaceId": session["workspaceId"],
+                        "email": session["email"],
+                        "name": session["name"],
+                        "pictureUrl": session["pictureUrl"],
+                    },
+                }
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/auth/google/login")
+    def google_oauth_login(request: Request, return_to: Annotated[str | None, Query(alias="returnTo")] = None):
+        auth = auth_service()
+        redirect_uri = str(request.url_for("google_oauth_callback"))
+        try:
+            auth_url, _state = auth.begin_login(redirect_uri=redirect_uri, return_to=return_to)
+        except OAuthError as exc:
+            return error(503 if exc.code == "OAUTH_NOT_CONFIGURED" else 400, exc.code, exc.message)
+        return RedirectResponse(url=auth_url, status_code=302, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/auth/google/callback", name="google_oauth_callback")
+    def google_oauth_callback(
+        request: Request,
+        code: str | None = None,
+        state: str | None = None,
+        oauth_error: Annotated[str | None, Query(alias="error")] = None,
+    ):
+        if oauth_error:
+            return RedirectResponse(url="/settings?authError=cancelled", status_code=302, headers={"Cache-Control": "no-store"})
+        auth = auth_service()
+        try:
+            _user, raw_token, return_to = auth.complete_login(state=state, code=code)
+        except OAuthError as exc:
+            return error(400, exc.code, exc.message)
+        resp = RedirectResponse(url=return_to, status_code=302, headers={"Cache-Control": "no-store"})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=raw_token,
+            httponly=True,
+            samesite="lax",
+            secure=_is_cookie_secure(request),
+            path="/",
+            max_age=auth.session_ttl_seconds,
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def auth_logout(request: Request):
+        raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+        auth_service().revoke_session(raw_token)
+        resp = JSONResponse({"data": {"loggedOut": True}}, headers={"Cache-Control": "no-store"})
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", samesite="lax")
+        return resp
+
+    # ------------------------------------------------------------------
+    # Split Persistent Storage Endpoints (Authenticated Workspaces Only)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/clinic-settings")
+    def read_clinic_settings(request: Request):
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        repo = repository()
+        saved = repo.get_clinic_settings(session["workspaceId"])
+        if saved is None:
+            return JSONResponse(
+                {
+                    "data": {
+                        "exists": False,
+                        "schemaVersion": 1,
+                        "policyVersion": None,
+                        "clinicSettings": default_clinic_settings(),
+                        "effectivePolicy": None,
+                        "contentHash": None,
+                        "updatedAt": None,
+                    }
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse({"data": saved}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/clinic-settings")
+    def save_clinic_settings(request: Request, body: SaveClinicSettings):
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        repo = repository()
+        saved = repo.upsert_clinic_settings(session["workspaceId"], body.clinic_settings)
+        return JSONResponse({"data": saved}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/monthly-leaves")
+    def read_monthly_leave(request: Request, month: Month):
         try:
             date.fromisoformat(month + "-01")
         except ValueError:
             return error(422, "INVALID_MONTH", "月份無效")
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
         repo = repository()
-        result = repo.read(repo.workspace(), month)
+        return JSONResponse(
+            {"data": repo.get_monthly_leave(session["workspaceId"], month)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.put("/api/monthly-leaves")
+    def save_monthly_leave(request: Request, body: SaveMonthlyLeave):
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        repo = repository()
+        try:
+            saved = repo.upsert_monthly_leave(session["workspaceId"], body.monthly_leave)
+        except Exception as exc:
+            from pydantic import ValidationError as PydanticValidationError
+
+            if isinstance(exc, PydanticValidationError):
+                details = []
+                for item in exc.errors():
+                    ctx = item.get("ctx") or {}
+                    if item.get("type") == "domain_rule" and "path" in ctx:
+                        details.append(
+                            {k: ctx[k] for k in ("path", "staffId", "date", "shiftId", "ruleId", "message") if k in ctx}
+                        )
+                    else:
+                        details.append({"path": ".".join(map(str, item["loc"])), "message": item["msg"]})
+                return error(422, "INVALID_CONFIGURATION", "請檢查當月排休設定", details)
+            raise
+        return JSONResponse({"data": saved}, headers={"Cache-Control": "no-store"})
+
+    # ------------------------------------------------------------------
+    # Legacy Monolithic Configuration Endpoints (Authenticated Scope)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/configuration")
+    def read(request: Request, month: Month):
+        try:
+            date.fromisoformat(month + "-01")
+        except ValueError:
+            return error(422, "INVALID_MONTH", "月份無效")
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        repo = repository()
+        result = repo.read(session["workspaceId"], month)
         return {"data": result or {"configurationId": None, "configuration": draft(month), "effectivePolicy": None}}
 
     @app.put("/api/configuration")
-    def save(body: Save, idempotency_key: Annotated[str, Header(min_length=1)]):
+    def save(request: Request, body: Save, idempotency_key: Annotated[str, Header(min_length=1)]):
         if not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
         expand(body.configuration)
         repo = repository()
         base = str(body.base_configuration_id) if body.base_configuration_id else None
-        return {"data": repo.save(repo.workspace(), body.configuration, base, idempotency_key)}
+        return {"data": repo.save(session["workspaceId"], body.configuration, base, idempotency_key)}
 
-    @app.post("/api/runs", status_code=202)
-    def create_run(body: CreateRun, idempotency_key: Annotated[str, Header(min_length=1)]):
+    # ------------------------------------------------------------------
+    # Guest Ephemeral Run & Clear Endpoints (Zero SQLite Persistence)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/guest/runs", status_code=202)
+    def create_guest_run(
+        body: CreateGuestRun,
+        idempotency_key: Annotated[str, Header(min_length=1)],
+        x_guest_session_id: Annotated[str | None, Header(alias=GUEST_SESSION_HEADER)] = None,
+    ):
         if not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
-        repo = repository()
-        scope = repo.workspace()
+        guest_sid = _parse_guest_session_header(x_guest_session_id)
+        if guest_sid is None:
+            return error(422, "INVALID_GUEST_SESSION", "缺少有效的訪客暫存工作階段識別碼")
+        g_store = guest_store()
         try:
-            run = repo.create_run(
-                scope,
-                configuration_id=body.configuration_id,
+            run = g_store.create_guest_run(
+                guest_sid,
+                configuration_model=body.configuration,
                 key=idempotency_key,
                 seed=body.seed,
                 budget_ms=body.budget_ms,
@@ -339,29 +632,17 @@ def create_app(
             if exc.code == "MISSING_REQUESTS_CONFIRMATION_REQUIRED":
                 raw_details = exc.details or {}
                 missing_ids = list(raw_details.get("missingStaffIds") or [])
-                cfg_ver = repo.read_configuration_version(scope, body.configuration_id)
-                staff_lookup = {
-                    str(p["staffId"]): p
-                    for p in (cfg_ver["configuration"].get("staff", ()) if cfg_ver else ())
-                }
-                missing_staff = [
-                    {
-                        "staffId": sid,
-                        "employeeNumber": staff_lookup.get(sid, {}).get("employeeNumber"),
-                        "name": staff_lookup.get(sid, {}).get("name", sid),
-                    }
-                    for sid in missing_ids
-                ]
+                staff_dump = [p.model_dump(mode="json", by_alias=True) for p in body.configuration.staff]
                 return error(
                     409,
                     "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
                     "本月尚有正職人員未提交排休意願，請確認是否繼續或返回補填",
                     [
                         {
-                            "configurationId": str(body.configuration_id),
+                            "configurationId": None,
                             "month": raw_details.get("month"),
                             "missingStaffIds": missing_ids,
-                            "missingStaff": missing_staff,
+                            "missingStaff": _build_missing_staff_list(staff_dump, missing_ids),
                         }
                     ],
                 )
@@ -384,10 +665,134 @@ def create_app(
                 }
             },
             status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/guest/session/clear")
+    async def clear_guest_session(
+        request: Request,
+        x_guest_session_id: Annotated[str | None, Header(alias=GUEST_SESSION_HEADER)] = None,
+    ):
+        guest_sid = _parse_guest_session_header(x_guest_session_id)
+        if guest_sid is None:
+            raw_body = await request.body()
+            if raw_body:
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        guest_sid = _parse_guest_session_header(parsed.get("guestSessionId"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    guest_sid = None
+        if guest_sid is not None:
+            active_run_ids = guest_store().clear_session(guest_sid)
+            if active_run_ids and executor_ref is not None:
+                executor_ref.cancel_runs(active_run_ids)
+        return JSONResponse({"data": {"cleared": True}}, headers={"Cache-Control": "no-store"})
+
+    # ------------------------------------------------------------------
+    # Run & Report Endpoints (Authenticated SQLite / Guest Ephemeral)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/runs", status_code=202)
+    def create_run(
+        request: Request,
+        body: CreateRun,
+        idempotency_key: Annotated[str, Header(min_length=1)],
+    ):
+        if not idempotency_key.strip():
+            return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        repo = repository()
+        scope = session["workspaceId"]
+        try:
+            if body.configuration_id is not None:
+                run = repo.create_run(
+                    scope,
+                    configuration_id=body.configuration_id,
+                    key=idempotency_key,
+                    seed=body.seed,
+                    budget_ms=body.budget_ms,
+                    accept_missing_requests=body.accept_missing_requests,
+                    confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
+                )
+            else:
+                assert body.month is not None
+                run = repo.create_run_from_split_storage(
+                    scope,
+                    month=body.month,
+                    key=idempotency_key,
+                    seed=body.seed,
+                    budget_ms=body.budget_ms,
+                    accept_missing_requests=body.accept_missing_requests,
+                    confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
+                )
+        except Conflict as exc:
+            if exc.code == "MISSING_REQUESTS_CONFIRMATION_REQUIRED":
+                raw_details = exc.details or {}
+                missing_ids = list(raw_details.get("missingStaffIds") or [])
+                if body.configuration_id is not None:
+                    cfg_ver = repo.read_configuration_version(scope, body.configuration_id)
+                    staff_list = list(cfg_ver["configuration"].get("staff", ())) if cfg_ver else []
+                    cfg_id_out: str | None = str(body.configuration_id)
+                else:
+                    clinic_saved = repo.get_clinic_settings(scope)
+                    staff_list = list(clinic_saved["clinicSettings"].get("staff", ())) if clinic_saved else []
+                    cfg_id_out = None
+                return error(
+                    409,
+                    "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
+                    "本月尚有正職人員未提交排休意願，請確認是否繼續或返回補填",
+                    [
+                        {
+                            "configurationId": cfg_id_out,
+                            "month": raw_details.get("month"),
+                            "missingStaffIds": missing_ids,
+                            "missingStaff": _build_missing_staff_list(staff_list, missing_ids),
+                        }
+                    ],
+                )
+            raise
+        except Exception as exc:
+            from pydantic import ValidationError as PydanticValidationError
+
+            if isinstance(exc, PydanticValidationError):
+                details = []
+                for item in exc.errors():
+                    ctx = item.get("ctx") or {}
+                    if item.get("type") == "domain_rule" and "path" in ctx:
+                        details.append(
+                            {k: ctx[k] for k in ("path", "staffId", "date", "shiftId", "ruleId", "message") if k in ctx}
+                        )
+                    else:
+                        details.append({"path": ".".join(map(str, item["loc"])), "message": item["msg"]})
+                return error(422, "INVALID_CONFIGURATION", "請檢查輸入設定", details)
+            if isinstance(exc, ValueError):
+                if str(exc) == "MODE_NOT_AVAILABLE":
+                    return error(422, "MODE_NOT_AVAILABLE", "第一版尚未開放時數達標型")
+                return error(422, "INVALID_RUN_REQUEST", str(exc))
+            raise
+
+        if executor_ref is not None:
+            executor_ref.notify()
+        return JSONResponse(
+            {
+                "data": {
+                    "runId": run["runId"],
+                    "configurationId": run["configurationId"],
+                    "month": run["month"],
+                    "jobState": run["jobState"],
+                    "statusUrl": f"/api/runs/{run['runId']}",
+                }
+            },
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/api/runs")
     def list_runs(
+        request: Request,
         month: Month,
         page: Annotated[int, Query(ge=1)] = 1,
         page_size: Annotated[int, Query(alias="pageSize", ge=1, le=100)] = 20,
@@ -397,83 +802,101 @@ def create_app(
             date.fromisoformat(month + "-01")
         except ValueError:
             return error(422, "INVALID_MONTH", "月份無效")
-        repo = repository()
-        result = repo.list_runs(
-            repo.workspace(),
+        ctx = resolve_run_context(request)
+        if ctx is None:
+            return JSONResponse(
+                {"data": {"items": [], "page": page, "pageSize": page_size, "total": 0}},
+                headers={"Cache-Control": "no-store"},
+            )
+        _is_auth, store, _rep_svc, scope = ctx
+        result = store.list_runs(
+            scope,
             month,
             published_only=published_only,
             page=page,
             page_size=page_size,
         )
-        return {
-            "data": {
-                "items": [_format_run_summary(item) for item in result["items"]],
-                "page": result["page"],
-                "pageSize": result["pageSize"],
-                "total": result["total"],
-            }
-        }
+        return JSONResponse(
+            {
+                "data": {
+                    "items": [_format_run_summary(item) for item in result["items"]],
+                    "page": result["page"],
+                    "pageSize": result["pageSize"],
+                    "total": result["total"],
+                }
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/runs/{run_id}")
-    def get_run(run_id: UUID):
-        repo = repository()
-        scope = repo.workspace()
-        run = repo.get_run(scope, run_id)
+    def get_run(request: Request, run_id: UUID):
+        ctx = resolve_run_context(request)
+        if ctx is None:
+            raise NotFound("RUN_NOT_FOUND")
+        _is_auth, store, _rep_svc, scope = ctx
+        run = store.get_run(scope, run_id)
         if run is None:
             raise NotFound("RUN_NOT_FOUND")
-        return {"data": _format_run_view(run, repo=repo, scope=scope)}
+        return JSONResponse(
+            {"data": _format_run_view(run, store=store, scope=scope)},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/runs/{run_id}/report")
     def create_or_get_run_report(
+        request: Request,
         run_id: UUID,
         body: CreateReportRequest | None = None,
     ):
-        repo = repository()
-        scope = repo.workspace()
+        ctx = resolve_run_context(request)
+        if ctx is None:
+            raise NotFound("RUN_NOT_FOUND")
+        _is_auth, _store, rep_svc, scope = ctx
         template_version = body.template_version if body is not None else DEFAULT_REPORT_TEMPLATE_VERSION
         try:
-            report = reports().ensure_report_for_run(
-                scope, run_id, template_version=template_version
-            )
+            report = rep_svc.ensure_report_for_run(scope, run_id, template_version=template_version)
         except (Conflict, NotFound):
             raise
         except ValueError as exc:
             return error(422, "INVALID_REPORT_REQUEST", str(exc))
         summary = _format_report_summary(report)
         if report["htmlState"] == "READY":
-            return JSONResponse({"data": summary}, status_code=200)
+            return JSONResponse({"data": summary}, status_code=200, headers={"Cache-Control": "no-store"})
         if report["htmlState"] in ("PENDING", "BUILDING"):
-            return JSONResponse({"data": summary}, status_code=202)
+            return JSONResponse({"data": summary}, status_code=202, headers={"Cache-Control": "no-store"})
         return error(409, "REPORT_NOT_READY", "網頁報告產生失敗，請呼叫重試以從凍結快照重建", [summary])
 
     @app.post("/api/reports/{report_id}/retry")
     def retry_report(
+        request: Request,
         report_id: UUID,
         body: RetryReportRequest | None = None,
     ):
-        repo = repository()
-        scope = repo.workspace()
+        ctx = resolve_run_context(request)
+        if ctx is None:
+            raise NotFound("REPORT_NOT_FOUND")
+        _is_auth, _store, rep_svc, scope = ctx
         artifacts = tuple(body.artifacts) if body is not None else ("html",)
         try:
-            report = reports().retry_report_artifacts(
-                scope, report_id, artifacts=artifacts
-            )
+            report = rep_svc.retry_report_artifacts(scope, report_id, artifacts=artifacts)
         except (Conflict, NotFound):
             raise
         except ValueError as exc:
             return error(422, "INVALID_REPORT_REQUEST", str(exc))
         summary = _format_report_summary(report)
         if report["htmlState"] == "READY":
-            return JSONResponse({"data": summary}, status_code=200)
+            return JSONResponse({"data": summary}, status_code=200, headers={"Cache-Control": "no-store"})
         if report["htmlState"] in ("PENDING", "BUILDING"):
-            return JSONResponse({"data": summary}, status_code=202)
+            return JSONResponse({"data": summary}, status_code=202, headers={"Cache-Control": "no-store"})
         return error(409, "REPORT_NOT_READY", "網頁報告重試失敗，請查看錯誤詳情", [summary])
 
     @app.get("/api/reports/{report_id}")
-    def get_report_html(report_id: UUID):
-        repo = repository()
-        scope = repo.workspace()
-        report = repo.get_report(scope, report_id, include_html=True)
+    def get_report_html(request: Request, report_id: UUID):
+        ctx = resolve_run_context(request)
+        if ctx is None:
+            raise NotFound("REPORT_NOT_FOUND")
+        _is_auth, store, _rep_svc, scope = ctx
+        report = store.get_report(scope, report_id, include_html=True)
         if report is None:
             raise NotFound("REPORT_NOT_FOUND")
         if report["htmlState"] == "READY" and report.get("html"):
@@ -506,14 +929,17 @@ def create_app(
 
     @app.post("/api/reports/{report_id}/deliveries", status_code=202)
     def create_report_delivery(
+        request: Request,
         report_id: UUID,
         body: CreateDeliveryRequest,
         idempotency_key: Annotated[str, Header(min_length=1)],
     ):
         if not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
-        repo = repository()
-        scope = repo.workspace()
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入後再寄送報告")
+        scope = session["workspaceId"]
         try:
             receipt = deliveries().create_and_dispatch(
                 scope,
@@ -538,18 +964,24 @@ def create_app(
         )
 
     @app.get("/api/reports/{report_id}/deliveries")
-    def list_report_deliveries(report_id: UUID):
+    def list_report_deliveries(request: Request, report_id: UUID):
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
         repo = repository()
-        scope = repo.workspace()
+        scope = session["workspaceId"]
         if repo.get_report(scope, report_id) is None:
             raise NotFound("REPORT_NOT_FOUND")
         items = [_format_delivery_view(d) for d in repo.list_deliveries(scope, report_id)]
         return JSONResponse({"data": {"items": items}}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/deliveries/{delivery_id}")
-    def get_delivery(delivery_id: UUID):
+    def get_delivery(request: Request, delivery_id: UUID):
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
         repo = repository()
-        scope = repo.workspace()
+        scope = session["workspaceId"]
         item = repo.get_delivery(scope, delivery_id)
         if item is None:
             raise NotFound("DELIVERY_NOT_FOUND")

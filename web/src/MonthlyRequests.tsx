@@ -5,11 +5,20 @@ import {LeaveCalendar, monthBounds} from "./LeaveCalendar";
 type Props = {
   config: Configuration;
   change: (next: Configuration) => void;
-  onSave: () => void;
+  onSave?: () => void;
   saveMessage?: string;
+  monthHasSavedRecord?: boolean;
+  isAuthenticated?: boolean;
 };
 
-export function MonthlyRequests({config, change, onSave, saveMessage}: Props) {
+export function MonthlyRequests({
+  config,
+  change,
+  onSave,
+  saveMessage,
+  monthHasSavedRecord,
+  isAuthenticated = false,
+}: Props) {
   const [person, setPerson] = useState("");
   const [closure, setClosure] = useState("");
   const bounds = monthBounds(config.period.month);
@@ -42,7 +51,14 @@ export function MonthlyRequests({config, change, onSave, saveMessage}: Props) {
 
   return (
     <section>
-      <h2>每月排休</h2>
+      <h2>當月排休</h2>
+      {isAuthenticated && (
+        <p className="fixed-empty-hint">
+          {monthHasSavedRecord
+            ? "已載入本月已儲存的當月排休（可直接編輯，按下「開始排班」時將自動覆寫變更）。"
+            : "本月尚未有已儲存的排休紀錄，預設為空白；填寫後按下「開始排班」即自動儲存並套用排班。"}
+        </p>
+      )}
       <fieldset>
         <legend>特殊全院休診</legend>
         <label>
@@ -128,10 +144,12 @@ export function MonthlyRequests({config, change, onSave, saveMessage}: Props) {
             </label>
             <LeaveCalendar key={person} config={config} staff={staff} days={request?.days ?? []}
               onDayChange={setDay} />
-            <div className="action-bar">
-              <button type="button" onClick={onSave}>儲存排休</button>
-              <small>同時儲存本月其他設定變更。</small>
-            </div>
+            {onSave && (
+              <div className="action-bar">
+                <button type="button" onClick={onSave}>儲存排休</button>
+                <small>直接覆寫本月排休設定；按下「開始排班」時也會自動儲存。</small>
+              </div>
+            )}
           </>
         )}
         {saveMessage !== undefined && <p role="status">{saveMessage}</p>}
