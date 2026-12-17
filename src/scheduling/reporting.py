@@ -794,7 +794,7 @@ def build_report_data(
         "identity": {
             "runId": str(run["runId"]),
             "resultId": str(run["resultId"]),
-            "configurationId": str(run["configurationId"]),
+            "configurationId": str(run["configurationId"]) if run.get("configurationId") is not None else None,
             "month": str(run["month"]),
             "mode": str(run.get("mode", "COMFORT")),
             "seed": int(run.get("seed", 0)),
@@ -1066,7 +1066,7 @@ _REPORT_HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="meta-grid">
       <span>工作版本：<code>{{ identity.runId }}</code></span>
       <span>結果識別：<code>{{ identity.resultId }}</code></span>
-      <span>設定版本：<code>{{ identity.configurationId }}</code></span>
+      <span>設定快照：<code>{{ identity.configurationId or (identity.inputHash[:12] if identity.inputHash else '-') }}</code></span>
       <span>報告範本：<code>{{ templateVersion }}</code></span>
       <span>求解狀態：<strong>{{ identity.solverStatusLabel }}</strong>（已證明前綴 {{ identity.provenPrefix }} / {{ identity.totalObjectives }}）</span>
       {% if identity.stopReason %}

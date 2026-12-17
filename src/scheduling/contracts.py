@@ -212,7 +212,7 @@ class Presentation(Payload):
     source_colors: dict[str, Color]
 
 
-class Configuration(Payload):
+class ClinicSettingsPayload(Payload):
     schema_version: Literal[1]
     calendar: Calendar
     shifts: Annotated[list[Shift], Field(min_length=1)]
@@ -220,15 +220,12 @@ class Configuration(Payload):
     coverage: Shared | Independent = Field(discriminator="counting_mode")
     staff: list[Staff]
     fixed_assignments: list[Fixed]
-    period: Period
-    requests: list[Request]
     mode: Literal["COMFORT"]
     role_bindings: RoleBindings
     comfort_policy: Comfort
     presentation: Presentation
 
-    @model_validator(mode="after")
-    def references(self):
+    def _validate_clinic_references(self):
         shift_ids = unique((s.shift_id for s in self.shifts), "shiftId")
         by_shift = {s.shift_id: s for s in self.shifts}
         role_ids = unique((r.role_id for r in self.roles), "roleId")
@@ -324,39 +321,11 @@ class Configuration(Payload):
             domain_error("configuration.comfortPolicy.patternMapping", "早班與晚班班型映射不得重疊", rule_id="CPF-REQ-013")
         if mapping.combination and mapping.late and frozenset(mapping.combination) not in late_sets:
             domain_error("configuration.comfortPolicy.patternMapping", "指定組合班須包含於晚班映射中", rule_id="CPF-REQ-013")
+        return staff_ids, open_cells
 
-        month = self.period.month
-        date.fromisoformat(month + "-01")
-        special_dates = unique(self.period.closed_dates, "closed date")
-        for d in special_dates:
-            if d.isoformat()[:7] != month:
-                domain_error("configuration.period.closedDates", "特殊休診日期超出排班月份", day=d, rule_id="API-REQ-007")
-        unique((r.staff_id for r in self.requests), "staff request")
-        for idx, r in enumerate(self.requests):
-            if r.staff_id not in staff_ids:
-                domain_error(f"configuration.requests.{idx}", "排休引用未知員工", staff_id=r.staff_id, rule_id="API-REQ-007")
-            if r.submission_state == "NOT_SUBMITTED" and r.days:
-                domain_error(f"configuration.requests.{idx}", "未提交狀態不得包含排休日期",
-                             staff_id=r.staff_id, rule_id="API-REQ-009")
-            unique((d.date for d in r.days), "request date")
-            for day_idx, d in enumerate(r.days):
-                path = f"configuration.requests.{idx}.days.{day_idx}"
-                weekday = (d.date.weekday() + 1) % 7
-                allowed = {s for day, s in open_cells if day == weekday}
-                off = unique(d.off_shift_ids, "off shift")
-                if d.date.isoformat()[:7] != month or d.date in special_dates:
-                    domain_error(path, "排休日期超出月份或為特殊休診日",
-                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-007")
-                if not off <= allowed:
-                    bad_shift = min(off - allowed)
-                    domain_error(path, "排休班別超出當日營業範圍",
-                                 staff_id=r.staff_id, day=d.date, shift_id=bad_shift, rule_id="API-REQ-007")
-                if d.kind == "FULL_OFF" and off:
-                    domain_error(path, "全天排休不得指定個別休假班別",
-                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-008")
-                if d.kind == "PARTIAL_OFF" and not (off and off < allowed):
-                    domain_error(path, "部分排休須選取當日營業班別的真子集",
-                                 staff_id=r.staff_id, day=d.date, rule_id="CPF-REQ-011")
+    @model_validator(mode="after")
+    def validate_clinic(self):
+        self._validate_clinic_references()
         return self
 
     def check_coverage(self, opened):
@@ -402,3 +371,115 @@ class Configuration(Payload):
                 domain_error(f"configuration.coverage.dailyDistinctMinimums.{idx}",
                              "每日最低不同人數引用未開班之職務或星期", rule_id="API-REQ-002")
         return role_limits, shared_limits
+
+
+class MonthlyLeavePayload(Payload):
+    month: Month
+    closed_dates: list[date] = Field(default_factory=list)
+    requests: list[Request] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_month_bounds(self):
+        date.fromisoformat(self.month + "-01")
+        special_dates = unique(self.closed_dates, "closed date")
+        for d in special_dates:
+            if d.isoformat()[:7] != self.month:
+                domain_error("configuration.period.closedDates", "特殊休診日期超出排班月份", day=d, rule_id="API-REQ-007")
+        unique((r.staff_id for r in self.requests), "staff request")
+        for idx, r in enumerate(self.requests):
+            if r.submission_state == "NOT_SUBMITTED" and r.days:
+                domain_error(f"configuration.requests.{idx}", "未提交狀態不得包含排休日期",
+                             staff_id=r.staff_id, rule_id="API-REQ-009")
+            unique((d.date for d in r.days), "request date")
+            for day_idx, d in enumerate(r.days):
+                path = f"configuration.requests.{idx}.days.{day_idx}"
+                if d.date.isoformat()[:7] != self.month or d.date in special_dates:
+                    domain_error(path, "排休日期超出月份或為特殊休診日",
+                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-007")
+                if d.kind == "FULL_OFF" and d.off_shift_ids:
+                    domain_error(path, "全天排休不得指定個別休假班別",
+                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-008")
+        return self
+
+
+class Configuration(ClinicSettingsPayload):
+    period: Period
+    requests: list[Request]
+
+    @model_validator(mode="after")
+    def validate_clinic(self):
+        return self
+
+    @model_validator(mode="after")
+    def references(self):
+        staff_ids, open_cells = self._validate_clinic_references()
+        month = self.period.month
+        date.fromisoformat(month + "-01")
+        special_dates = unique(self.period.closed_dates, "closed date")
+        for d in special_dates:
+            if d.isoformat()[:7] != month:
+                domain_error("configuration.period.closedDates", "特殊休診日期超出排班月份", day=d, rule_id="API-REQ-007")
+        unique((r.staff_id for r in self.requests), "staff request")
+        for idx, r in enumerate(self.requests):
+            if r.staff_id not in staff_ids:
+                domain_error(f"configuration.requests.{idx}", "排休引用未知員工", staff_id=r.staff_id, rule_id="API-REQ-007")
+            if r.submission_state == "NOT_SUBMITTED" and r.days:
+                domain_error(f"configuration.requests.{idx}", "未提交狀態不得包含排休日期",
+                             staff_id=r.staff_id, rule_id="API-REQ-009")
+            unique((d.date for d in r.days), "request date")
+            for day_idx, d in enumerate(r.days):
+                path = f"configuration.requests.{idx}.days.{day_idx}"
+                weekday = (d.date.weekday() + 1) % 7
+                allowed = {s for day, s in open_cells if day == weekday}
+                off = unique(d.off_shift_ids, "off shift")
+                if d.date.isoformat()[:7] != month or d.date in special_dates:
+                    domain_error(path, "排休日期超出月份或為特殊休診日",
+                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-007")
+                if not off <= allowed:
+                    bad_shift = min(off - allowed)
+                    domain_error(path, "排休班別超出當日營業範圍",
+                                 staff_id=r.staff_id, day=d.date, shift_id=bad_shift, rule_id="API-REQ-007")
+                if d.kind == "FULL_OFF" and off:
+                    domain_error(path, "全天排休不得指定個別休假班別",
+                                 staff_id=r.staff_id, day=d.date, rule_id="API-REQ-008")
+                if d.kind == "PARTIAL_OFF" and not (off and off < allowed):
+                    domain_error(path, "部分排休須選取當日營業班別的真子集",
+                                 staff_id=r.staff_id, day=d.date, rule_id="CPF-REQ-011")
+        return self
+
+
+def combine_configuration(
+    clinic_settings: ClinicSettingsPayload | dict,
+    monthly_leave: MonthlyLeavePayload | dict,
+) -> Configuration:
+    clinic_data = (
+        clinic_settings.model_dump(mode="json", by_alias=True)
+        if isinstance(clinic_settings, ClinicSettingsPayload)
+        else dict(clinic_settings)
+    )
+    leave_data = (
+        monthly_leave.model_dump(mode="json", by_alias=True)
+        if isinstance(monthly_leave, MonthlyLeavePayload)
+        else dict(monthly_leave)
+    )
+    merged = {
+        **clinic_data,
+        "period": {
+            "month": leave_data["month"],
+            "closedDates": list(leave_data.get("closedDates", ())),
+        },
+        "requests": list(leave_data.get("requests", ())),
+    }
+    return Configuration.model_validate(merged)
+
+
+def split_configuration(config: Configuration | dict) -> tuple[dict, dict]:
+    data = config.model_dump(mode="json", by_alias=True) if isinstance(config, Configuration) else dict(config)
+    period = data.get("period") or {}
+    clinic = {k: v for k, v in data.items() if k not in ("period", "requests")}
+    leave = {
+        "month": period.get("month", ""),
+        "closedDates": list(period.get("closedDates", ())),
+        "requests": list(data.get("requests", ())),
+    }
+    return clinic, leave
