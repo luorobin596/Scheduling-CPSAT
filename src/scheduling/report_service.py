@@ -28,13 +28,16 @@ SUPPORTED_REPORT_TEMPLATE_VERSIONS = frozenset(get_args(ReportTemplateVersion))
 class ReportService:
     """Coordinates frozen report creation (data -> html), snapshot-bound retry, and startup recovery."""
 
-    def __init__(self, repository: Repository) -> None:
+    def __init__(self, repository: Any) -> None:
         self.repository = repository
         self.last_recovery: dict[str, list[str]] | None = None
 
     def start(self) -> dict[str, list[str]]:
         """Recover stale BUILDING report artifacts to PENDING on startup."""
-        self.last_recovery = self.repository.recover_reports_on_startup()
+        if hasattr(self.repository, "recover_reports_on_startup"):
+            self.last_recovery = self.repository.recover_reports_on_startup()
+        else:
+            self.last_recovery = {"requeuedHtmlReportIds": []}
         return self.last_recovery
 
     def stop(self) -> None:

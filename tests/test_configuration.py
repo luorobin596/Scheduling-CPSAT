@@ -80,10 +80,17 @@ def test_configuration_http_roundtrip(tmp_path, artificial):
     import asyncio
     import httpx
     from scheduling.api import create_app
+    from scheduling.auth import SESSION_COOKIE_NAME
+    from tests.conftest import bind_session_for_workspace
 
     async def verify():
-        transport = httpx.ASGITransport(app=create_app(tmp_path / "http.sqlite3"))
-        async with httpx.AsyncClient(transport=transport, base_url="http://local") as client:
+        db_path = tmp_path / "http.sqlite3"
+        app = create_app(db_path)
+        token = bind_session_for_workspace(db_path)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://local", cookies={SESSION_COOKIE_NAME: token}
+        ) as client:
             read = await client.get("/api/configuration", params={"month": "2026-11"})
             assert read.json()["data"]["configurationId"] is None
             assert read.json()["data"]["configuration"]["presentation"]["sourceColors"]["personal"] == "#cfe2f3"
@@ -128,7 +135,8 @@ def test_http_structured_domain_error_locates_fixed_assignment(tmp_path, artific
     import asyncio
     import httpx
     from scheduling.api import create_app
-    from tests.conftest import uid
+    from scheduling.auth import SESSION_COOKIE_NAME
+    from tests.conftest import bind_session_for_workspace, uid
 
     artificial["staff"][0]["availableWeekly"] = []
     artificial["fixedAssignments"] = [{
@@ -137,8 +145,14 @@ def test_http_structured_domain_error_locates_fixed_assignment(tmp_path, artific
     }]
 
     async def verify():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path / "domain.db")),
-                                     base_url="http://local") as client:
+        db_path = tmp_path / "domain.db"
+        app = create_app(db_path)
+        token = bind_session_for_workspace(db_path)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://local",
+            cookies={SESSION_COOKIE_NAME: token},
+        ) as client:
             response = await client.put("/api/configuration", headers={"Idempotency-Key": "fixed-err"},
                                         json={"configuration": artificial, "baseConfigurationId": None})
             assert response.status_code == 422
@@ -154,7 +168,8 @@ def test_http_conflict_locates_person_date_and_shift(tmp_path, artificial):
     import asyncio
     import httpx
     from scheduling.api import create_app
-    from tests.conftest import uid
+    from scheduling.auth import SESSION_COOKIE_NAME
+    from tests.conftest import bind_session_for_workspace, uid
 
     artificial["shifts"].append({**artificial["shifts"][0],"shiftId":uid(6)})
     artificial["calendar"]["weeklyOpen"]=[{"weekday":1,"shiftIds":[uid(1),uid(6)]}]
@@ -162,8 +177,14 @@ def test_http_conflict_locates_person_date_and_shift(tmp_path, artificial):
         {"date":"2026-11-02","kind":"PARTIAL_OFF","offShiftIds":[uid(1)]}]}]
 
     async def verify():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path/"test.db")),
-                                     base_url="http://local") as client:
+        db_path = tmp_path / "test.db"
+        app = create_app(db_path)
+        token = bind_session_for_workspace(db_path)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://local",
+            cookies={SESSION_COOKIE_NAME: token},
+        ) as client:
             response=await client.put("/api/configuration",headers={"Idempotency-Key":"conflict"},
                                       json={"configuration":artificial,"baseConfigurationId":None})
             assert response.status_code==422

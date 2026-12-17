@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from tests.conftest import authenticated_client
 
 from scheduling.api import create_app
 from scheduling.backfill import solve_full_month
@@ -240,7 +241,7 @@ def test_two_versions_restore_historical_snapshots_after_restart_and_reject_cros
 
     # Simulate restart: create a brand-new FastAPI app pointing at the same SQLite DB
     app = create_app(db_path, start_executor=False)
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         # 1. List runs for 2026-11: returns ONLY the 3 LOCAL runs (not other_scope), even with spoofed header/query
         listed = client.get(
             f"/api/runs?month=2026-11&page=1&pageSize=20&workspaceId={other_scope}",

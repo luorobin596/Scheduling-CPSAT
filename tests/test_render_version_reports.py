@@ -13,6 +13,7 @@ import time
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from tests.conftest import authenticated_client
 
 from scheduling.api import create_app
 from scheduling.backfill import solve_full_month
@@ -615,7 +616,7 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
     )
 
     app = create_app(db_path, start_executor=False)
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         # 1. Unpublished run -> 409 RESULT_NOT_FINALIZED
         r_unpub = client.post(f"/api/runs/{queued_run['runId']}/report")
         assert r_unpub.status_code == 409
@@ -860,7 +861,7 @@ def test_review_hardening_status_codes_html_failed_retry_and_security_headers(tm
     rid = rep["reportId"]
 
     app = create_app(db_path, start_executor=False)
-    with TestClient(app) as client:
+    with authenticated_client(app) as client:
         # Unsupported templateVersion -> 422
         r_bad_tpl = client.post(f"/api/runs/{run['runId']}/report", json={"templateVersion": "report-99"})
         assert r_bad_tpl.status_code == 422
