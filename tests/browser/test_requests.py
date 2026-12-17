@@ -2,10 +2,12 @@ from copy import deepcopy
 
 from playwright.sync_api import expect
 
+from tests.browser.conftest import login_fresh_account, seed_split_config
 from tests.conftest import uid
 
 
-def test_leave_calendar_saves_each_staff_member(page, live_url, artificial):
+def test_leave_calendar_saves_each_staff_member(page, live_url, live_db_path, artificial):
+    login_fresh_account(page, live_url, live_db_path)
     month = "2027-05"
     artificial["period"]["month"] = month
     shifts = artificial["shifts"]
@@ -22,12 +24,7 @@ def test_leave_calendar_saves_each_staff_member(page, live_url, artificial):
     first = artificial["staff"][0]
     first["availableWeekly"] = weekly
     artificial["staff"].append({**first, "staffId": uid(84), "name": "人工乙"})
-    response = page.request.put(
-        live_url + "/api/configuration",
-        data={"baseConfigurationId": None, "configuration": artificial},
-        headers={"Idempotency-Key": "setup-leave"},
-    )
-    assert response.ok, response.text()
+    seed_split_config(page, live_url, artificial)
 
     page.goto(f"{live_url}/settings?month={month}")
     group = page.get_by_role("group", name="個人月排休")
@@ -40,21 +37,21 @@ def test_leave_calendar_saves_each_staff_member(page, live_url, artificial):
     calendar.get_by_role("button", name="2027-05-03", exact=True).click()
     calendar.get_by_role("button", name="2027-05-10", exact=True).click()
     group.get_by_role("button", name="儲存排休").click()
-    expect(group.get_by_role("status")).to_have_text("已儲存全部設定")
+    expect(group.get_by_role("status")).to_have_text("已覆寫儲存當月排休設定")
 
     group.get_by_label("半天休", exact=True).check()
     calendar.get_by_role("button", name="2027-05-17", exact=True).click()
     group.get_by_role("checkbox", name="休 人工晚", exact=True).check()
     expect(group.get_by_text("指定上班：人工早班、人工午")).to_be_visible()
     group.get_by_role("button", name="儲存排休").click()
-    expect(group.get_by_role("status")).to_have_text("已儲存全部設定")
+    expect(group.get_by_role("status")).to_have_text("已覆寫儲存當月排休設定")
 
     employee.select_option(label="人工乙")
     expect(calendar).to_have_count(0)
     group.get_by_label("全天休", exact=True).check()
     calendar.get_by_role("button", name="2027-05-24", exact=True).click()
     group.get_by_role("button", name="儲存排休").click()
-    expect(group.get_by_role("status")).to_have_text("已儲存全部設定")
+    expect(group.get_by_role("status")).to_have_text("已覆寫儲存當月排休設定")
 
     page.reload()
     employee.select_option(label="人工甲")

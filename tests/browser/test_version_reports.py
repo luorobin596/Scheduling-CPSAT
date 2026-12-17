@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from playwright.sync_api import expect
 
+from tests.browser.conftest import login_fresh_account
 from tests.browser.test_version_schedules import _make_browser_schedule_config
 
 
@@ -62,7 +63,8 @@ def _save_and_publish_run(
     return saved, detail
 
 
-def test_browser_historical_version_html_report_and_print_pdf(page, live_url):
+def test_browser_historical_version_html_report_and_print_pdf(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     month = "2029-10"
     cfg_alpha = _make_browser_schedule_config(
         month=month,
@@ -156,7 +158,8 @@ def test_browser_historical_version_html_report_and_print_pdf(page, live_url):
         print_page.close()
 
 
-def test_browser_report_failed_state_shows_alert_and_retry_recovers_without_new_run(page, live_url):
+def test_browser_report_failed_state_shows_alert_and_retry_recovers_without_new_run(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     month = "2029-11"
     cfg = _make_browser_schedule_config(
         month=month,

@@ -1,8 +1,19 @@
 :root {font-family: "Source Sans 3", system-ui, sans-serif; color: #193e39; background: #f6f8f5;}
 body {margin: 0;}
-header {display: flex; align-items: center; gap: 1.5rem; padding: 1.2rem clamp(1rem, 6vw, 6rem); background: #174d43; color: white;}
+header {display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem 1.5rem; padding: 1.2rem clamp(1rem, 6vw, 6rem); background: #174d43; color: white;}
 header a {font-weight: 700; color: inherit; text-decoration: none;}
 header span {font-size: .88rem;}
+.header-auth {display: inline-flex; align-items: center; gap: .75rem; margin-left: auto;}
+.auth-user-label {font-size: .9rem; color: #e2f1ec;}
+.auth-status-text {font-size: .88rem; color: #cfe2db;}
+.header-auth-btn {background: white; color: #164b41; border: 1px solid #aac2b8; border-radius: .5rem; font-weight: 700; padding: .55rem 1rem;}
+.header-auth-btn:hover:not(:disabled) {background: #e8f3ee;}
+.clinic-settings-toolbar {display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; padding: .75rem 1rem; margin: 1rem 0 .75rem; background: #eef3f0; border: 1px solid #c5d2ca; border-radius: .5rem;}
+.clinic-settings-fieldset {border: 0; margin: 1rem 0 0; padding: 0; min-inline-size: 0;}
+.clinic-settings-fieldset:disabled {opacity: .86;}
+.clinic-settings-fieldset:disabled input,
+.clinic-settings-fieldset:disabled select {background: #f0f4f2; color: #475d58;}
+.guest-mode-banner {padding: .75rem 1rem; margin: .75rem 0; background: #fff8e6; border: 1px solid #e0c37a; border-radius: .5rem; color: #5c4308;}
 main {max-width: 72rem; margin: 2rem auto; padding: 0 1rem;}
 h1 {font-size: clamp(1.8rem, 4vw, 2.6rem); letter-spacing: .04em;}
 nav a {display: inline-block; padding: .6rem 1rem; background: white; border: 1px solid #aac2b8; border-radius: .5rem; color: #164b41; text-decoration: none;}

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from playwright.sync_api import expect
 
+from tests.browser.conftest import login_fresh_account, seed_split_config, unlock_clinic_settings
 from tests.conftest import uid
 
 
@@ -123,26 +124,22 @@ def _make_fast_browser_month_config(
     }
 
 
-def _seed_config(page, live_url: str, config: dict) -> dict:
-    resp = page.request.put(
-        f"{live_url}/api/configuration",
-        headers={"Idempotency-Key": f"seed-{uuid4()}"},
-        data={"baseConfigurationId": None, "configuration": config},
-    )
-    assert resp.status == 200, resp.text()
-    return resp.json()["data"]
-
-
-def test_missing_requests_cancel_confirm_and_lost_response_replay_in_browser(page, live_url):
+def test_missing_requests_cancel_confirm_and_lost_response_replay_in_browser(page, live_url, live_db_path):
     """Tasks 1.1 & 1.2 (UI-REQ-015 / API-REQ-009): 2 missing -> cancel no run -> confirm with lost-response replay -> 1 run."""
+    login_fresh_account(page, live_url, live_db_path)
     month = "2029-01"
-    _seed_config(page, live_url, _make_fast_browser_month_config(month=month, unsubmitted_indices=(0, 1)))
+    seed_split_config(
+        page,
+        live_url,
+        _make_fast_browser_month_config(month=month, unsubmitted_indices=(0, 1)),
+        save_leave=True,
+    )
 
     page.goto(f"{live_url}/settings?month={month}")
-    expect(page.get_by_role("button", name="執行排班")).to_be_enabled()
+    expect(page.get_by_role("button", name="開始排班")).to_be_enabled()
 
     # 1. Click launch -> 409 shows alertdialog listing month and BOTH unsubmitted staff
-    page.get_by_role("button", name="執行排班").click()
+    page.get_by_role("button", name="開始排班").click()
     dialog = page.get_by_role("alertdialog")
     expect(dialog).to_be_visible()
     expect(dialog).to_contain_text(month)
@@ -157,7 +154,7 @@ def test_missing_requests_cancel_confirm_and_lost_response_replay_in_browser(pag
     assert runs_after_cancel["total"] == 0
 
     # 2b. Reopen and dismiss via Escape key (WCAG keyboard dismissal) -> ZERO runs created
-    page.get_by_role("button", name="執行排班").click()
+    page.get_by_role("button", name="開始排班").click()
     expect(dialog).to_be_visible()
     expect(dialog).to_be_focused()
     page.keyboard.press("Escape")
@@ -165,7 +162,7 @@ def test_missing_requests_cancel_confirm_and_lost_response_replay_in_browser(pag
     expect(page.locator("#section-requests")).to_be_focused()
 
     # 3. Open dialog again, then simulate lost response AFTER backend creates run on first confirmed submit
-    page.get_by_role("button", name="執行排班").click()
+    page.get_by_role("button", name="開始排班").click()
     expect(dialog).to_be_visible()
 
     confirmed_keys: list[str] = []
@@ -211,29 +208,29 @@ def test_missing_requests_cancel_confirm_and_lost_response_replay_in_browser(pag
     # Verify only ONE run exists for this month and original submissionState remains NOT_SUBMITTED
     runs_after_confirm = page.request.get(f"{live_url}/api/runs?month={month}").json()["data"]
     assert runs_after_confirm["total"] == 1
-    saved_cfg = page.request.get(f"{live_url}/api/configuration?month={month}").json()["data"]["configuration"]
-    assert all(r["submissionState"] == "NOT_SUBMITTED" for r in saved_cfg["requests"])
+    saved_leave = page.request.get(f"{live_url}/api/monthly-leaves?month={month}").json()["data"]
+    assert all(r["submissionState"] == "NOT_SUBMITTED" for r in saved_leave["requests"])
 
 
-def test_leave_return_transient_retry_and_terminal_poll_stop(page, live_url):
+def test_leave_return_transient_retry_and_terminal_poll_stop(page, live_url, live_db_path):
     """Task 2.2: launch, poll to terminal, verify polling stops, leave & return, and transient network retry."""
+    login_fresh_account(page, live_url, live_db_path)
     month = "2029-02"
     config = _make_fast_browser_month_config(month=month, unsubmitted_indices=())
     first_slot = config["coverage"]["slots"][0]
     config["coverage"]["dailyDistinctMinimums"] = [
         {"weekday": first_slot["weekday"], "roleId": first_slot["roleId"], "minimumCount": 1}
     ]
-    legacy = _seed_config(page, live_url, config)
+    seed_split_config(page, live_url, config, save_leave=True)
 
     page.goto(f"{live_url}/settings?month={month}")
-    expect(page.get_by_text("這個月份就會改由系統推算", exact=False)).to_be_visible()
-    expect(page.get_by_role("button", name="執行排班")).to_be_disabled()
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
-    current = page.request.get(f"{live_url}/api/configuration?month={month}").json()["data"]
-    assert current["configurationId"] != legacy["configurationId"]
-    assert current["configuration"]["coverage"]["dailyDistinctMinimums"] is None
-    page.get_by_role("button", name="執行排班").click()
+    unlock_clinic_settings(page)
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("status")).to_have_text("已完成編輯並覆寫儲存診所設定參數")
+    current = page.request.get(f"{live_url}/api/clinic-settings").json()["data"]
+    assert current["clinicSettings"]["coverage"]["dailyDistinctMinimums"] is None
+
+    page.get_by_role("button", name="開始排班").click()
     expect(page).to_have_url(re.compile(r"/runs/[0-9a-f-]+$"))
     run_url = page.url
     run_id = run_url.rsplit("/", 1)[-1]
@@ -278,13 +275,19 @@ def test_leave_return_transient_retry_and_terminal_poll_stop(page, live_url):
     page.unroute(f"**/api/runs/{run_id}", flaky_get)
 
 
-def test_browser_distinguishes_infeasible_feasible_timeout_and_interrupted(page, live_url):
+def test_browser_distinguishes_infeasible_feasible_timeout_and_interrupted(page, live_url, live_db_path):
     """Tasks 2.2 & 2.3: real INFEASIBLE run + clear visual distinction for FEASIBLE, NO_SOLUTION_FOUND, INTERRUPTED."""
+    login_fresh_account(page, live_url, live_db_path)
     # 1. Real INFEASIBLE run through browser
     month = "2029-03"
-    _seed_config(page, live_url, _make_fast_browser_month_config(month=month, infeasible=True))
+    seed_split_config(
+        page,
+        live_url,
+        _make_fast_browser_month_config(month=month, infeasible=True),
+        save_leave=True,
+    )
     page.goto(f"{live_url}/settings?month={month}")
-    page.get_by_role("button", name="執行排班").click()
+    page.get_by_role("button", name="開始排班").click()
     expect(page).to_have_url(re.compile(r"/runs/[0-9a-f-]+$"))
     expect(page.locator(".run-headline")).to_contain_text("已完成（COMPLETED）", timeout=20_000)
     expect(page.locator(".run-headline")).to_contain_text("已證明無解（INFEASIBLE）")

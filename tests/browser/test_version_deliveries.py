@@ -21,6 +21,7 @@ from urllib.request import urlopen
 from playwright.sync_api import expect
 import pytest
 
+from tests.browser.conftest import login_fresh_account
 from tests.browser.test_version_reports import _save_and_publish_run
 from tests.browser.test_version_schedules import _make_browser_schedule_config
 from tests.test_deliver_selected_report import LocalSmtpDouble
@@ -40,11 +41,16 @@ def smtp_live_server(tmp_path):
     data_dir.mkdir()
     port = _reserve_port()
     url = f"http://127.0.0.1:{port}"
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [str(root), str(root / "src")]
+    if existing_pp:
+        pp_parts.append(existing_pp)
 
     with LocalSmtpDouble() as smtp:
         env = {
             **os.environ,
             "SCHEDULING_DATA_DIR": str(data_dir),
+            "PYTHONPATH": os.pathsep.join(pp_parts),
             "SMTP_HOST": smtp.host,
             "SMTP_PORT": str(smtp.port),
             "SMTP_FROM": "clinic@example.test",
@@ -55,9 +61,7 @@ def smtp_live_server(tmp_path):
                 sys.executable,
                 "-m",
                 "uvicorn",
-                "scheduling.api:app",
-                "--app-dir",
-                str(root / "src"),
+                "tests.browser.test_server:app",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -74,7 +78,7 @@ def smtp_live_server(tmp_path):
                 if proc.poll() is not None:
                     raise RuntimeError(f"SMTP test server exited prematurely with code {proc.returncode}")
                 try:
-                    with urlopen(f"{url}/api/configuration?month=2029-12", timeout=1) as resp:
+                    with urlopen(f"{url}/api/auth/me", timeout=1) as resp:
                         if resp.status == 200:
                             break
                 except (URLError, OSError):
@@ -82,7 +86,7 @@ def smtp_live_server(tmp_path):
                 if monotonic() > deadline:
                     raise RuntimeError("SMTP test server did not start in time")
                 sleep(0.05)
-            yield url, smtp
+            yield url, smtp, data_dir / "scheduling.sqlite3"
         finally:
             proc.terminate()
             try:
@@ -93,7 +97,8 @@ def smtp_live_server(tmp_path):
 
 
 def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend(page, smtp_live_server):
-    url, smtp = smtp_live_server
+    url, smtp, db_path = smtp_live_server
+    login_fresh_account(page, url, db_path)
     month = "2029-12"
 
     cfg_alpha = _make_browser_schedule_config(
@@ -213,7 +218,8 @@ def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend
     expect(report_panel).to_contain_text("本版寄送紀錄（共 0 筆）", timeout=10000)
 
 
-def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, live_url):
+def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     month = "2030-01"
     cfg = _make_browser_schedule_config(
         month=month,

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from playwright.sync_api import expect
 
+from tests.browser.conftest import login_fresh_account
 from tests.conftest import uid
 
 
@@ -165,8 +166,9 @@ def _save_and_run_until_done(page, live_url: str, config: dict, *, base_id: str 
     raise AssertionError(f"Run {run_id} did not finish in time")
 
 
-def test_switch_two_versions_restores_names_role_colors_closures_and_shortfalls(page, live_url):
+def test_switch_two_versions_restores_names_role_colors_closures_and_shortfalls(page, live_url, live_db_path):
     """Tasks 1.1, 1.2, 1.3 (UI-REQ-004/005/017/020): switch Alpha <-> Beta and verify snapshot fidelity."""
+    login_fresh_account(page, live_url, live_db_path)
     month = "2029-07"  # 2029-07-01 Sun .. 2029-07-31 Tue (31 in-month days + cross-week boundary)
     p1, p2, pt1 = uid(931), uid(932), uid(933)
 
@@ -265,8 +267,9 @@ def test_switch_two_versions_restores_names_role_colors_closures_and_shortfalls(
     expect(page.locator("td[data-source='role-closure']")).to_have_count(0)
 
 
-def test_narrow_viewport_sticky_bidirectional_scroll_pre_rest_sources_and_failed_version(page, live_url):
+def test_narrow_viewport_sticky_bidirectional_scroll_pre_rest_sources_and_failed_version(page, live_url, live_db_path):
     """Task 1.2 & 1.3 (UI-REQ-010/017/020): sticky headers/columns on narrow scroll, pre-rest partial/unfilled, failed run view."""
+    login_fresh_account(page, live_url, live_db_path)
     month = "2029-08"
     s_a, s_b, s_c = str(uuid4()), str(uuid4()), str(uuid4())
     r_ortho, r_peds = str(uuid4()), str(uuid4())

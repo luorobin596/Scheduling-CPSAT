@@ -1,4 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from "react";
+import {useAuth} from "./auth";
 import {ReportDeliveryPanel} from "./ReportDeliveryPanel";
 import {
   artifactStateLabel,
@@ -49,6 +50,9 @@ function formatCreatedAt(iso: string): string {
 }
 
 export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
+  const {status: authStatus, requestHeaders} = useAuth();
+  const isAuthenticated = authStatus === "authenticated";
+
   const [month, setMonth] = useState(() => urlMonth ?? "");
   const [page, setPage] = useState(1);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
@@ -96,6 +100,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
 
   // Fetch version list whenever month or page changes (never re-fetch just for clicking a version in same month!)
   useEffect(() => {
+    if (authStatus === "loading") return;
     if (!month) {
       setVersions([]);
       setTotalVersions(0);
@@ -107,7 +112,10 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     setVersionsLoading(true);
     setVersionsError("");
 
-    fetch(`/api/runs?month=${encodeURIComponent(month)}&page=${page}&pageSize=${PAGE_SIZE}`, {signal: abort.signal})
+    fetch(`/api/runs?month=${encodeURIComponent(month)}&page=${page}&pageSize=${PAGE_SIZE}`, {
+      headers: requestHeaders(),
+      signal: abort.signal,
+    })
       .then(async response => {
         let body: RunListEnvelope | null = null;
         try {
@@ -147,10 +155,11 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       });
 
     return () => abort.abort();
-  }, [month, page]);
+  }, [authStatus, month, page, requestHeaders]);
 
   // Fetch selected run detail (always from that runId's immutable snapshot!)
   useEffect(() => {
+    if (authStatus === "loading") return;
     if (!selectedRunId) {
       setRunDetail(null);
       setDetailError("");
@@ -161,7 +170,10 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     setDetailLoading(true);
     setDetailError("");
 
-    fetch(`/api/runs/${encodeURIComponent(selectedRunId)}`, {signal: abort.signal})
+    fetch(`/api/runs/${encodeURIComponent(selectedRunId)}`, {
+      headers: requestHeaders(),
+      signal: abort.signal,
+    })
       .then(async response => {
         let body: RunDetailEnvelope | null = null;
         try {
@@ -197,7 +209,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       });
 
     return () => abort.abort();
-  }, [selectedRunId]);
+  }, [authStatus, requestHeaders, selectedRunId]);
 
   // Strictly gate detail display against selectedRunId so stale cross-version snapshots never flash!
   const activeDetail = runDetail && runDetail.runId === selectedRunId ? runDetail : null;
@@ -233,6 +245,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
 
     fetch(`/api/runs/${encodeURIComponent(targetRunId)}/report`, {
       method: "POST",
+      headers: requestHeaders(),
       signal: abort.signal,
     })
       .then(async response => {
@@ -262,7 +275,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       });
 
     return () => abort.abort();
-  }, [activeDetail?.runId, activeDetail?.hasFinalSolution, activeDetail?.report, hasResumablePendingReport]);
+  }, [activeDetail?.runId, activeDetail?.hasFinalSolution, activeDetail?.report, hasResumablePendingReport, requestHeaders]);
 
   // Poll selected version's report state ONLY while actively BUILDING (never loop forever on FAILED HTML or idle PENDING)
   const reportInProgress = Boolean(
@@ -285,7 +298,10 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       timer = window.setTimeout(() => {
         if (!active) return;
         currentAbort = new AbortController();
-        fetch(`/api/runs/${encodeURIComponent(targetRunId)}`, {signal: currentAbort.signal})
+        fetch(`/api/runs/${encodeURIComponent(targetRunId)}`, {
+          headers: requestHeaders(),
+          signal: currentAbort.signal,
+        })
           .then(async response => {
             if (!active) return;
             if (response.status === 404) return;
@@ -325,7 +341,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       if (timer !== undefined) window.clearTimeout(timer);
       currentAbort?.abort();
     };
-  }, [reportInProgress, activeDetail?.runId]);
+  }, [reportInProgress, activeDetail?.runId, requestHeaders]);
 
   async function handleCreateReport() {
     if (!activeDetail) return;
@@ -338,6 +354,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     try {
       const response = await fetch(`/api/runs/${encodeURIComponent(targetRunId)}/report`, {
         method: "POST",
+        headers: requestHeaders(),
         signal: abort.signal,
       });
       const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
@@ -371,6 +388,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     try {
       const response = await fetch(`/api/reports/${encodeURIComponent(targetReportId)}/retry`, {
         method: "POST",
+        headers: requestHeaders(),
         signal: abort.signal,
       });
       const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
@@ -389,6 +407,42 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       if (!abort.signal.aborted && selectedRunIdRef.current === targetRunId) {
         setReportBusy(false);
       }
+    }
+  }
+
+  async function openGuestReport(htmlUrl: string, autoPrint: boolean) {
+    setReportError("");
+    try {
+      const response = await fetch(htmlUrl, {headers: requestHeaders()});
+      if (!response.ok) {
+        setReportError("無法讀取訪客暫存網頁報告，請確認頁面未重新開啟或工作階段尚未逾時");
+        return;
+      }
+      const html = await response.text();
+      const blob = new Blob([html], {type: "text/html;charset=utf-8"});
+      const blobUrl = URL.createObjectURL(blob);
+      const win = window.open(blobUrl, "_blank");
+      if (!win) {
+        URL.revokeObjectURL(blobUrl);
+        setReportError("瀏覽器封鎖了彈出視窗，請允許本網站開啟新分頁後再試");
+        return;
+      }
+      if (autoPrint) {
+        win.addEventListener(
+          "load",
+          () => {
+            try {
+              win.print();
+            } catch {
+              // Ignore print cancellation
+            }
+          },
+          {once: true},
+        );
+      }
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } catch {
+      setReportError("讀取訪客網頁報告時連線失敗，請重試");
     }
   }
 
@@ -523,7 +577,8 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
             <strong>{outcomeLabel(activeDetail.outcome, activeDetail.solverInfo?.status)}</strong>
           </p>
           <p>
-            停止原因：{activeDetail.stopReason ?? "—"} · 設定版本：{activeDetail.configurationId}
+            停止原因：{activeDetail.stopReason ?? "—"} · 設定快照：
+            {activeDetail.configurationId ?? activeDetail.inputHash.slice(0, 12)}
           </p>
           {activeDetail.hasNormalCheckpoint && (
             <p className="warning-banner">
@@ -550,7 +605,8 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
           <div className="schedule-header-card">
             <h2>{model.month} 月班表</h2>
             <p className="schedule-meta">
-              版本：<code>{activeDetail.runId}</code> · 設定版本：<code>{activeDetail.configurationId}</code> ·{" "}
+              版本：<code>{activeDetail.runId}</code> · 設定快照：
+              <code>{activeDetail.configurationId ?? activeDetail.inputHash.slice(0, 12)}</code> ·{" "}
               {outcomeLabel(activeDetail.outcome, activeDetail.solverInfo?.status)}（已證明前綴{" "}
               {activeDetail.provenPrefixLength} / 19） · 日期範圍：{model.firstDate} 至 {model.lastDate}（共{" "}
               {model.rows.length} 天）
@@ -630,26 +686,44 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
                   </div>
                 )}
                 <div className="action-bar">
-                  {activeDetail.report.htmlState === "READY" && (
-                    <>
-                      <a
-                        className="btn-link"
-                        href={activeDetail.report.htmlUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        開啟本版網頁報告
-                      </a>
-                      <a
-                        className="btn-link"
-                        href={activeDetail.report.printUrl ?? `${activeDetail.report.htmlUrl}?print=1`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        列印／另存 PDF
-                      </a>
-                    </>
-                  )}
+                  {activeDetail.report.htmlState === "READY" &&
+                    (isAuthenticated ? (
+                      <>
+                        <a
+                          className="btn-link"
+                          href={activeDetail.report.htmlUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          開啟本版網頁報告
+                        </a>
+                        <a
+                          className="btn-link"
+                          href={activeDetail.report.printUrl ?? `${activeDetail.report.htmlUrl}?print=1`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          列印／另存 PDF
+                        </a>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => void openGuestReport(activeDetail.report!.htmlUrl, false)}
+                        >
+                          開啟本版網頁報告
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={() => void openGuestReport(activeDetail.report!.htmlUrl, true)}
+                        >
+                          列印／另存 PDF
+                        </button>
+                      </>
+                    ))}
                   {activeDetail.report.htmlState === "FAILED" && (
                     <button type="button" onClick={handleRetryReport} disabled={reportBusy}>
                       {reportBusy ? "正在重試本版報告…" : "重試產生本版報告"}
@@ -662,11 +736,17 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
                   )}
                 </div>
 
-                <ReportDeliveryPanel
-                  key={activeDetail.report.reportId}
-                  report={activeDetail.report}
-                  formatCreatedAt={formatCreatedAt}
-                />
+                {isAuthenticated ? (
+                  <ReportDeliveryPanel
+                    key={activeDetail.report.reportId}
+                    report={activeDetail.report}
+                    formatCreatedAt={formatCreatedAt}
+                  />
+                ) : (
+                  <p className="guest-mode-banner" role="note">
+                    目前為未登入訪客模式：可完整檢視月班表與網頁報告（含列印／另存 PDF），關閉網頁後資料將清除。登入 Google 帳號後可使用歷史保存與寄送功能。
+                  </p>
+                )}
               </>
             ) : (
               <div className="action-bar">

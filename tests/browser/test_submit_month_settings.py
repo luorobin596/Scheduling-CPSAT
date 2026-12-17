@@ -7,6 +7,7 @@ import re
 
 from playwright.sync_api import expect
 
+from tests.browser.conftest import login_fresh_account, seed_split_config, unlock_clinic_settings
 from tests.conftest import uid
 
 
@@ -99,14 +100,10 @@ def _three_shift_month_config(artificial: dict, *, month: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, live_url, artificial):
+def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, live_url, live_db_path, artificial):
+    login_fresh_account(page, live_url, live_db_path)
     cfg = _three_shift_month_config(artificial, month="2028-01")
-    setup = page.request.put(
-        live_url + "/api/configuration",
-        data={"baseConfigurationId": None, "configuration": cfg},
-        headers={"Idempotency-Key": "setup-t10-full"},
-    )
-    assert setup.ok
+    seed_split_config(page, live_url, cfg)
 
     page.goto(live_url + "/settings?month=2028-01")
 
@@ -124,7 +121,7 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     expect(closure_group.get_by_role("alert")).to_contain_text("人工甲（2028-01-11）")
 
     # Save is blocked while leave overlaps closed date; user can clear 2028-01-11 directly in the UI
-    page.get_by_role("button", name="儲存全部設定").click()
+    page.get_by_role("button", name="儲存排休").click()
     expect(page.get_by_role("alert", name="設定錯誤摘要")).to_contain_text("特殊休診日")
     group.get_by_role("button", name="2028-01-11 全天休 · 休診").click()
     group.get_by_role("button", name="清除此日").click()
@@ -140,7 +137,7 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     group.get_by_label("休 午診").check()
     group.get_by_label("休 晚診").check()
     expect(group.get_by_text("已勾選當日全部班別")).to_be_visible()
-    page.get_by_role("button", name="儲存全部設定").click()
+    page.get_by_role("button", name="儲存排休").click()
     expect(page.get_by_role("alert", name="設定錯誤摘要")).to_contain_text("真子集")
 
     # Uncheck 晚診 -> off A + B derives required C, which conflicts with Monday availability (staff + date + shift)
@@ -151,7 +148,7 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     expect(group.get_by_role("alert")).to_contain_text("晚診")
 
     # Attempting to save with availability conflict triggers backend 422 locating person, date, shift
-    page.get_by_role("button", name="儲存全部設定").click()
+    page.get_by_role("button", name="儲存排休").click()
     summary = page.get_by_role("alert", name="設定錯誤摘要")
     expect(summary).to_contain_text("人工甲")
     expect(summary).to_contain_text("2028-01-03")
@@ -173,10 +170,10 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     expect(group.get_by_role("button", name="2028-01-18", exact=True)).to_have_attribute("aria-pressed", "false")
 
     # Leave 人工乙 completely untouched -> must remain NOT_SUBMITTED!
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.get_by_role("button", name="儲存排休").click()
+    expect(page.get_by_role("status")).to_have_text("已覆寫儲存當月排休設定")
 
-    # Reload and verify BOTH rendered DOM state and persisted API contract
+    # Reload and verify BOTH rendered DOM state and persisted split monthly-leave API contract
     page.reload()
     expect(page.get_by_role("group", name="特殊全院休診").get_by_text("2028-01-11（額外給假）")).to_be_visible()
     reloaded_group = page.get_by_role("group", name="個人月排休")
@@ -187,9 +184,9 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
     expect(reloaded_group.get_by_role("button", name="2028-01-03 全天休")).to_be_visible()
     expect(reloaded_group.get_by_role("button", name="2028-01-04 休 早診")).to_be_visible()
 
-    data = page.request.get(live_url + "/api/configuration?month=2028-01").json()["data"]
-    assert data["configuration"]["period"]["closedDates"] == ["2028-01-11"]
-    reqs = {r["staffId"]: r for r in data["configuration"]["requests"]}
+    data = page.request.get(live_url + "/api/monthly-leaves?month=2028-01").json()["data"]
+    assert data["closedDates"] == ["2028-01-11"]
+    reqs = {r["staffId"]: r for r in data["requests"]}
     assert reqs[uid(4)]["submissionState"] == "SUBMITTED"
     assert sorted(d["date"] for d in reqs[uid(4)]["days"]) == ["2028-01-03", "2028-01-04"]
     by_day = {d["date"]: d for d in reqs[uid(4)]["days"]}
@@ -203,17 +200,13 @@ def test_monthly_requests_closure_partial_conflict_fix_and_unsubmitted(page, liv
 # ---------------------------------------------------------------------------
 
 
-def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, live_url, artificial):
+def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, live_url, live_db_path, artificial):
+    login_fresh_account(page, live_url, live_db_path)
     cfg = _three_shift_month_config(artificial, month="2028-02")
-    setup = page.request.put(
-        live_url + "/api/configuration",
-        data={"baseConfigurationId": None, "configuration": cfg},
-        headers={"Idempotency-Key": "setup-t11-full"},
-    )
-    assert setup.ok
-    base_id = setup.json()["data"]["configurationId"]
+    seed_split_config(page, live_url, cfg)
 
     page.goto(live_url + "/settings?month=2028-02")
+    unlock_clinic_settings(page)
 
     # Mode lock & NaN-safe total late calculation
     expect(page.get_by_role("option", name="時數達標型（尚未開放）")).to_be_disabled()
@@ -240,8 +233,8 @@ def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, 
     expect(defaults_region).to_contain_text("每日跨職務最多班數：2 節")
     expect(defaults_region.locator("input, select")).to_have_count(0)
 
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("status")).to_have_text("已完成編輯並覆寫儲存診所設定參數")
 
     # Reload and verify persisted targets, mapping, slot inference, and effectivePolicy
     page.reload()
@@ -251,9 +244,9 @@ def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, 
     expect(page.get_by_text("含 AC 的總晚班目標：3")).to_be_visible()
     expect(page.get_by_role("group", name="班型分類映射（依班別 ID）").get_by_label("午班代表（B）")).to_have_value(uid(81))
 
-    saved_data = page.request.get(live_url + "/api/configuration?month=2028-02").json()["data"]
-    assert saved_data["configurationId"] != base_id
-    cp = saved_data["configuration"]["comfortPolicy"]
+    saved_data = page.request.get(live_url + "/api/clinic-settings").json()["data"]
+    assert saved_data["exists"] is True
+    cp = saved_data["clinicSettings"]["comfortPolicy"]
     assert (cp["acTarget"], cp["otherLateTarget"], cp["earlyTarget"]) == (1, 2, 2)
     assert cp["applicableWeekdays"] == [1, 2, 3]
     assert [uid(81)] not in cp["patternMapping"]["early"]
@@ -262,34 +255,31 @@ def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, 
 
     # Direct API attempts to override effectivePolicy or submit HOURS_TARGET are rejected with 422
     tamper_policy = page.request.put(
-        live_url + "/api/configuration",
+        live_url + "/api/clinic-settings",
         data={
-            "baseConfigurationId": saved_data["configurationId"],
-            "configuration": saved_data["configuration"],
+            "clinicSettings": saved_data["clinicSettings"],
             "effectivePolicy": {**saved_data["effectivePolicy"], "dailyRules": {"maxShifts": 3}},
         },
-        headers={"Idempotency-Key": "tamper-policy"},
     )
     assert tamper_policy.status == 422
 
     hours_target = page.request.put(
-        live_url + "/api/configuration",
+        live_url + "/api/clinic-settings",
         data={
-            "baseConfigurationId": saved_data["configurationId"],
-            "configuration": {**saved_data["configuration"], "mode": "HOURS_TARGET"},
+            "clinicSettings": {**saved_data["clinicSettings"], "mode": "HOURS_TARGET"},
         },
-        headers={"Idempotency-Key": "tamper-mode"},
     )
     assert hours_target.status == 422
     assert hours_target.json()["error"]["code"] == "MODE_NOT_AVAILABLE"
 
 
 # ---------------------------------------------------------------------------
-# Task 2.1: Full cross-section single-submit workflow from empty month draft
+# Task 2.1: Full cross-section submit workflow from empty account draft
 # ---------------------------------------------------------------------------
 
 
-def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(page, live_url):
+def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     page.goto(live_url + "/settings?month=2028-03")
 
     # 1. Business: quick-enable A/B/C and open Mon/Tue
@@ -337,27 +327,33 @@ def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(p
     page.get_by_label("其他晚班週目標").fill("2")
     page.get_by_label("早班週目標").fill("1")
 
-    # Single submit for all sections
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    # Saving monthly leave automatically persists unsaved clinic settings first, then monthly leave
+    page.get_by_role("button", name="儲存排休").click()
+    expect(page.get_by_role("status")).to_have_text("已覆寫儲存當月排休設定")
 
-    # Reload and verify configurationId, employee numbers, submission states, and effectivePolicy
+    # Reload and verify employee numbers, submission states, and split APIs
     page.reload()
     staff_table = page.get_by_role("table", name="員工清單", exact=True)
     for name in ("正職甲", "正職乙", "正職丙"):
         row = staff_table.get_by_role("row").filter(has=page.get_by_role("rowheader", name=name, exact=True))
         expect(row.get_by_role("cell").first).to_have_text(re.compile(r"^\d+$"))
 
-    data = page.request.get(live_url + "/api/configuration?month=2028-03").json()["data"]
-    assert data["configurationId"] is not None
-    assert data["effectivePolicy"]["policyVersion"] == "comfort-v1"
-    assert data["effectivePolicy"]["weeklyTargets"]["acTarget"] == 1
-    assert data["effectivePolicy"]["weeklyTargets"]["otherLateTarget"] == 2
-    staff_by_name = {s["name"]: s for s in data["configuration"]["staff"]}
+    clinic_data = page.request.get(live_url + "/api/clinic-settings").json()["data"]
+    assert clinic_data["exists"] is True
+    assert clinic_data["effectivePolicy"]["policyVersion"] == "comfort-v1"
+    assert clinic_data["effectivePolicy"]["weeklyTargets"]["acTarget"] == 1
+    assert clinic_data["effectivePolicy"]["weeklyTargets"]["otherLateTarget"] == 2
+    staff_by_name = {s["name"]: s for s in clinic_data["clinicSettings"]["staff"]}
     assert all(isinstance(s["employeeNumber"], int) and s["employeeNumber"] > 0 for s in staff_by_name.values())
-    assert all(s["availableWeekly"] == data["configuration"]["calendar"]["weeklyOpen"] for s in staff_by_name.values())
-    assert len(data["configuration"]["fixedAssignments"]) == 1
-    reqs = {r["staffId"]: r for r in data["configuration"]["requests"]}
+    assert all(
+        s["availableWeekly"] == clinic_data["clinicSettings"]["calendar"]["weeklyOpen"]
+        for s in staff_by_name.values()
+    )
+    assert len(clinic_data["clinicSettings"]["fixedAssignments"]) == 1
+
+    leave_data = page.request.get(live_url + "/api/monthly-leaves?month=2028-03").json()["data"]
+    assert leave_data["exists"] is True
+    reqs = {r["staffId"]: r for r in leave_data["requests"]}
     assert reqs[staff_by_name["正職甲"]["staffId"]] == {
         "staffId": staff_by_name["正職甲"]["staffId"],
         "submissionState": "SUBMITTED",
@@ -367,103 +363,73 @@ def test_full_single_submit_across_all_sections_restores_id_numbers_and_policy(p
 
 
 # ---------------------------------------------------------------------------
-# Task 2.2: UI-REQ-008 two-draft conflict, non-duplicated status & post-commit same-key replay
+# Task 2.2: Split-storage direct overwrite independence & network-drop retry
 # ---------------------------------------------------------------------------
 
 
-def test_two_drafts_conflict_keeps_beta_input_and_same_key_retry_replays(context, live_url, artificial):
-    """UI-REQ-008 delta scenario: concurrent Draft A & Draft B + 503 retry + post-commit idempotency replay."""
+def test_split_storage_independent_overwrites_and_network_retry(context, live_url, live_db_path, artificial):
+    """Split storage: clinic settings and monthly leave overwrite independently without clobbering each other, and retry recovers cleanly."""
+    login_fresh_account(context, live_url, live_db_path)
     cfg = _three_shift_month_config(artificial, month="2028-05")
     page_a = context.new_page()
     page_b = context.new_page()
     try:
-        setup = page_a.request.put(
-            live_url + "/api/configuration",
-            data={"baseConfigurationId": None, "configuration": cfg},
-            headers={"Idempotency-Key": "setup-ui-req-008"},
-        )
-        assert setup.ok
+        seed_split_config(page_a, live_url, cfg)
 
-        # Open two concurrent browser drafts on the exact same saved version
+        # Open two concurrent browser tabs on the same account/month
         page_a.goto(live_url + "/settings?month=2028-05")
         page_b.goto(live_url + "/settings?month=2028-05")
         expect(page_a.get_by_label("AC 週目標")).to_have_value("1")
         expect(page_b.get_by_label("AC 週目標")).to_have_value("1")
 
-        # Draft A edits weekly targets and saves -> wins!
+        # Tab A unlocks clinic settings, edits weekly targets, and clicks 完成編輯 -> overwrites clinic_settings
+        unlock_clinic_settings(page_a)
         page_a.get_by_label("AC 週目標").fill("2")
         page_a.get_by_label("其他晚班週目標").fill("2")
-        page_a.get_by_role("button", name="儲存全部設定").click()
-        expect(page_a.get_by_role("status")).to_have_text("已儲存全部設定")
+        page_a.get_by_role("button", name="完成編輯").click()
+        expect(page_a.get_by_role("status")).to_have_text("已完成編輯並覆寫儲存診所設定參數")
 
-        # Draft B (still on old baseConfigurationId) enters partial leave and submits -> 409 conflict
+        # Tab B (clinic settings still locked) enters partial leave and clicks 儲存排休 -> overwrites monthly_leaves ONLY
         req_b = page_b.get_by_role("group", name="個人月排休")
         req_b.get_by_label("選擇員工").select_option(label="人工乙")
         req_b.get_by_label("半天休", exact=True).check()
         req_b.get_by_role("button", name="2028-05-01", exact=True).click()
         req_b.get_by_role("checkbox", name="休 早診", exact=True).check()
         expect(req_b.get_by_text("指定上班：午診、晚診")).to_be_visible()
+        page_b.get_by_role("button", name="儲存排休").click()
+        expect(page_b.get_by_role("status")).to_have_text("已覆寫儲存當月排休設定")
 
-        page_b.get_by_role("button", name="儲存全部設定").click()
-        alert_b = page_b.get_by_role("alert", name="設定錯誤摘要")
-        expect(alert_b).to_contain_text("衝突")
-        # Status text is not duplicated when error details are empty
-        expect(page_b.get_by_role("status")).to_have_text("設定版本、識別碼或儲存請求與現有紀錄衝突")
-        # Draft B retains its newly entered partial leave AND offers a reload button
-        expect(req_b.get_by_role("checkbox", name="休 早診", exact=True)).to_be_checked()
-        expect(req_b.get_by_text("指定上班：午診、晚診")).to_be_visible()
-        reload_btn = page_b.get_by_role("button", name="重新載入最新版")
-        expect(reload_btn).to_be_visible()
+        # Both clinic settings (from Tab A) AND monthly leave (from Tab B) are preserved independently!
+        clinic_state = page_a.request.get(live_url + "/api/clinic-settings").json()["data"]["clinicSettings"]
+        assert clinic_state["comfortPolicy"]["acTarget"] == 2
+        assert clinic_state["comfortPolicy"]["otherLateTarget"] == 2
+        leave_state = page_a.request.get(live_url + "/api/monthly-leaves?month=2028-05").json()["data"]
+        assert len(leave_state["requests"]) == 1
+        assert leave_state["requests"][0]["staffId"] == uid(84)
 
-        # Persisted server state has Draft A's weekly targets and ZERO contamination from Draft B
-        server_state = page_a.request.get(live_url + "/api/configuration?month=2028-05").json()["data"]
-        assert server_state["configuration"]["comfortPolicy"]["acTarget"] == 2
-        assert server_state["configuration"]["comfortPolicy"]["otherLateTarget"] == 2
-        assert server_state["configuration"]["requests"] == []
-
-        # Clicking "重新載入最新版" in Draft B loads Draft A's winning version cleanly
-        reload_btn.click()
-        expect(page_b.get_by_label("AC 週目標")).to_have_value("2")
-        expect(page_b.get_by_label("其他晚班週目標")).to_have_value("2")
-
-        # Post-commit network drop + retry: first PUT reaches server & commits, browser loses response,
-        # retry sends the EXACT same Idempotency-Key and replays the EXACT same configurationId!
-        seen_keys: list[str] = []
-        committed_id: list[str] = []
+        # Transient network drop on PUT /api/clinic-settings keeps edited values and retry succeeds cleanly
         drop_once = {"remaining": 1}
 
         def intercept_put(route):
-            if route.request.method == "PUT":
-                key = route.request.headers.get("idempotency-key", "")
-                seen_keys.append(key)
-                if drop_once["remaining"] > 0:
-                    drop_once["remaining"] -= 1
-                    upstream = route.fetch()
-                    assert upstream.ok
-                    committed_id.append(upstream.json()["data"]["configurationId"])
-                    route.abort("failed")
-                    return
+            if route.request.method == "PUT" and drop_once["remaining"] > 0:
+                drop_once["remaining"] -= 1
+                route.abort("failed")
+                return
             route.continue_()
 
-        page_b.route("**/api/configuration", intercept_put)
+        page_b.reload()
+        unlock_clinic_settings(page_b)
+        page_b.route("**/api/clinic-settings", intercept_put)
         page_b.get_by_label("早班週目標").fill("3")
-        page_b.get_by_role("button", name="儲存全部設定").click()
-        expect(page_b.get_by_role("alert", name="設定錯誤摘要")).to_contain_text("儲存失敗，請重試")
+        page_b.get_by_role("button", name="完成編輯").click()
+        expect(page_b.get_by_role("alert", name="設定錯誤摘要")).to_contain_text("儲存診所設定失敗，請重試")
+        expect(page_b.get_by_label("早班週目標")).to_have_value("3")
 
-        # Retry without editing -> MUST reuse the exact same Idempotency-Key and replay committed_id[0]
-        page_b.get_by_role("button", name="儲存全部設定").click()
-        expect(page_b.get_by_role("status")).to_have_text("已儲存全部設定")
-        assert len(seen_keys) == 2 and seen_keys[0] and seen_keys[0] == seen_keys[1]
-        after_replay = page_a.request.get(live_url + "/api/configuration?month=2028-05").json()["data"]
-        assert after_replay["configurationId"] == committed_id[0]
-
-        # Next edit is a new intent -> MUST use a fresh Idempotency-Key and create a new configurationId
-        page_b.get_by_label("早班週目標").fill("2")
-        page_b.get_by_role("button", name="儲存全部設定").click()
-        expect(page_b.get_by_role("status")).to_have_text("已儲存全部設定")
-        assert len(seen_keys) == 3 and seen_keys[2] != seen_keys[1]
-        after_new = page_a.request.get(live_url + "/api/configuration?month=2028-05").json()["data"]
-        assert after_new["configurationId"] != committed_id[0]
+        # Retry succeeds and overwrites clinic_settings
+        page_b.get_by_role("button", name="完成編輯").click()
+        expect(page_b.get_by_role("status")).to_have_text("已完成編輯並覆寫儲存診所設定參數")
+        after_retry = page_a.request.get(live_url + "/api/clinic-settings").json()["data"]["clinicSettings"]
+        assert after_retry["comfortPolicy"]["earlyTarget"] == 3
     finally:
         page_a.close()
         page_b.close()

@@ -1,11 +1,14 @@
 from playwright.sync_api import expect
 
+from tests.browser.conftest import login_fresh_account, seed_split_config, unlock_clinic_settings
 
-def test_business_hours_and_seven_day_template(page, live_url, artificial):
+
+def test_business_hours_and_seven_day_template(page, live_url, live_db_path, artificial):
+    login_fresh_account(page, live_url, live_db_path)
     artificial["period"]["month"] = "2026-12"
-    page.request.put(live_url + "/api/configuration", data={"baseConfigurationId": None, "configuration": artificial},
-                     headers={"Idempotency-Key": "setup-business"})
+    seed_split_config(page, live_url, artificial)
     page.goto(live_url + "/settings?month=2026-12")
+    unlock_clinic_settings(page)
     expect(page.get_by_role("heading", name="每週營業時段", exact=True)).to_be_visible()
     expect(page.get_by_role("group", name="晚（C）", exact=True).get_by_label("開始時間")).to_have_value("08:00")
     page.get_by_label("午（B）", exact=True).check()
@@ -14,18 +17,20 @@ def test_business_hours_and_seven_day_template(page, live_url, artificial):
     expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_have_value("17:00")
     expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_be_disabled()
     assert shift.get_by_label("計薪時數").count() == 0
-    page.get_by_role("region",name="班別及每週營業").get_by_label("週六 午", exact=True).check()
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.get_by_role("region", name="班別及每週營業").get_by_label("週六 午", exact=True).check()
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("button", name="編輯設定")).to_be_visible()
     page.reload()
     expect(shift.get_by_label("結束時間（自動＋4 小時）")).to_have_value("17:00")
-    expect(page.get_by_role("region",name="班別及每週營業").get_by_label("週六 午", exact=True)).to_be_checked()
+    expect(page.get_by_role("region", name="班別及每週營業").get_by_label("週六 午", exact=True)).to_be_checked()
+    unlock_clinic_settings(page)
     shift.get_by_label("開始時間").fill("21:00")
-    page.get_by_role("button", name="儲存全部設定").click()
+    page.get_by_role("button", name="完成編輯").click()
     expect(page.get_by_role("status")).to_contain_text("跨午夜")
 
 
-def test_seven_day_open_cascade_cleanup_and_delete_guard(page, live_url):
+def test_seven_day_open_cascade_cleanup_and_delete_guard(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     page.goto(live_url + "/settings?month=2027-07")
     page.get_by_label("早（A）", exact=True).check()
     shift = page.get_by_role("group", name="早（A）", exact=True)
@@ -42,24 +47,27 @@ def test_seven_day_open_cascade_cleanup_and_delete_guard(page, live_url):
     employee_row = page.get_by_role("row").filter(has=page.get_by_role("rowheader", name="人工員", exact=True))
     expect(employee_row.get_by_role("cell", name="全部營業時段")).to_be_visible()
     expect(employee_row.get_by_role("cell", name="骨", exact=True)).to_be_visible()
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("button", name="編輯設定")).to_be_visible()
     page.reload()
     expect(region.get_by_label("週日 早", exact=True)).to_be_checked()
 
     # Closing Sunday cascades to roles, coverage and staff availability so save still succeeds.
+    unlock_clinic_settings(page)
     region.get_by_label("週日休診", exact=True).check()
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("button", name="編輯設定")).to_be_visible()
 
     # Deleting a referenced shift is blocked with explicit references.
+    unlock_clinic_settings(page)
     shift.get_by_role("button", name="刪除班別").click()
     expect(region.get_by_role("alert")).to_contain_text("無法刪除班別")
 
 
-def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live_url):
+def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     page.goto(live_url + "/settings?month=2027-12")
-    settings = page.get_by_role("group", name="排班設定", exact=True)
+    settings = page.get_by_role("group", name="診所設定參數", exact=True)
     expect(settings.get_by_role("heading", name="班別", exact=True)).to_be_visible()
     expect(settings.locator(":scope > legend")).to_have_count(0)
     expect(settings.get_by_label("新增班別名稱", exact=True)).to_have_count(0)
@@ -88,8 +96,8 @@ def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live
     expect(mapping_group).to_contain_text("午+晚")
     expect(mapping_group).to_contain_text("早+午")
 
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("button", name="編輯設定")).to_be_visible()
     page.reload()
 
     expect(presets.get_by_label("早（A）")).to_be_checked()
@@ -97,26 +105,28 @@ def test_quick_enable_abc_generates_pattern_mapping_and_allows_tuning(page, live
     expect(presets.get_by_label("晚（C）")).to_be_checked()
     expect(morning.get_by_label("結束時間（自動＋4 小時）")).to_have_value("12:30")
 
-    data = page.request.get(live_url + "/api/configuration?month=2027-12").json()["data"]
-    assert all(s["paidMinutes"] == 240 for s in data["configuration"]["shifts"])
-    shifts = {s["name"]: s["shiftId"] for s in data["configuration"]["shifts"]}
+    data = page.request.get(live_url + "/api/clinic-settings").json()["data"]
+    assert all(s["paidMinutes"] == 240 for s in data["clinicSettings"]["shifts"])
+    shifts = {s["name"]: s["shiftId"] for s in data["clinicSettings"]["shifts"]}
     a, b, c = shifts["早"], shifts["午"], shifts["晚"]
-    pm = data["configuration"]["comfortPolicy"]["patternMapping"]
+    pm = data["clinicSettings"]["comfortPolicy"]["patternMapping"]
     assert {frozenset(p) for p in pm["late"]} == {frozenset((a, c)), frozenset((b, c)), frozenset((c,))}
     assert {frozenset(p) for p in pm["early"]} == {frozenset((a, b)), frozenset((a,)), frozenset((b,))}
     assert frozenset(pm["combination"]) == frozenset((a, c))
     assert {frozenset(p) for p in pm["other"]} == {frozenset((b, c)), frozenset((a, b))}
 
     # Fine-tuning pattern mapping persists after reload.
+    unlock_clinic_settings(page)
     mapping_group.locator("summary").click()
     mapping_group.get_by_label("早班 午", exact=True).uncheck()
-    page.get_by_role("button", name="儲存全部設定").click()
-    expect(page.get_by_role("status")).to_have_text("已儲存全部設定")
-    data2 = page.request.get(live_url + "/api/configuration?month=2027-12").json()["data"]
-    assert [b] not in data2["configuration"]["comfortPolicy"]["patternMapping"]["early"]
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.get_by_role("button", name="編輯設定")).to_be_visible()
+    data2 = page.request.get(live_url + "/api/clinic-settings").json()["data"]
+    assert [b] not in data2["clinicSettings"]["comfortPolicy"]["patternMapping"]["early"]
 
 
-def test_readded_shift_order_and_all_day(page, live_url):
+def test_readded_shift_order_and_all_day(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
     page.goto(live_url + "/settings?month=2028-04")
     region = page.get_by_role("region", name="班別及每週營業")
     for label in ("早（A）", "午（B）", "晚（C）"):

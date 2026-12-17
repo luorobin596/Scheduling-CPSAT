@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from "react";
+import {useAuth} from "./auth";
 import {
   formatElapsedMs,
   isTerminalJobState,
@@ -25,6 +26,7 @@ const POLL_INTERVAL_MS = 350;
 const RETRY_INTERVAL_MS = 800;
 
 export function RunStatus({runId, onNavigate}: Props) {
+  const {status: authStatus, requestHeaders} = useAuth();
   const [run, setRun] = useState<RunView | null>(null);
   const [terminalError, setTerminalError] = useState("");
   const [transientError, setTransientError] = useState("");
@@ -32,6 +34,7 @@ export function RunStatus({runId, onNavigate}: Props) {
   const pollNowRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    if (authStatus === "loading") return;
     let active = true;
     let currentAbort: AbortController | null = null;
     setRun(null);
@@ -52,7 +55,10 @@ export function RunStatus({runId, onNavigate}: Props) {
       currentAbort = abort;
 
       try {
-        const response = await fetch(`/api/runs/${encodeURIComponent(runId)}`, {signal: abort.signal});
+        const response = await fetch(`/api/runs/${encodeURIComponent(runId)}`, {
+          headers: requestHeaders(),
+          signal: abort.signal,
+        });
         let body: RunApiEnvelope | null = null;
         try {
           body = (await response.json()) as RunApiEnvelope;
@@ -102,7 +108,7 @@ export function RunStatus({runId, onNavigate}: Props) {
       clearTimer();
       currentAbort?.abort();
     };
-  }, [runId]);
+  }, [authStatus, requestHeaders, runId]);
 
   const settingsHref = run?.month ? `/settings?month=${encodeURIComponent(run.month)}` : "/settings";
   const terminal = run ? isTerminalJobState(run.jobState) : false;

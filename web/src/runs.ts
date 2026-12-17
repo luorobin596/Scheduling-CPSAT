@@ -17,7 +17,7 @@ export type MissingStaffItem = {
 };
 
 export type MissingConfirmationDetail = {
-  configurationId: string;
+  configurationId: string | null;
   month: string;
   missingStaffIds: string[];
   missingStaff: MissingStaffItem[];
@@ -25,7 +25,7 @@ export type MissingConfirmationDetail = {
 
 export type CreateRunAccepted = {
   runId: string;
-  configurationId: string;
+  configurationId: string | null;
   month: string;
   jobState: JobState;
   statusUrl: string;
@@ -189,7 +189,7 @@ export type InputSnapshotData = {
   schemaVersion: number;
   policyVersion: string;
   modelVersion: string;
-  configurationId: string;
+  configurationId: string | null;
   month: string;
   mode: string;
   configuration: Configuration;
@@ -207,7 +207,7 @@ export type InputSnapshotData = {
 
 export type RunSummary = {
   runId: string;
-  configurationId: string;
+  configurationId: string | null;
   month: string;
   mode: string;
   seed: number;
@@ -236,7 +236,7 @@ export type ReportSummary = {
   reportId: string;
   resultId: string;
   runId?: string;
-  configurationId?: string;
+  configurationId?: string | null;
   month?: string;
   templateVersion: string;
   dataState: ReportArtifactState;
@@ -279,7 +279,7 @@ export type DeliveryItem = {
   reportId: string;
   resultId: string;
   runId: string;
-  configurationId: string;
+  configurationId: string | null;
   month: string;
   recipient: string;
   state: DeliveryState;
