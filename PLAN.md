@@ -31,4 +31,4 @@
 
 **第一版本機驗收已完成（階段 1–5 全部 12 項切片皆已完成並封存）。** 各階段交付證據與 T 編號皆記錄於對應封存 change 的 `tasks.md`；正式能力規格見[正式規格](openspec/specs/)。
 
-**第一版之後。** 跨月延續排第二版。多診所網站、帳號與訪客、公開 HTTPS 及 Docker 依本機驗收後的網站里程碑處理；儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)
+**第一版之後。** Google OAuth 2.0 登入、三層分離儲存（診所設定／當月排休／排班版本）與未登入訪客零持久化模式已透過 [2026-12-17-google-oauth-and-split-storage](openspec/changes/2026-12-17-google-oauth-and-split-storage/proposal.md) 實作。跨月延續排第二版；公開 HTTPS 代理驗收（FUT-005）、Docker 網站容器化（FUT-008）、儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)

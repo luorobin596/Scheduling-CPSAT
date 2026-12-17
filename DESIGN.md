@@ -6,18 +6,18 @@
 
 | 範圍 | 技術與用途 | 目前狀態 |
 |---|---|---|
-| 使用者介面 | React、TypeScript、Vite。設定頁處理草稿與操作回饋，透過同源 HTTP API 存取資料。 | 已用於設定流程；班表、歷史與報告頁待開發。[前端入口](web/src/App.tsx) |
-| 應用與契約 | Python、FastAPI、Pydantic。後端驗證型別、引用及排休衝突，再協調儲存與求解。 | 設定讀寫已接通；建立及查詢排班工作的 API 屬後續切片。[HTTP 入口](src/scheduling/api.py) · [契約](src/scheduling/contracts.py) |
-| 運算與驗證 | OR-Tools CP-SAT 表達硬條件與嚴格優先順位；獨立驗證器依來源資料檢核結果。 | 已有正常班可行性、獨立硬條件檢核及有限候選比較。完整月模型與回補待整合。[舒適公平型規格](openspec/specs/comfort-scheduling/spec.md) |
-| 持久化 | Python sqlite3 與本機 SQLite。以工作空間、月份及版本識別設定；交易保護同時編輯與重試。 | 已保存設定版本及有效政策。排班工作、結果快照與報告資料表仍在設計範圍。[現行 schema](src/scheduling/schema.sql) · [目標資料契約](openspec/specs/schedule-data/spec.md) |
-| 背景工作與交付 | 目前提案採獨立 Python 行程求解、Jinja2 產生 HTML、Chromium 輸出 PDF，再按管理者選擇透過 SMTP 寄送。 | 工作狀態、重啟復原與版本一致性須隨對應功能驗收。[執行與交付設計](openspec/changes/archive/2026-11-26-migrate-scheduling-specifications/design-contracts.md) |
+| 使用者介面 | React、TypeScript、Vite。頁首整合 Google OAuth 登入／登出；設定頁支援登入凍結診所設定、跳轉當月排休與訪客分頁暫存。 | 設定、工作進度、歷次班表與報告／寄送、建議人數說明頁均已落地。[前端入口](web/src/App.tsx) · [認證與訪客工作階段](web/src/auth.tsx) |
+| 應用與契約 | Python、FastAPI、Pydantic。驗證分離診所設定、當月排休與完整合成契約，依 Session Cookie 或訪客暫存識別分流。 | 已接通 `/api/auth/*`、`/api/clinic-settings`、`/api/monthly-leaves`、`/api/guest/*`、`/api/runs`、`/api/reports`、`/api/deliveries`。[HTTP 入口](src/scheduling/api.py) · [契約](src/scheduling/contracts.py) · [認證](src/scheduling/auth.py) |
+| 運算與驗證 | OR-Tools CP-SAT 表達硬條件與十九順位嚴格最佳化；獨立驗證器依來源資料檢核正常與回補結果。 | 已完整落地並納入多規模人力認證與隨機休假 Fuzz 驗證。[舒適公平型規格](openspec/specs/comfort-scheduling/spec.md) |
+| 持久化與訪客暫存 | Python sqlite3（v1–v4 migration）與純記憶體 `EphemeralGuestStore`。已登入帳號以 `clinic_settings`（單筆覆寫）、`monthly_leaves`（按月單筆覆寫）、`runs`（多筆凍結快照）分離保存；未登入訪客零 SQLite 寫入。 | 已落地並通過跨帳號隔離與關頁清除驗證。[v4 結構](src/scheduling/schema_v4.sql) · [訪客暫存](src/scheduling/ephemeral.py) · [目標資料契約](openspec/specs/schedule-data/spec.md) |
+| 背景工作與交付 | 獨立 `spawn` 子行程求解、Jinja2 產生列印友善 HTML（瀏覽器列印／另存 PDF），已登入帳號可選受控 SMTP 寄送。 | 已落地並驗證重啟復原、同版凍結快照與訪客零寄送隔離。[背景排程器](src/scheduling/runner.py) · [報告服務](src/scheduling/report_service.py) |
 
 ## 跨模組需求
 
-1. **輸入可追溯。** 設定使用穩定 ID 引用班別、職務與人員。保存設定時保留有效政策；建立排班時應固定輸入版本，區分原始排休、推導的指定班與實際指派。既有設定讀寫使用基底版本檢查與冪等鍵，避免舊草稿覆寫新設定或重試產生第二個版本。[資料契約](openspec/specs/schedule-data/spec.md) · [儲存實作](src/scheduling/repository.py)
+1. **輸入可追溯。** 設定使用穩定 ID 引用班別、職務與人員。已登入帳號分離覆寫診所設定與當月排休，建立排班版本時將當下診所設定、當月排休與有效政策凍結為不可變 `input_json` 快照，確保後續覆寫不影響既有歷史班表與報告。[資料契約](openspec/specs/schedule-data/spec.md) · [儲存實作](src/scheduling/repository.py)
 2. **求解結果可獨立核對。** 舒適公平型依序處理正常班與回補。公平性比較遵守已核准的十九順位與精確比例；每次交付均需檢核硬條件並重算指標。應分別呈現合法可行、已證明最優、已證明無解及限時未取得解。時數達標型另有自己的政策與核准流程。[舒適公平型運算與驗收](openspec/specs/comfort-scheduling/spec.md) · [時數達標型](openspec/specs/release-scope/spec.md)
-3. **報告跟隨選定版本。** 正常班與最終結果各有快照，歷史畫面、HTML、PDF 與郵件均須指向管理者選定的版本。求解、報告與寄送分別記錄狀態，寄送失敗時仍可查閱班表。寄送結果不明時的處理依後端重試設計。[後端交付規格](openspec/specs/scheduling-service/spec.md) · [前端操作規格](openspec/specs/schedule-view/spec.md)
-4. **工作空間由後端決定。** 本機使用單一 LOCAL 工作空間。網站初期規劃一個註冊帳號管理一間診所，訪客使用獨立暫存範圍；設定、工作、結果與報告均須沿用同一歸屬。訪客清理期限、部署平台及後續儲存方案仍待確認。對外上線前應依 FUT-005 完成 HTTPS 與代理驗收。[網站範圍與上線條件](openspec/specs/release-scope/spec.md)
+3. **報告跟隨選定版本。** 正常班與最終結果各有快照，歷史畫面、凍結網頁報告、瀏覽器列印／另存 PDF 與已登入郵件均指向管理者選定的版本。求解、報告與寄送分別記錄狀態，寄送失敗時仍可查閱班表。[後端交付規格](openspec/specs/scheduling-service/spec.md) · [前端操作規格](openspec/specs/schedule-view/spec.md)
+4. **工作空間與訪客隔離由後端強制執行。** 每個 Google OAuth 2.0 註冊帳號對應唯一一個 `ACCOUNT` 工作空間，所有 API 嚴格限定目前有效 Session Cookie 所屬工作空間；未登入訪客採分頁專屬 `X-Guest-Session-Id` 於記憶體執行與檢視，不寫入 SQLite 並於關頁 `sendBeacon` 或閒置 TTL 釋放。正式對外上線前仍須依 FUT-005 完成 HTTPS 與反向代理驗收。[網站範圍與上線條件](openspec/specs/release-scope/spec.md)
 
 ## 建置與驗證
 
