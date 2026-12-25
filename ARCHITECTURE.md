@@ -81,9 +81,10 @@ Scheduling-CPSAT/
 ├── DESIGN.md                跨模組技術需求與選型
 ├── PLAN.md                  五階段開發順序與交付條件
 ├── docs/
-│   ├── clinic-profile.md    診所月排班驗收參數及填值狀態
-│   ├── spec-writing.md      規格撰寫與更新規則
-│   └── cp-sat-handoff/      本機舊系統參考資料，Git 已忽略
+│   ├── clinic-profile.md         診所月排班驗收參數及填值狀態
+│   ├── cloud-deployment-cost.md  雲端部署選型與各階段月成本試算
+│   ├── spec-writing.md           規格撰寫與更新規則
+│   └── cp-sat-handoff/           本機舊系統參考資料，Git 已忽略
 ├── openspec/
 │   ├── config.yaml          OpenSpec 工作流程設定
 │   ├── specs/               正式能力與驗收情境
