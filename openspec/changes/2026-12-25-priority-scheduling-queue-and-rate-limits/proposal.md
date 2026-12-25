@@ -2,23 +2,31 @@
 
 ## Why
 
-網站對外公開後（初期 5～20 間診所並同時開放未登入訪客體驗），OR-Tools CP-SAT 求解屬於高 CPU 運算；目前 [`RunExecutor`](../../../src/scheduling/runner.py) 僅採單槽執行、無未登入訪客的保留槽位保護，也缺乏來源 IP／帳號級速率限制與請求大小／求解時間上限。一旦多名訪客同時觸發排班或遭惡意來源頻繁洗單，將導致已登入診所排班卡頓，且前端在排隊期間無法向使用者清楚回報忙線等待狀態與預計等待時間。
+網站進入初期 5～20 間診所公開試營運並同時開放未登入訪客體驗後，OR-Tools CP-SAT 求解屬高 CPU 負載（單容器 2 vCPU 實務以單槽 `num_search_workers=1` 運作）。依 Issue #21 審查裁決，本階段必須精實聚焦真正會保命的防線與使用者體驗：確保已登入同工作空間同時最多 1 筆活躍求解之原子約束、限制異常規模輸入與父行程硬超時看門狗、清除未登入訪客幽靈 `QUEUED` 佔位、修正前端輪詢與限流的頻率衝突、僅對真正建單（`202`）扣減核心限流額度、對齊 `budgetMs` 上限至 `CERT-N5-7`（已登入 90 秒）、呈現清晰的 `queueAhead`（0-indexed）忙線等待動畫，以及讓訪客從 `/runs/*` 登入時能安全回到 `/settings` 並自動承接 `sessionStorage` 草稿。
 
 ## What Changes
 
-- **登入優先資源池與訪客剩餘資源調度**：
-  - 擴充 [`RunExecutor`](../../../src/scheduling/runner.py) 支援可配置之並行 CP-SAT 求解槽位數 `W`（環境變數 `SCHEDULING_SOLVER_SLOTS`，5～20 間初期 2 vCPU 預設 1 槽或 4 vCPU 開 2–3 槽）。
-  - **已登入帳號嚴格優先**：可使用全部 `W` 個求解槽位；未登入訪客僅於「已登入佇列為空」且「同時執行中之訪客數 ≤ max(1, W - 1)（`W ≥ 2` 時恆保留至少 1 槽給隨時進來的登入者）」時認領。
-  - 設定佇列上限（例如登入佇列上限 50 筆、訪客佇列上限 20 筆），超出時回傳 `503 SERVICE_BUSY` 並附 `Retry-After`；新增緊急降載開關 `GUEST_SCHEDULING_ENABLED`（預設 `1`，切 `0` 可一鍵暫停未登入訪客排班以保住已登入診所）。
-- **忙線等待進度與預計等待時間（後端＋前端）**：
-  - `GET /api/runs/{runId}` 於 `QUEUED` 狀態新增 `queuePosition`（前方排隊數）、`estimatedWaitSeconds`（依近期完成任務移動平均耗時與目前執行中剩餘時間動態推算）與 `queueTier`（`AUTHENTICATED` / `GUEST`）。
-  - 前端 [`RunStatus.tsx`](../../../web/src/RunStatus.tsx) 在 `QUEUED` 狀態呈現柔和的動態等待動畫（`...` 動態點點）與「伺服器忙線中，前方尚有 X 筆，預計等待約 Y 秒」；訪客另提示登入 Google 帳號可享優先運算與自動保存。
-- **分層速率限制與資源封頂保護**：
-  - 新增抽象 `RateLimiter` 介面與單機滑動視窗實作（為後續 6.5 階段切換 Redis 跨副本限流預留介面），覆蓋已登入排班（依 `user_id`）、訪客排班（依來源 IP＋單分頁同時上限）、OAuth 端點（依來源 IP）與一般讀寫 API，超限一律回傳 `429 TOO_MANY_REQUESTS` 與 `Retry-After`（門檻皆可透過環境變數微調）。
-  - 新增請求體大小上限（預設 512 KB，超限回 `413`）與強制封頂 `budgetMs`（例如已登入上限 60 秒、訪客上限 30 秒），防止前端傳入異常大數值佔死 Worker。
-- **明確不納入本變更**：
-  - 帳號刪除、安全標頭、健康探針與 CI 安全掃描由 Change A（`2026-12-25-prelaunch-account-deletion-security-and-ops`）處理。
-  - Neon PostgreSQL 遷移、獨立 Worker 容器化與發布回滾手冊由 Change C（`2026-12-25-neon-postgres-and-cloud-container-deployment`）處理。
+- **登入優先佇列、單帳號活躍原子鎖與訪客幽靈 `QUEUED` 清理**：
+  - 維持精實單槽（`num_search_workers = 1` 列為規格不變量，移除首版 2 vCPU 死碼之多槽位保留池與雙峰失真 ETA 秒數估算），沿用已登入嚴格優先於未登入訪客之認領規則。
+  - **補齊原子約束**：於資料庫層強制「已登入同工作空間同時最多 1 筆活躍（`QUEUED`/`RUNNING`）排班工作」，避免重複送單佔滿佇列。
+  - **訪客幽靈 `QUEUED` 清理**：`EphemeralGuestStore` 為處於 `QUEUED` 的訪客工作加上輪詢心跳逾時（30 秒無輪詢即釋放）與最大排隊壽命（5 分鐘），避免分頁異常關閉或 `sendBeacon` 漏送導致佇列與同診所 NAT IP 被鎖死。
+  - 設定佇列上限（預設登入 50 筆、訪客 20 筆，超限回 `503 SERVICE_BUSY` + `Retry-After`）與緊急降載開關 `GUEST_SCHEDULING_ENABLED`（預設 `1`，透過 `GET /api/auth/me` 暴露 `features.guestSchedulingEnabled`，關閉時回 `503 GUEST_SCHEDULING_DISABLED` 且前端設定頁提早顯示橫幅公告）。
+  - `GET /api/runs/{runId}` 於 `QUEUED` 狀態回傳 **`queueAhead`（0-indexed，前方排隊筆數，避免差一錯誤）** 與 `queueTier`（`AUTHENTICATED` / `GUEST`）。
+- **輸入規模上限、純 ASGI 512 KB 攔截、硬超時看門狗與 `budgetMs` 對齊**：
+  - `contracts.py` 新增安全規模上限：`staff <= 30`、`roles <= 10`、`shifts <= 8`、`fixed_assignments <= 100`（超限回 `422`）。
+  - 純 ASGI `receive()` 包裝強制攔截超過 512 KB 的請求體（含 chunked transfer，超限回 `413 CONTENT_TOO_LARGE`）。
+  - `runner.py` 新增父行程硬超時看門狗（`budgetMs + 15s` 強制終止失控子行程並標為 `FAILED`）。
+  - `budgetMs` 上限調整對齊 `CERT-N5-7`：已登入上限 **90 秒（`90000` ms）**、訪客上限 **45～60 秒（預設 `60000` ms）**，修正與既有 `le=600_000` 之矛盾，以明確驗證上限拒絕超額值（`422`）並於回應提供 `effectiveBudgetMs`。
+- **分層速率限制（排除 `409`/`422`/重播）與前端輪詢對齊**：
+  - 新增抽象 `RateLimiter` 介面與執行緒安全之 `InMemorySlidingWindowRateLimiter`（僅記錄 allowed 請求並設 `max_keys` 上限防 OOM，預留 6.5 換 Redis），統一錯誤碼為 **`RATE_LIMITED`**（移除 `TOO_MANY_REQUESTS`），並於設計文件明列全部環境變數名稱。
+  - 排班建單限流僅於真正受理建單（`202`）時扣減核心額度，**排除 `409` 缺漏確認、`422` 驗證錯誤與冪等重播**；已登入讀取依 `user_id` 計數並放寬共用 NAT IP 讀取門檻。
+  - 調降前端輪詢頻率：`RunStatus.tsx` 改為 `QUEUED: 2000ms`、`RUNNING: 1200ms`，`ScheduleView.tsx` 放寬至 `1500ms`，遇 `429`/`503` 解析 `Retry-After` 退避，避免單分頁自撞限流。
+- **前端忙線等待動畫、限流中文回饋與訪客轉登入草稿承接**：
+  - `RunStatus.tsx` 在 `QUEUED` 顯示「伺服器忙線等待中」動態 `...` 動畫（支援 `prefers-reduced-motion`）、前方尚有 `queueAhead` 筆，訪客另提示「已登入診所優先，順位可能調整」。
+  - `Settings.tsx` 歸屬 `configuration-ui`：完整處理 `429 RATE_LIMITED`、`503 SERVICE_BUSY`、`503 GUEST_SCHEDULING_DISABLED`、`413 CONTENT_TOO_LARGE` 且保留草稿；`features.guestSchedulingEnabled === false` 時於設定頁頂部提早公告。
+  - 在 `/runs/*` 點擊登入時固定導回 `/settings`，並將同分頁 `sessionStorage` 草稿自動承接至首次登入的全新空白帳號。
+- **明確不納入／不採納**：
+  - 不做首版多槽位保留池（`W >= 2`）、不做 `W=1` 訪客搶佔重排、不做 20 筆移動平均／P75／EWMA 複雜 ETA 秒數模型。
 
 ## Capabilities
 
@@ -28,11 +36,12 @@
 
 ### Modified Capabilities
 
-- `scheduling-service`: 新增 `API-REQ-016`（登入優先運算調度、剩餘資源保留、佇列位置／預估等待時間與緊急降載開關）與 `API-REQ-017`（分層速率限制、請求體與求解預算封頂）。
-- `schedule-view`: 新增 `UI-REQ-025`（排班進度頁忙線等待動態動畫、預計等待時間顯示，以及 `429`/`503` 限流與忙線友善提示）。
+- `scheduling-service`: 新增 `API-REQ-016`（登入優先佇列、單工作空間 1 筆活躍原子約束、訪客幽靈 `QUEUED` 心跳逾時、`queueAhead`、父行程硬超時看門狗與 `num_search_workers = 1` 不變量）與 `API-REQ-017`（分層滑動視窗限流、僅 202 扣額、純 ASGI 512 KB 限制、輸入規模上限與 `budgetMs` 90s/60s 上限）。
+- `schedule-view`: 新增 `UI-REQ-025`（排班進度頁忙線動態 `...` 動畫與 `queueAhead` 顯示、調降輪詢頻率與 `Retry-After` 退避、訪客於 `/runs/*` 點登入導回 `/settings`）。
+- `configuration-ui`: 新增 `UI-REQ-027`（設定頁 `429`/`503`/`413` 友善中文回饋與草稿保留、`guestSchedulingEnabled` 停用提早橫幅，以及訪客轉登入自動承接 `sessionStorage` 草稿至新空白帳號）。
 
 ## Impact
 
-- **後端程式**：新增 `src/scheduling/rate_limit.py`；修改 `src/scheduling/runner.py`、`src/scheduling/repository.py`、`src/scheduling/ephemeral.py`、`src/scheduling/api.py`。
-- **前端程式**：修改 `web/src/runs.ts`、`web/src/RunStatus.tsx`、`web/src/Settings.tsx`、`web/src/style.css`。
-- **測試與文件**：新增 `tests/test_priority_queue_and_rate_limit.py` 與 Playwright 測試驗證排隊動畫／預估等待時間／超限中文提示；同步更新 `ARCHITECTURE.md` 與 `DESIGN.md`。
+- **後端程式**：新增 `src/scheduling/rate_limit.py`；修改 `src/scheduling/config.py`、`src/scheduling/contracts.py`、`src/scheduling/repository.py`、`src/scheduling/ephemeral.py`、`src/scheduling/runner.py`、`src/scheduling/api.py`。
+- **前端程式**：修改 `web/src/runs.ts`、`web/src/auth.tsx`、`web/src/App.tsx`、`web/src/RunStatus.tsx`、`web/src/ScheduleView.tsx`、`web/src/Settings.tsx`、`web/src/style.css`。
+- **測試與文件**：新增 `tests/test_priority_queue_and_rate_limit.py` 與 Playwright 瀏覽器測試；更新 `ARCHITECTURE.md` 與 `DESIGN.md`。

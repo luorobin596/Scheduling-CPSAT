@@ -31,16 +31,16 @@
 
 **第一版本機驗收已完成（階段 1–5 全部 12 項切片皆已完成並封存）。** 各階段交付證據與 T 編號皆記錄於對應封存 change 的 `tasks.md`；正式能力規格見[正式規格](openspec/specs/)。
 
-**第一版之後。** Google OAuth 2.0 登入、三層分離儲存（診所設定／當月排休／排班版本）與未登入訪客零持久化模式已透過 [2026-12-17-google-oauth-and-split-storage](openspec/changes/2026-12-17-google-oauth-and-split-storage/proposal.md) 實作。跨月延續排第二版；公開 HTTPS 代理驗收（FUT-005）、Docker 網站容器化（FUT-008）、儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)
+**第一版之後。** Google OAuth 2.0 登入、三層分離儲存（診所設定／當月排休／排班版本）與未登入訪客零持久化模式已透過 [2026-12-17-google-oauth-and-split-storage（已封存）](openspec/changes/archive/2026-12-17-google-oauth-and-split-storage/proposal.md) 實作。跨月延續排第二版；公開 HTTPS 代理驗收（FUT-005）、Docker 網站容器化（FUT-008）、儲存遷移、工時集中、兼職人工填班、員工自填排休及時數達標型各依原有核准狀態另立變更。[後續版本](openspec/specs/release-scope/spec.md)
 
 ## 雲端上線階段規劃（網站階段）
 
-透過 [2026-12-06-browser-print-pdf-report](openspec/changes/2026-12-06-browser-print-pdf-report/proposal.md) 移除伺服器端無頭 Chromium 與中文字型後，後端容器與記憶體門檻大幅下降。各階段雲端選型（Cloudflare＋一般雲端＋免費／付費 PostgreSQL）與 5～20／20～100／100～1,000 間診所月成本試算詳見[雲端部署選型與月成本試算](docs/cloud-deployment-cost.md)。
+透過 [2026-12-06-browser-print-pdf-report（已封存）](openspec/changes/archive/2026-12-06-browser-print-pdf-report/proposal.md) 移除伺服器端無頭 Chromium 與中文字型後，後端容器與記憶體門檻大幅下降。各階段雲端選型（**單一同源拓樸**：Cloudflare Proxy → 亞太區 VPS Caddy → 單一 Docker 容器同源提供 `web/dist` 與 `/api/*`，搭配託管 PostgreSQL）與 5～20／20～100／100～1,000 間診所月成本試算詳見[雲端部署選型與月成本試算](docs/cloud-deployment-cost.md)。
 
 | 順序 | 里程碑切片 | 前置 | 狀態與說明 |
 |---|---|---|---|
-| 6.1 | 移除後端 Chromium PDF，改為瀏覽器列印／另存 PDF | 5.2 | **已完成**。正式環境零 Playwright／Chromium 依賴，凍結 HTML 內建橫式 A4 列印樣式，郵件改為純表格式 HTML。 |
-| 6.2 | Google OAuth 2.0 登入與三層分離儲存（`FUT-007`） | 5.2 | **已完成**。依登入帳號隔離 `workspace_id`，並支援未登入訪客零持久化模式。 |
-| 6.3 | 容器化與健康檢查（`FUT-008`） | 6.1、6.2 | 待實作。產出輕量化 `Dockerfile`、環境變數設定、`/healthz` 與 Cloudflare Pages＋API 反向代理接通。 |
-| 6.4 | PostgreSQL 遷移與公開 HTTPS 驗收（`FUT-005`） | 6.3 | 待實作。SQLite 升級至託管 PostgreSQL，補齊公開 HTTPS、安全標頭與速率限制。 |
-| 6.5 | 佇列與求解 Worker 水平擴充（規模化） | 6.4 | 待實作。100 間以上診所前，將 FastAPI 與 CP-SAT Worker 分離並搭配 Redis 佇列，因應月底尖峰排班。 |
+| 6.1 | 移除後端 Chromium PDF，改為瀏覽器列印／另存 PDF（`FUT-010`） | 5.2 | **已完成（已封存）**。正式環境零 Playwright／Chromium 依賴，凍結 HTML 內建橫式 A4 列印樣式，郵件改為純表格式 HTML。 |
+| 6.2 | Google OAuth 2.0 登入與三層分離儲存（`FUT-007`） | 5.2 | **已完成（已封存）**。依登入帳號隔離 `workspace_id`，並支援未登入訪客零持久化模式。 |
+| 6.3 | 上線前帳號刪除、安全加固、維運與優先限流（Change A + B） | 6.1、6.2 | 規劃中（[Change A](openspec/changes/2026-12-25-prelaunch-account-deletion-security-and-ops/proposal.md)、[Change B](openspec/changes/2026-12-25-priority-scheduling-queue-and-rate-limits/proposal.md)）。帳號選單與硬刪除、OAuth Login CSRF 修補、`/privacy` `/terms`、預設關閉郵件、全站安全標頭／同源防護／`/healthz` `/readyz`、登入優先佇列、忙線等待動畫與速率限制。 |
+| 6.4 | 託管 PostgreSQL 遷移、單容器交付與公開 HTTPS 驗收（Change C，`FUT-008`、`FUT-005`） | 6.3 | 規劃中（[Change C](openspec/changes/2026-12-25-neon-postgres-and-cloud-container-deployment/proposal.md)）。SQLite 升級至託管 PostgreSQL（初期 Neon Free＋每日加密 `pg_dump` 至 R2）、輕量化 Multi-stage `Dockerfile`、單一同源 Caddy HTTPS 代理與發布／回滾手冊。 |
+| 6.5 | 獨立求解 Worker 與 Redis 水平擴充（規模化，100+ 間） | 6.4 | 待實作。超過 100 間診所前，拆分 `SCHEDULING_ROLE=web\|worker`、`scheduling-worker` CLI、`FOR UPDATE SKIP LOCKED` 多 Worker 認領與 Redis 訪客暫存／跨副本限流，因應月底尖峰排班。 |
