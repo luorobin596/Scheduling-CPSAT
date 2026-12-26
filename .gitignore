@@ -14,6 +14,7 @@ data/
 .uv-cache/
 .env.*
 !.env.example
+!.env.backup.example
 *.db
 *.db-wal
 *.db-shm

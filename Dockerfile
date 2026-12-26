@@ -10,7 +10,7 @@ RUN npm run build
 
 # Stage 2: Build locked production Python virtualenv (no dev/Playwright/Chromium)
 FROM python:3.12-slim AS py-builder
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
 WORKDIR /app
 ENV UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never
@@ -27,12 +27,14 @@ RUN uv sync --locked --no-dev --no-editable \
 FROM python:3.12-slim AS runtime
 WORKDIR /app
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser
-COPY --from=py-builder --chown=appuser:appuser /app/.venv /app/.venv
-COPY --from=web-builder --chown=appuser:appuser /web/dist /app/web/dist
+# Keep /app/.venv and /app/web/dist root-owned & read-only for appuser; only /app/data is writable.
+COPY --from=py-builder /app/.venv /app/.venv
+COPY --from=web-builder /web/dist /app/web/dist
 RUN mkdir -p /app/data && chown appuser:appuser /app/data
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     SCHEDULING_WEB_DIST_DIR="/app/web/dist" \
     SCHEDULING_DATA_DIR="/app/data"
 
@@ -42,4 +44,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
 
-CMD ["uvicorn", "scheduling.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-graceful-shutdown", "70"]
+CMD ["uvicorn", "scheduling.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-graceful-shutdown", "75"]

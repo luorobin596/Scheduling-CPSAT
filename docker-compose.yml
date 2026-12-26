@@ -5,16 +5,32 @@ services:
       dockerfile: Dockerfile
     image: ${APP_IMAGE:-clinic-scheduling:local}
     restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    shm_size: "128m"
     # Never expose app port directly to public internet; route exclusively through Caddy.
     expose:
       - "8000"
+    # Strictly load runtime app secrets only (.env.app); backup/R2 creds live in .env.backup for host cron.
     env_file:
-      - path: .env
-        required: false
+      - path: ${APP_ENV_FILE:-.env.app}
+        required: true
+    # Fail fast on missing mandatory production variables (never silently fall back to ephemeral SQLite).
     environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env.app}
+      SCHEDULING_PUBLIC_ORIGIN: ${SCHEDULING_PUBLIC_ORIGIN:?SCHEDULING_PUBLIC_ORIGIN must be set in .env.app}
+      SCHEDULING_SESSION_SECRET: ${SCHEDULING_SESSION_SECRET:?SCHEDULING_SESSION_SECRET must be set in .env.app}
       SCHEDULING_WEB_DIST_DIR: /app/web/dist
     mem_limit: 3g
-    stop_grace_period: 75s
+    # Shutdown ladder: RunExecutor drain_timeout=60s < uvicorn graceful=75s < Docker stop_grace_period=85s.
+    stop_grace_period: 85s
     logging:
       driver: json-file
       options:
@@ -47,7 +63,7 @@ services:
       - internal
 
   # Optional local PostgreSQL 16 (use `--profile local-db` for self-hosted/local smoke testing;
-  # production uses managed Neon PostgreSQL via DATABASE_URL / DATABASE_URL_DIRECT in .env).
+  # production uses managed Neon PostgreSQL via DATABASE_URL / DATABASE_URL_DIRECT in .env.app).
   postgres:
     image: postgres:16-alpine
     profiles:
@@ -77,6 +93,9 @@ services:
 networks:
   internal:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   caddy_data:
