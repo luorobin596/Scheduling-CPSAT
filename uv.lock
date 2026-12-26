@@ -90,7 +90,7 @@ requires-dist = [
     { name = "jinja2", specifier = "==3.1.6" },
     { name = "ortools", specifier = "==9.15.6755" },
     { name = "pydantic", specifier = "==2.14.3" },
-    { name = "uvicorn" },
+    { name = "uvicorn", specifier = "==0.54.0" },
 ]
 
 [package.metadata.requires-dev]

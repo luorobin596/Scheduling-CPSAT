@@ -22,6 +22,7 @@
 | [版本邊界](../openspec/specs/release-scope/spec.md) | 時數達標型已定方向與待議政策、跨月及網站等未來項目。 |
 | [設定介面](../openspec/specs/configuration-ui/spec.md)、[班表與報告](../openspec/specs/schedule-view/spec.md) | 輸入、提示、結果呈現與使用者交付操作。 |
 | [後端服務](../openspec/specs/scheduling-service/spec.md)、[資料契約](../openspec/specs/schedule-data/spec.md) | 請求及工作、儲存版本、來源、報告與寄送。 |
+| [帳號認證](../openspec/specs/user-auth/spec.md)、[安全與維運](../openspec/specs/service-operations/spec.md) | Google OAuth 登入與 Login CSRF 防護、帳號永久硬刪除、安全標頭／CSP、可信任代理、同源保護、健康探針、日誌與 CI 安全稽核。 |
 | [診所參數表](clinic-profile.md)、[驗收情境](../openspec/specs/clinic-acceptance-profile/spec.md) | 本診所已確認、待核對及待填的實際資料。 |
 | [開發計畫](../PLAN.md)、[各 change 的任務與驗收](../openspec/changes/) | 跨階段依賴、原任務編號、驗收證據與完成狀態。 |
 

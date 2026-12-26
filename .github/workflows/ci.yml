@@ -41,6 +41,37 @@ jobs:
           path: web/dist
           retention-days: 1
 
+  security-audit:
+    name: Production Dependency Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+
+      - name: Audit production frontend dependencies
+        run: npm --prefix web audit --omit=dev --audit-level=high
+
+      - name: Install uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Audit production Python dependencies
+        run: |
+          uv export --frozen --no-dev --no-emit-project -o requirements-prod.txt
+          uv run --with pip-audit pip-audit -r requirements-prod.txt --no-deps --disable-pip
+          rm -f requirements-prod.txt
+
   backend-and-smoke:
     name: Backend Tests & Staffing Smoke
     needs: web-build
@@ -54,12 +85,6 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-
-      - name: Install CJK fonts for Chromium PDF rendering
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-          fc-cache -f
 
       - name: Install uv & Python
         uses: astral-sh/setup-uv@v5

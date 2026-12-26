@@ -89,7 +89,10 @@ def test_configuration_http_roundtrip(tmp_path, artificial):
         token = bind_session_for_workspace(db_path)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
-            transport=transport, base_url="http://local", cookies={SESSION_COOKIE_NAME: token}
+            transport=transport,
+            base_url="http://local",
+            cookies={SESSION_COOKIE_NAME: token},
+            headers={"Origin": "http://local"},
         ) as client:
             read = await client.get("/api/configuration", params={"month": "2026-11"})
             assert read.json()["data"]["configurationId"] is None
@@ -152,6 +155,7 @@ def test_http_structured_domain_error_locates_fixed_assignment(tmp_path, artific
             transport=httpx.ASGITransport(app=app),
             base_url="http://local",
             cookies={SESSION_COOKIE_NAME: token},
+            headers={"Origin": "http://local"},
         ) as client:
             response = await client.put("/api/configuration", headers={"Idempotency-Key": "fixed-err"},
                                         json={"configuration": artificial, "baseConfigurationId": None})
@@ -184,6 +188,7 @@ def test_http_conflict_locates_person_date_and_shift(tmp_path, artificial):
             transport=httpx.ASGITransport(app=app),
             base_url="http://local",
             cookies={SESSION_COOKIE_NAME: token},
+            headers={"Origin": "http://local"},
         ) as client:
             response=await client.put("/api/configuration",headers={"Idempotency-Key":"conflict"},
                                       json={"configuration":artificial,"baseConfigurationId":None})

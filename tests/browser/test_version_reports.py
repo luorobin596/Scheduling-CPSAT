@@ -25,7 +25,7 @@ def _save_and_publish_run(
 ) -> tuple[dict, dict]:
     save_resp = page.request.put(
         f"{live_url}/api/configuration",
-        headers={"Idempotency-Key": f"save-rep-{uuid4()}", "Content-Type": "application/json"},
+        headers={"Idempotency-Key": f"save-rep-{uuid4()}", "Content-Type": "application/json", "Origin": live_url},
         data=json.dumps({"baseConfigurationId": base_config_id, "configuration": raw_cfg}),
     )
     assert save_resp.status == 200, save_resp.text()
@@ -33,7 +33,7 @@ def _save_and_publish_run(
 
     run_resp = page.request.post(
         f"{live_url}/api/runs",
-        headers={"Idempotency-Key": f"run-rep-{uuid4()}", "Content-Type": "application/json"},
+        headers={"Idempotency-Key": f"run-rep-{uuid4()}", "Content-Type": "application/json", "Origin": live_url},
         data=json.dumps(
             {
                 "configurationId": saved["configurationId"],

@@ -178,7 +178,7 @@ def test_pediatric_inline_fixed_shifts_render_red_and_match_schedule_times(page,
     # Create a fast split run and verify ScheduleView renders pediatric shifts in red at exact fixed weekday/shift/staff.
     resp = page.request.post(
         live_url + "/api/runs",
-        headers={"Idempotency-Key": "e2e-peds-red"},
+        headers={"Idempotency-Key": "e2e-peds-red", "Origin": live_url},
         data={
             "month": "2031-03",
             "acceptMissingRequests": True,

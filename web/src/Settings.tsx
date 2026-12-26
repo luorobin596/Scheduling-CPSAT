@@ -1,6 +1,6 @@
 import {useEffect, useMemo, useRef, useState} from "react";
 import {AdvancedSettings} from "./AdvancedSettings";
-import {GUEST_DRAFT_KEY, getDefaultNextMonth, useAuth} from "./auth";
+import {GUEST_DRAFT_KEY, getDefaultNextMonth, notifyIfUnauthorized, useAuth} from "./auth";
 import {BusinessSettings} from "./BusinessSettings";
 import {
   createEmptyConfiguration,
@@ -203,6 +203,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
     const needClinicLoad = !hasLoadedClinicRef.current || reloadToken > 0;
     const clinicPromise: Promise<ClinicSettingsApiResponse | null> = needClinicLoad
       ? fetch("/api/clinic-settings", {signal: abort.signal, cache: "no-store"}).then(async res => {
+          if (notifyIfUnauthorized(res)) throw Error("AUTH_REQUIRED");
           if (!res.ok) throw Error("讀取診所設定失敗");
           return (await res.json()) as ClinicSettingsApiResponse;
         })
@@ -212,6 +213,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       `/api/monthly-leaves?month=${encodeURIComponent(month)}`,
       {signal: abort.signal, cache: "no-store"},
     ).then(async res => {
+      if (notifyIfUnauthorized(res)) throw Error("AUTH_REQUIRED");
       if (!res.ok) throw Error("讀取當月排休失敗");
       return (await res.json()) as MonthlyLeaveApiResponse;
     });
@@ -330,6 +332,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({clinicSettings: extractClinicSettings(target)}),
     });
+    if (notifyIfUnauthorized(response)) return null;
     const result = (await response.json().catch(() => null)) as ClinicSettingsApiResponse | null;
     if (!response.ok || !result?.data) {
       const fallback = result?.error?.message ?? "儲存診所設定失敗，請重試";
@@ -368,6 +371,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({monthlyLeave: leavePayload}),
     });
+    if (notifyIfUnauthorized(response)) return false;
     const result = (await response.json().catch(() => null)) as MonthlyLeaveApiResponse | null;
     if (!response.ok || !result?.data) {
       const fallback = result?.error?.message ?? "儲存當月排休失敗，請重試";
@@ -500,6 +504,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
         });
       }
 
+      if (notifyIfUnauthorized(response)) return;
       const result = (await response.json().catch(() => null)) as CreateRunResponse | null;
 
       if (response.status === 409 && result?.error?.code === "MISSING_REQUESTS_CONFIRMATION_REQUIRED") {

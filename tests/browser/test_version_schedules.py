@@ -141,7 +141,7 @@ def _make_browser_schedule_config(
 def _save_and_run_until_done(page, live_url: str, config: dict, *, base_id: str | None) -> tuple[dict, dict]:
     save_resp = page.request.put(
         f"{live_url}/api/configuration",
-        headers={"Idempotency-Key": f"cfg-{uuid4()}"},
+        headers={"Idempotency-Key": f"cfg-{uuid4()}", "Origin": live_url},
         data={"baseConfigurationId": base_id, "configuration": config},
     )
     assert save_resp.status == 200, save_resp.text()
@@ -149,7 +149,7 @@ def _save_and_run_until_done(page, live_url: str, config: dict, *, base_id: str 
 
     run_resp = page.request.post(
         f"{live_url}/api/runs",
-        headers={"Idempotency-Key": f"run-{uuid4()}"},
+        headers={"Idempotency-Key": f"run-{uuid4()}", "Origin": live_url},
         data={"configurationId": saved["configurationId"], "seed": 1, "budgetMs": 15000},
     )
     assert run_resp.status == 202, run_resp.text()

@@ -1,0 +1,41 @@
+name: Weekly Security Audit
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-audit:
+    name: Full Frontend & Python Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+
+      - name: Full frontend audit (including dev dependencies)
+        run: npm --prefix web audit --audit-level=moderate
+
+      - name: Install uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Full Python audit (including dev dependencies)
+        run: |
+          uv export --frozen --no-emit-project -o requirements-all.txt
+          uv run --with pip-audit pip-audit -r requirements-all.txt --no-deps --disable-pip
+          rm -f requirements-all.txt

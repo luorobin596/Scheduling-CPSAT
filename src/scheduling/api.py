@@ -1,7 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 import json
-import os
 from pathlib import Path
 import sqlite3
 from typing import Annotated, Any, Literal
@@ -11,13 +10,23 @@ from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError as PydanticValidationError, model_validator
 
-from .auth import AuthService, GoogleOAuthClient, OAuthError, SESSION_COOKIE_NAME
+from .auth import (
+    AuthService,
+    GoogleOAuthClient,
+    HttpGoogleOAuthClient,
+    OAUTH_TXN_COOKIE_NAME,
+    OAUTH_TXN_COOKIE_PATH,
+    OAuthError,
+    SESSION_COOKIE_NAME,
+)
 from .calendar import RequestConflict, expand
+from .config import AppConfig, load_config
 from .contracts import ClinicSettingsPayload, Configuration, Month, MonthlyLeavePayload, Payload
 from .delivery_service import DeliveryService
 from .ephemeral import EphemeralGuestStore
+from .ops import SecurityAndObservabilityMiddleware, TrustedProxyMiddleware, init_sentry_if_configured
 from .policy import default_presentation
 from .report_service import ReportService
 from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_CSP, ReportTemplateVersion
@@ -114,12 +123,9 @@ def error(status, code, message, details=()):
     return JSONResponse({"error": {"code": code, "message": message, "details": list(details)}}, status_code=status)
 
 
-def _is_cookie_secure(request: Request) -> bool:
-    env_flag = os.environ.get("COOKIE_SECURE", "").strip().lower()
-    if env_flag in ("1", "true", "yes"):
-        return True
-    if env_flag in ("0", "false", "no"):
-        return False
+def _is_cookie_secure(request: Request, cookie_secure: bool | None = None) -> bool:
+    if cookie_secure is not None:
+        return cookie_secure
     return request.url.scheme == "https"
 
 
@@ -273,7 +279,13 @@ def create_app(
     mail_sender=None,
     oauth_client: GoogleOAuthClient | None = None,
     guest_ttl_seconds: float | None = None,
+    email_delivery_enabled: bool | None = None,
+    config: AppConfig | None = None,
 ):
+    cfg = config or load_config()
+    email_enabled = cfg.email_delivery_enabled if email_delivery_enabled is None else bool(email_delivery_enabled)
+    init_sentry_if_configured(cfg.sentry_dsn)
+
     storage: Repository | None = None
     auth_service_ref: AuthService | None = None
     guest_store_ref: EphemeralGuestStore | None = None
@@ -285,16 +297,24 @@ def create_app(
     def repository() -> Repository:
         nonlocal storage
         if storage is None:
-            storage = Repository(
-                database or Path(os.environ.get("SCHEDULING_DATA_DIR", ROOT / "data")) / "scheduling.sqlite3"
-            )
+            storage = Repository(database or cfg.data_dir / "scheduling.sqlite3")
             app.state.repository = storage
         return storage
 
     def auth_service() -> AuthService:
         nonlocal auth_service_ref
         if auth_service_ref is None:
-            auth_service_ref = AuthService(repository(), oauth_client=oauth_client)
+            effective_oauth = oauth_client or HttpGoogleOAuthClient(
+                client_id=cfg.google_client_id,
+                client_secret=cfg.google_client_secret,
+                redirect_uri=cfg.google_redirect_uri,
+            )
+            auth_service_ref = AuthService(
+                repository(),
+                oauth_client=effective_oauth,
+                session_ttl_seconds=cfg.session_ttl_seconds,
+                session_secret=cfg.session_secret,
+            )
             app.state.auth_service = auth_service_ref
         return auth_service_ref
 
@@ -339,9 +359,34 @@ def create_app(
             app.state.executor = executor_ref
         return executor_ref
 
+    def _cookie_secure(request: Request) -> bool:
+        return _is_cookie_secure(request, cfg.cookie_secure)
+
+    def _clear_oauth_txn_cookie(resp: JSONResponse | RedirectResponse, request: Request) -> None:
+        resp.delete_cookie(
+            key=OAUTH_TXN_COOKIE_NAME,
+            path=OAUTH_TXN_COOKIE_PATH,
+            httponly=True,
+            samesite="lax",
+            secure=_cookie_secure(request),
+        )
+
+    def _clear_session_cookie(resp: JSONResponse, request: Request) -> None:
+        resp.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=_cookie_secure(request),
+        )
+
     def resolve_auth_session(request: Request) -> dict[str, Any] | None:
         raw_token = request.cookies.get(SESSION_COOKIE_NAME)
-        return auth_service().resolve_session(raw_token)
+        session = auth_service().resolve_session(raw_token)
+        if session is not None:
+            request.state.auth_mode = "account"
+            request.state.workspace_id = session["workspaceId"]
+        return session
 
     def resolve_run_context(request: Request) -> tuple[bool, Any, ReportService, str] | None:
         """Return (is_authenticated, store, report_service, scope) or None if neither session nor guest header."""
@@ -350,6 +395,8 @@ def create_app(
             return True, repository(), reports(), session["workspaceId"]
         guest_sid = _parse_guest_session_header(request.headers.get(GUEST_SESSION_HEADER))
         if guest_sid is not None:
+            request.state.auth_mode = "guest"
+            request.state.workspace_id = None
             return False, guest_store(), guest_reports(), guest_sid
         return None
 
@@ -360,8 +407,10 @@ def create_app(
         g_store = guest_store()
         rep_svc = reports()
         g_rep_svc = guest_reports()
-        deliv_svc = deliveries()
+        deliv_svc = deliveries() if email_enabled else None
         runner = executor()
+        _app.state.config = cfg
+        _app.state.email_delivery_enabled = email_enabled
         _app.state.repository = repo
         _app.state.auth_service = auth_svc
         _app.state.guest_store = g_store
@@ -371,7 +420,8 @@ def create_app(
         _app.state.executor = runner
         rep_svc.start()
         g_rep_svc.start()
-        deliv_svc.start()
+        if deliv_svc is not None:
+            deliv_svc.start()
         if start_executor:
             runner.start()
         try:
@@ -379,11 +429,21 @@ def create_app(
         finally:
             if start_executor:
                 runner.stop()
-            deliv_svc.stop()
+            if deliv_svc is not None:
+                deliv_svc.stop()
             g_rep_svc.stop()
             rep_svc.stop()
 
     app = FastAPI(title="診所排班", lifespan=lifespan)
+    app.state.config = cfg
+    app.state.email_delivery_enabled = email_enabled
+    # Starlette executes middlewares LIFO: Security runs inner, TrustedProxy runs outermost.
+    app.add_middleware(SecurityAndObservabilityMiddleware, config=cfg)
+    app.add_middleware(
+        TrustedProxyMiddleware,
+        trusted_proxies=cfg.trusted_proxies,
+        trust_cf_header=cfg.trust_cf_header,
+    )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
@@ -417,6 +477,31 @@ def create_app(
         return error(500, "INTERNAL_ERROR", "資料庫操作失敗")
 
     # ------------------------------------------------------------------
+    # Health Probes (Non-DB-waking by default)
+    # ------------------------------------------------------------------
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():
+        return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/readyz", include_in_schema=False)
+    def readyz(deep: bool = False):
+        executor_ok = (not start_executor) or (executor_ref is not None and executor_ref.is_alive())
+        checks: dict[str, str] = {"executor": "ok" if executor_ok else "down"}
+        if deep:
+            try:
+                db_ok = repository().ping()
+                checks["database"] = "ok" if db_ok else "error"
+            except Exception:
+                checks["database"] = "error"
+        ready = all(value == "ok" for value in checks.values())
+        return JSONResponse(
+            {"status": "ready" if ready else "not_ready", "checks": checks},
+            status_code=200 if ready else 503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # ------------------------------------------------------------------
     # Google OAuth 2.0 Authentication & Session Endpoints
     # ------------------------------------------------------------------
 
@@ -424,12 +509,14 @@ def create_app(
     def auth_me(request: Request):
         auth = auth_service()
         session = resolve_auth_session(request)
+        features = {"emailDeliveryEnabled": email_enabled}
         if session is None:
             return JSONResponse(
                 {
                     "data": {
                         "authenticated": False,
                         "oauthConfigured": auth.is_oauth_configured(),
+                        "features": features,
                         "user": None,
                     }
                 },
@@ -440,6 +527,7 @@ def create_app(
                 "data": {
                     "authenticated": True,
                     "oauthConfigured": auth.is_oauth_configured(),
+                    "features": features,
                     "user": {
                         "userId": session["userId"],
                         "workspaceId": session["workspaceId"],
@@ -455,12 +543,26 @@ def create_app(
     @app.get("/api/auth/google/login")
     def google_oauth_login(request: Request, return_to: Annotated[str | None, Query(alias="returnTo")] = None):
         auth = auth_service()
-        redirect_uri = str(request.url_for("google_oauth_callback"))
+        # In production (SCHEDULING_PUBLIC_ORIGIN configured), never trust dynamic Host / X-Forwarded-Host.
+        if cfg.public_origin:
+            redirect_uri = f"{cfg.public_origin}/api/auth/google/callback"
+        else:
+            redirect_uri = str(request.url_for("google_oauth_callback"))
         try:
-            auth_url, _state = auth.begin_login(redirect_uri=redirect_uri, return_to=return_to)
+            auth_url, _state, txn_cookie = auth.begin_login(redirect_uri=redirect_uri, return_to=return_to)
         except OAuthError as exc:
             return error(503 if exc.code == "OAUTH_NOT_CONFIGURED" else 400, exc.code, exc.message)
-        return RedirectResponse(url=auth_url, status_code=302, headers={"Cache-Control": "no-store"})
+        resp = RedirectResponse(url=auth_url, status_code=302, headers={"Cache-Control": "no-store"})
+        resp.set_cookie(
+            key=OAUTH_TXN_COOKIE_NAME,
+            value=txn_cookie,
+            httponly=True,
+            samesite="lax",
+            secure=_cookie_secure(request),
+            path=OAUTH_TXN_COOKIE_PATH,
+            max_age=auth.state_ttl_seconds,
+        )
+        return resp
 
     @app.get("/api/auth/google/callback", name="google_oauth_callback")
     def google_oauth_callback(
@@ -470,19 +572,25 @@ def create_app(
         oauth_error: Annotated[str | None, Query(alias="error")] = None,
     ):
         if oauth_error:
-            return RedirectResponse(url="/settings?authError=cancelled", status_code=302, headers={"Cache-Control": "no-store"})
+            resp = RedirectResponse(url="/settings?authError=cancelled", status_code=302, headers={"Cache-Control": "no-store"})
+            _clear_oauth_txn_cookie(resp, request)
+            return resp
         auth = auth_service()
+        txn_cookie = request.cookies.get(OAUTH_TXN_COOKIE_NAME)
         try:
-            _user, raw_token, return_to = auth.complete_login(state=state, code=code)
+            _user, raw_token, return_to = auth.complete_login(state=state, code=code, txn_cookie=txn_cookie)
         except OAuthError as exc:
-            return error(400, exc.code, exc.message)
+            resp = error(400, exc.code, exc.message)
+            _clear_oauth_txn_cookie(resp, request)
+            return resp
         resp = RedirectResponse(url=return_to, status_code=302, headers={"Cache-Control": "no-store"})
+        _clear_oauth_txn_cookie(resp, request)
         resp.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=raw_token,
             httponly=True,
             samesite="lax",
-            secure=_is_cookie_secure(request),
+            secure=_cookie_secure(request),
             path="/",
             max_age=auth.session_ttl_seconds,
         )
@@ -493,7 +601,22 @@ def create_app(
         raw_token = request.cookies.get(SESSION_COOKIE_NAME)
         auth_service().revoke_session(raw_token)
         resp = JSONResponse({"data": {"loggedOut": True}}, headers={"Cache-Control": "no-store"})
-        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/", samesite="lax")
+        _clear_session_cookie(resp, request)
+        return resp
+
+    @app.delete("/api/auth/account")
+    def delete_account(request: Request):
+        session = resolve_auth_session(request)
+        if session is None:
+            return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        workspace_id = session["workspaceId"]
+        active_run_ids = repository().delete_account_workspace(session["userId"], workspace_id)
+        if active_run_ids and executor_ref is not None:
+            executor_ref.cancel_runs(set(active_run_ids))
+        if delivery_service_ref is not None:
+            delivery_service_ref.cancel_workspace_deliveries(workspace_id)
+        resp = JSONResponse({"data": {"deleted": True}}, headers={"Cache-Control": "no-store"})
+        _clear_session_cookie(resp, request)
         return resp
 
     # ------------------------------------------------------------------
@@ -928,17 +1051,26 @@ def create_app(
         )
 
     @app.post("/api/reports/{report_id}/deliveries", status_code=202)
-    def create_report_delivery(
+    async def create_report_delivery(
         request: Request,
         report_id: UUID,
-        body: CreateDeliveryRequest,
-        idempotency_key: Annotated[str, Header(min_length=1)],
+        idempotency_key: Annotated[str | None, Header()] = None,
     ):
-        if not idempotency_key.strip():
-            return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
+        if not email_enabled:
+            return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
         session = resolve_auth_session(request)
         if session is None:
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入後再寄送報告")
+        if not idempotency_key or not idempotency_key.strip():
+            return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
+        try:
+            raw_json = await request.json()
+            body = CreateDeliveryRequest.model_validate(raw_json)
+        except (ValueError, UnicodeDecodeError):
+            return error(422, "INVALID_CONFIGURATION", "請檢查輸入設定")
+        except PydanticValidationError as exc:
+            details = [{"path": ".".join(map(str, item["loc"])), "message": item["msg"]} for item in exc.errors()]
+            return error(422, "INVALID_CONFIGURATION", "請檢查輸入設定", details)
         scope = session["workspaceId"]
         try:
             receipt = deliveries().create_and_dispatch(
@@ -965,6 +1097,8 @@ def create_app(
 
     @app.get("/api/reports/{report_id}/deliveries")
     def list_report_deliveries(request: Request, report_id: UUID):
+        if not email_enabled:
+            return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
         session = resolve_auth_session(request)
         if session is None:
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
@@ -977,6 +1111,8 @@ def create_app(
 
     @app.get("/api/deliveries/{delivery_id}")
     def get_delivery(request: Request, delivery_id: UUID):
+        if not email_enabled:
+            return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
         session = resolve_auth_session(request)
         if session is None:
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
@@ -1003,6 +1139,14 @@ def create_app(
 
     @app.get("/staffing-guide", include_in_schema=False)
     def staffing_guide_page():
+        return FileResponse(ROOT / "web/dist/index.html")
+
+    @app.get("/privacy", include_in_schema=False)
+    def privacy_page():
+        return FileResponse(ROOT / "web/dist/index.html")
+
+    @app.get("/terms", include_in_schema=False)
+    def terms_page():
         return FileResponse(ROOT / "web/dist/index.html")
 
     app.mount("/", StaticFiles(directory=ROOT / "web/dist", html=True, check_dir=False), name="web")

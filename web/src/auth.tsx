@@ -13,11 +13,17 @@ export type AuthStatus = "loading" | "authenticated" | "guest";
 export type AuthContextValue = {
   status: AuthStatus;
   oauthConfigured: boolean;
+  emailDeliveryEnabled: boolean;
   user: AuthUser | null;
   guestSessionId: string;
   authEpoch: number;
+  accountDeletedBanner: boolean;
+  dismissAccountDeletedBanner: () => void;
   loginWithGoogle: (returnTo?: string) => void;
   logout: () => Promise<void>;
+  deleteAccount: () => Promise<{ok: boolean; message?: string}>;
+  rotateGuestSessionId: () => string;
+  handleUnauthorized: () => void;
   refreshAuth: () => Promise<void>;
   requestHeaders: (extra?: Record<string, string>) => Record<string, string>;
 };
@@ -25,6 +31,16 @@ export type AuthContextValue = {
 const GUEST_SESSION_KEY = "clinic_guest_session_id_v1";
 export const GUEST_DRAFT_KEY = "clinic_guest_draft_v1";
 export const GUEST_SESSION_HEADER = "X-Guest-Session-Id";
+const AUTH_SYNC_STORAGE_KEY = "clinic_auth_sync_v1";
+const UNAUTHORIZED_EVENT = "clinic:unauthorized";
+
+export function notifyIfUnauthorized(response: Response): boolean {
+  if (response.status === 401) {
+    window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+    return true;
+  }
+  return false;
+}
 
 function makeUuid(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -51,7 +67,7 @@ function getOrCreateGuestSessionId(): string {
   }
 }
 
-function rotateGuestSessionId(): string {
+function writeFreshGuestSessionId(): string {
   const next = makeUuid();
   try {
     window.sessionStorage.removeItem(GUEST_DRAFT_KEY);
@@ -60,6 +76,14 @@ function rotateGuestSessionId(): string {
     // Ignore storage unavailability
   }
   return next;
+}
+
+function broadcastAuthEvent(type: "logout" | "deleted") {
+  try {
+    window.localStorage.setItem(AUTH_SYNC_STORAGE_KEY, JSON.stringify({type, ts: Date.now(), nonce: Math.random()}));
+  } catch {
+    // Ignore storage errors (private mode / quota)
+  }
 }
 
 /** Return next month (n+1) in YYYY-MM according to Asia/Taipei timezone. */
@@ -80,8 +104,16 @@ type AuthMeResponse = {
   data?: {
     authenticated: boolean;
     oauthConfigured: boolean;
+    features?: {
+      emailDeliveryEnabled?: boolean;
+    };
     user: AuthUser | null;
   };
+};
+
+type DeleteAccountResponse = {
+  data?: {deleted?: boolean};
+  error?: {code?: string; message?: string};
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -89,14 +121,44 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({children}: {children: ReactNode}) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [oauthConfigured, setOauthConfigured] = useState(false);
+  const [emailDeliveryEnabled, setEmailDeliveryEnabled] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [guestSessionId, setGuestSessionId] = useState<string>(() => getOrCreateGuestSessionId());
   const [authEpoch, setAuthEpoch] = useState(0);
+  const [accountDeletedBanner, setAccountDeletedBanner] = useState(false);
 
   const statusRef = useRef(status);
   statusRef.current = status;
   const guestSessionRef = useRef(guestSessionId);
   guestSessionRef.current = guestSessionId;
+
+  const rotateGuestSessionId = useCallback((): string => {
+    const next = writeFreshGuestSessionId();
+    guestSessionRef.current = next;
+    setGuestSessionId(next);
+    return next;
+  }, []);
+
+  const resetToGuest = useCallback(
+    ({showDeletedBanner = false, broadcast}: {showDeletedBanner?: boolean; broadcast?: "logout" | "deleted"}) => {
+      rotateGuestSessionId();
+      setUser(null);
+      setStatus("guest");
+      if (showDeletedBanner) {
+        setAccountDeletedBanner(true);
+      }
+      setAuthEpoch(prev => prev + 1);
+      if (broadcast) {
+        broadcastAuthEvent(broadcast);
+      }
+    },
+    [rotateGuestSessionId],
+  );
+
+  const handleUnauthorized = useCallback(() => {
+    if (statusRef.current !== "authenticated") return;
+    resetToGuest({broadcast: "logout"});
+  }, [resetToGuest]);
 
   const refreshAuth = useCallback(async () => {
     try {
@@ -104,6 +166,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
       const body = (await response.json().catch(() => null)) as AuthMeResponse | null;
       if (response.ok && body?.data) {
         setOauthConfigured(Boolean(body.data.oauthConfigured));
+        setEmailDeliveryEnabled(Boolean(body.data.features?.emailDeliveryEnabled));
         if (body.data.authenticated && body.data.user) {
           setUser(body.data.user);
           setStatus("authenticated");
@@ -121,6 +184,29 @@ export function AuthProvider({children}: {children: ReactNode}) {
   useEffect(() => {
     void refreshAuth();
   }, [refreshAuth]);
+
+  // Listen for global 401 notifications from API calls across pages
+  useEffect(() => {
+    const onUnauthorized = () => handleUnauthorized();
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, [handleUnauthorized]);
+
+  // Sync logout / account deletion across open tabs via localStorage storage event
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== AUTH_SYNC_STORAGE_KEY || !event.newValue) return;
+      if (statusRef.current !== "authenticated") return;
+      try {
+        const parsed = JSON.parse(event.newValue) as {type?: string};
+        resetToGuest({showDeletedBanner: parsed.type === "deleted"});
+      } catch {
+        resetToGuest({});
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [resetToGuest]);
 
   // Clear server-side RAM guest runs/reports when the tab actually closes (pagehide without bfcache)
   useEffect(() => {
@@ -147,6 +233,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
   }, []);
 
   const loginWithGoogle = useCallback((returnTo = "/settings") => {
+    setAccountDeletedBanner(false);
     const target = `/api/auth/google/login?returnTo=${encodeURIComponent(returnTo)}`;
     window.location.assign(target);
   }, []);
@@ -157,11 +244,29 @@ export function AuthProvider({children}: {children: ReactNode}) {
     } catch {
       // Best effort even if network hiccups
     }
-    const nextGuestId = rotateGuestSessionId();
-    setGuestSessionId(nextGuestId);
-    setUser(null);
-    setStatus("guest");
-    setAuthEpoch(prev => prev + 1);
+    resetToGuest({broadcast: "logout"});
+  }, [resetToGuest]);
+
+  const deleteAccount = useCallback(async (): Promise<{ok: boolean; message?: string}> => {
+    try {
+      const response = await fetch("/api/auth/account", {method: "DELETE"});
+      const body = (await response.json().catch(() => null)) as DeleteAccountResponse | null;
+      if (response.status === 401) {
+        resetToGuest({showDeletedBanner: true, broadcast: "deleted"});
+        return {ok: true};
+      }
+      if (!response.ok || !body?.data?.deleted) {
+        return {ok: false, message: body?.error?.message ?? "刪除帳號失敗，請稍後再試"};
+      }
+      resetToGuest({showDeletedBanner: true, broadcast: "deleted"});
+      return {ok: true};
+    } catch {
+      return {ok: false, message: "網路連線失敗，未能完成帳號刪除，請稍後再試"};
+    }
+  }, [resetToGuest]);
+
+  const dismissAccountDeletedBanner = useCallback(() => {
+    setAccountDeletedBanner(false);
   }, []);
 
   const requestHeaders = useCallback(
@@ -178,15 +283,37 @@ export function AuthProvider({children}: {children: ReactNode}) {
     () => ({
       status,
       oauthConfigured,
+      emailDeliveryEnabled,
       user,
       guestSessionId,
       authEpoch,
+      accountDeletedBanner,
+      dismissAccountDeletedBanner,
       loginWithGoogle,
       logout,
+      deleteAccount,
+      rotateGuestSessionId,
+      handleUnauthorized,
       refreshAuth,
       requestHeaders,
     }),
-    [status, oauthConfigured, user, guestSessionId, authEpoch, loginWithGoogle, logout, refreshAuth, requestHeaders],
+    [
+      status,
+      oauthConfigured,
+      emailDeliveryEnabled,
+      user,
+      guestSessionId,
+      authEpoch,
+      accountDeletedBanner,
+      dismissAccountDeletedBanner,
+      loginWithGoogle,
+      logout,
+      deleteAccount,
+      rotateGuestSessionId,
+      handleUnauthorized,
+      refreshAuth,
+      requestHeaders,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

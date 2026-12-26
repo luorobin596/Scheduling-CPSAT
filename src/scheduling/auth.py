@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import threading
-from time import monotonic
+import time
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -20,8 +22,11 @@ from uuid import uuid4
 from .repository import Repository
 
 SESSION_COOKIE_NAME = "scheduling_session"
+OAUTH_TXN_COOKIE_NAME = "scheduling_oauth_txn"
+OAUTH_TXN_COOKIE_PATH = "/api/auth/google"
 OAUTH_STATE_TTL_SECONDS = 600
 DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
+_MAX_CONSUMED_STATES = 2048
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -220,16 +225,70 @@ class FakeGoogleOAuthClient:
         return user
 
 
-@dataclass
-class _PendingOAuthState:
-    code_verifier: str
-    redirect_uri: str
-    return_to: str
-    expires_at: float
+def _derive_oauth_keys(secret: bytes) -> tuple[bytes, bytes]:
+    enc_key = hmac.new(secret, b"scheduling-oauth-txn-enc-v1", hashlib.sha256).digest()
+    mac_key = hmac.new(secret, b"scheduling-oauth-txn-mac-v1", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _ctr_xor(data: bytes, key: bytes, nonce: bytes) -> bytes:
+    out = bytearray(len(data))
+    offset = 0
+    counter = 0
+    while offset < len(data):
+        block = hmac.new(key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        chunk_len = min(len(block), len(data) - offset)
+        for i in range(chunk_len):
+            out[offset + i] = data[offset + i] ^ block[i]
+        offset += chunk_len
+        counter += 1
+    return bytes(out)
+
+
+def _seal_oauth_txn(payload: dict[str, Any], secret: bytes) -> str:
+    enc_key, mac_key = _derive_oauth_keys(secret)
+    plaintext = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    ciphertext = _ctr_xor(plaintext, enc_key, nonce)
+    body = b"v1" + nonce + ciphertext
+    tag = hmac.new(mac_key, body, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(body + tag).rstrip(b"=").decode("ascii")
+
+
+def _open_oauth_txn(token: str, secret: bytes) -> dict[str, Any] | None:
+    if not token or not isinstance(token, str):
+        return None
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (ValueError, UnicodeEncodeError):
+        return None
+    if len(raw) < 2 + 16 + 32 or not raw.startswith(b"v1"):
+        return None
+    body, tag = raw[:-32], raw[-32:]
+    enc_key, mac_key = _derive_oauth_keys(secret)
+    expected_tag = hmac.new(mac_key, body, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        return None
+    nonce = body[2:18]
+    ciphertext = body[18:]
+    plaintext = _ctr_xor(ciphertext, enc_key, nonce)
+    try:
+        data = json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not all(isinstance(data.get(k), str) and data.get(k) for k in ("s", "v", "r", "t")):
+        return None
+    exp = data.get("e")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp <= time.time():
+        return None
+    return data
 
 
 class AuthService:
-    """Manages Google OAuth PKCE/state lifecycle and SQLite-backed user sessions."""
+    """Manages Google OAuth PKCE/state lifecycle (stateless encrypted cookie) and DB-backed user sessions."""
 
     def __init__(
         self,
@@ -238,6 +297,7 @@ class AuthService:
         *,
         state_ttl_seconds: int = OAUTH_STATE_TTL_SECONDS,
         session_ttl_seconds: int | None = None,
+        session_secret: str | None = None,
     ) -> None:
         self.repository = repository
         self.oauth_client: GoogleOAuthClient = oauth_client or HttpGoogleOAuthClient()
@@ -246,18 +306,16 @@ class AuthService:
             raw_ttl = os.environ.get("SESSION_TTL_SECONDS", "").strip()
             session_ttl_seconds = int(raw_ttl) if raw_ttl.isdigit() and int(raw_ttl) > 0 else DEFAULT_SESSION_TTL_SECONDS
         self.session_ttl_seconds = session_ttl_seconds
-        self._states: dict[str, _PendingOAuthState] = {}
+        raw_secret = (session_secret or os.environ.get("SCHEDULING_SESSION_SECRET") or "").strip()
+        self._secret_bytes = (raw_secret or secrets.token_urlsafe(32)).encode("utf-8")
+        # Bounded replay guard only records consumed states on callback completion (never on login start).
+        self._consumed_states: OrderedDict[str, float] = OrderedDict()
         self._lock = threading.Lock()
 
     def is_oauth_configured(self) -> bool:
         return self.oauth_client.is_configured()
 
-    def _prune_expired_states(self, now_mono: float) -> None:
-        expired = [k for k, v in self._states.items() if v.expires_at <= now_mono]
-        for k in expired:
-            del self._states[k]
-
-    def begin_login(self, *, redirect_uri: str, return_to: str | None = None) -> tuple[str, str]:
+    def begin_login(self, *, redirect_uri: str, return_to: str | None = None) -> tuple[str, str, str]:
         if not self.is_oauth_configured():
             raise OAuthError("OAUTH_NOT_CONFIGURED", "尚未設定 Google OAuth 憑證")
         safe_return_to = sanitize_return_to(return_to)
@@ -269,34 +327,49 @@ class AuthService:
             code_challenge=code_challenge,
             redirect_uri=redirect_uri,
         )
-        now_mono = monotonic()
-        with self._lock:
-            self._prune_expired_states(now_mono)
-            self._states[state] = _PendingOAuthState(
-                code_verifier=code_verifier,
-                redirect_uri=redirect_uri,
-                return_to=safe_return_to,
-                expires_at=now_mono + self.state_ttl_seconds,
-            )
-        return auth_url, state
+        txn_cookie = _seal_oauth_txn(
+            {
+                "s": state,
+                "v": code_verifier,
+                "r": redirect_uri,
+                "t": safe_return_to,
+                "e": int(time.time()) + self.state_ttl_seconds,
+            },
+            self._secret_bytes,
+        )
+        return auth_url, state, txn_cookie
 
-    def complete_login(self, *, state: str | None, code: str | None) -> tuple[dict[str, Any], str, str]:
+    def complete_login(
+        self,
+        *,
+        state: str | None,
+        code: str | None,
+        txn_cookie: str | None,
+    ) -> tuple[dict[str, Any], str, str]:
         if not state or not code:
             raise OAuthError("OAUTH_INVALID_CALLBACK", "缺少必要的 OAuth 參數")
-        now_mono = monotonic()
-        with self._lock:
-            self._prune_expired_states(now_mono)
-            pending = self._states.pop(state, None)
-        if pending is None or pending.expires_at <= now_mono:
+        payload = _open_oauth_txn(txn_cookie or "", self._secret_bytes)
+        if payload is None or not hmac.compare_digest(payload["s"], state):
             raise OAuthError("INVALID_OAUTH_STATE", "登入驗證狀態無效或已過期，請重新登入")
+
+        now_ts = time.time()
+        with self._lock:
+            expired = [k for k, exp in self._consumed_states.items() if exp <= now_ts]
+            for k in expired:
+                del self._consumed_states[k]
+            if state in self._consumed_states:
+                raise OAuthError("INVALID_OAUTH_STATE", "登入驗證狀態已使用，請重新登入")
+            self._consumed_states[state] = float(payload["e"])
+            while len(self._consumed_states) > _MAX_CONSUMED_STATES:
+                self._consumed_states.popitem(last=False)
 
         user_info = self.oauth_client.exchange_code(
             code=code,
-            code_verifier=pending.code_verifier,
-            redirect_uri=pending.redirect_uri,
+            code_verifier=payload["v"],
+            redirect_uri=payload["r"],
         )
         user, raw_token = self._upsert_user_and_create_session(user_info)
-        return user, raw_token, pending.return_to
+        return user, raw_token, sanitize_return_to(payload["t"])
 
     def _upsert_user_and_create_session(self, info: GoogleUserInfo) -> tuple[dict[str, Any], str]:
         now_dt = datetime.now(UTC)

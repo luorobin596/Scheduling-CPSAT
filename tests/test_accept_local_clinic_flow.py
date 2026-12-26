@@ -369,7 +369,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
         )
 
         # ---- Phase A: Complete local happy path (artificial month 2026-11) ----
-        app1 = create_app(db_path, start_executor=True, mail_sender=sender)
+        app1 = create_app(db_path, start_executor=True, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app1) as client:
             cfg = _make_schedule_month_config(
                 month="2026-11",
@@ -435,7 +435,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
             smtp.mode = "accept"
 
         # ---- Phase B: Worker abnormal exit drill (RUNNING -> FAILED with normal checkpoint preserved & unpublished) ----
-        app2 = create_app(db_path, worker_target=worker_checkpoint_then_crash, start_executor=True, mail_sender=sender)
+        app2 = create_app(db_path, worker_target=worker_checkpoint_then_crash, start_executor=True, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app2) as client:
             r_crash = client.post(
                 "/api/runs",
@@ -458,7 +458,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
 
         with monkeypatch.context() as mp:
             mp.setattr(report_service_mod, "render_report_html", failing_html_renderer)
-            app3 = create_app(db_path, start_executor=True, mail_sender=sender)
+            app3 = create_app(db_path, start_executor=True, mail_sender=sender, email_delivery_enabled=True)
             with authenticated_client(app3) as client:
                 r_run2 = client.post(
                     "/api/runs",
@@ -514,7 +514,7 @@ def test_task_1_1_artificial_month_full_flow_and_fault_recovery_drills(tmp_path:
         received_before_restart = len(smtp.received)
 
         # ---- Phase D: Process restart recovery + HTML retry without new run + historical readback ----
-        app4 = create_app(db_path, start_executor=True, mail_sender=sender)
+        app4 = create_app(db_path, start_executor=True, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app4) as client:
             # 1. Zero auto-resends on restart!
             time.sleep(0.25)
@@ -566,7 +566,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             )
         )
 
-        app = create_app(db_path, start_executor=True, mail_sender=sender)
+        app = create_app(db_path, start_executor=True, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app) as client:
             # ==== Scenario 1: 2026-12 無特殊全院休診 (closedDates=[]) ====
             cfg_s1 = build_clinic_december_2026_config(closed_dates=[])
@@ -731,7 +731,7 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert email2_att == []
 
         # ==== Restart verification: BOTH 2026-12 versions remain immutable & traceable ====
-        app_restarted = create_app(db_path, start_executor=False, mail_sender=sender)
+        app_restarted = create_app(db_path, start_executor=False, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app_restarted) as client:
             listed = client.get("/api/runs?month=2026-12&publishedOnly=true&pageSize=20").json()["data"]
             assert listed["total"] == 2

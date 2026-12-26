@@ -10,6 +10,7 @@ Runs inside the parent web process (zero OR-Tools imports). Responsible for:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 import logging
 import multiprocessing
@@ -30,6 +31,7 @@ from .snapshots import (
 logger = logging.getLogger(__name__)
 
 _BENIGN_STATE_CONFLICTS = frozenset({"RUN_STATE_CONFLICT", "RESULT_ALREADY_FINALIZED"})
+_MAX_CANCELLED_RUN_IDS = 1024
 
 
 def _default_worker_entry(payload: Mapping[str, Any], event_queue: Any) -> None:
@@ -78,7 +80,7 @@ class RunExecutor:
         self._active_lock = threading.Lock()
         self._active_process: Any = None
         self._active_run_id: str | None = None
-        self._cancelled_run_ids: set[str] = set()
+        self._cancelled_run_ids: OrderedDict[str, None] = OrderedDict()
         self._started = False
         self.last_recovery: dict[str, Any] | None = None
 
@@ -95,17 +97,30 @@ class RunExecutor:
             self._wake_event.set()
         return self.last_recovery
 
+    def is_alive(self) -> bool:
+        """Return True when the background dispatcher thread is active and not stopping."""
+        return bool(
+            self._started
+            and not self._stop_event.is_set()
+            and self._thread is not None
+            and self._thread.is_alive()
+        )
+
     def notify(self) -> None:
         """Wake dispatcher immediately when a new run is enqueued."""
         self._wake_event.set()
 
     def cancel_runs(self, run_ids: set[str]) -> None:
-        """Best-effort termination of an active worker process belonging to cleared guest runs."""
+        """Best-effort termination of an active worker process belonging to cleared guest or deleted account runs."""
         if not run_ids:
             return
         proc = None
         with self._active_lock:
-            self._cancelled_run_ids.update(run_ids)
+            for rid in run_ids:
+                self._cancelled_run_ids[str(rid)] = None
+                self._cancelled_run_ids.move_to_end(str(rid))
+            while len(self._cancelled_run_ids) > _MAX_CANCELLED_RUN_IDS:
+                self._cancelled_run_ids.popitem(last=False)
             if self._active_run_id in run_ids:
                 proc = self._active_process
         if proc is not None and proc.is_alive():
@@ -216,8 +231,11 @@ class RunExecutor:
                 progress_update = dict(event.get("progress") or {})
                 progress_update.setdefault("elapsedMs", int((monotonic() - started) * 1000))
                 try:
-                    store.update_run_progress(scope, run_id, progress=progress_update)
+                    updated = store.update_run_progress(scope, run_id, progress=progress_update)
                 except (NotFound, Conflict):
+                    terminal_recorded = True
+                    return True
+                if not updated:
                     terminal_recorded = True
                     return True
                 return False
@@ -351,7 +369,7 @@ class RunExecutor:
         try:
             with self._active_lock:
                 if self._stop_event.is_set() or run_id in self._cancelled_run_ids:
-                    self._cancelled_run_ids.discard(run_id)
+                    self._cancelled_run_ids.pop(run_id, None)
                     return
                 self._active_process = proc
                 self._active_run_id = run_id
@@ -392,7 +410,7 @@ class RunExecutor:
 
             with self._active_lock:
                 was_cancelled = run_id in self._cancelled_run_ids
-                self._cancelled_run_ids.discard(run_id)
+                self._cancelled_run_ids.pop(run_id, None)
 
             if not terminal_recorded and not was_cancelled:
                 exit_code = proc.exitcode

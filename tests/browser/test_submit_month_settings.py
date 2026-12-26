@@ -256,6 +256,7 @@ def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, 
     # Direct API attempts to override effectivePolicy or submit HOURS_TARGET are rejected with 422
     tamper_policy = page.request.put(
         live_url + "/api/clinic-settings",
+        headers={"Origin": live_url},
         data={
             "clinicSettings": saved_data["clinicSettings"],
             "effectivePolicy": {**saved_data["effectivePolicy"], "dailyRules": {"maxShifts": 3}},
@@ -265,6 +266,7 @@ def test_weekly_targets_mapping_roundtrip_and_fixed_policy_and_mode_locks(page, 
 
     hours_target = page.request.put(
         live_url + "/api/clinic-settings",
+        headers={"Origin": live_url},
         data={
             "clinicSettings": {**saved_data["clinicSettings"], "mode": "HOURS_TARGET"},
         },

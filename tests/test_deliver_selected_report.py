@@ -211,7 +211,7 @@ def test_task_1_1_deliver_historical_alpha_version_sends_html_table_without_pdf_
                 security="NONE",
             )
         )
-        app = create_app(db_path, start_executor=False, mail_sender=sender)
+        app = create_app(db_path, start_executor=False, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app) as client:
             rep_alpha = _wait_report_ready(client, run_alpha["runId"])
             rep_beta = _wait_report_ready(client, run_beta["runId"])
@@ -298,7 +298,7 @@ def test_task_1_2_idempotent_replay_explicit_resend_and_isolation(tmp_path):
         sender = SmtpMailSender(
             SmtpSettings(host=smtp.host, port=smtp.port, from_address="clinic@example.test", security="NONE")
         )
-        app = create_app(db_path, start_executor=False, mail_sender=sender)
+        app = create_app(db_path, start_executor=False, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app) as client:
             rep = _wait_report_ready(client, run["runId"])
             rid = rep["reportId"]
@@ -422,7 +422,7 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
     _, run = _publish_solved_run(repo, scope, cfg, seed=111)
 
     # 1. Unconfigured SMTP -> 409 MAIL_NOT_CONFIGURED, schedule & HTML/PDF still work!
-    app_unconf = create_app(db_path, start_executor=False)
+    app_unconf = create_app(db_path, start_executor=False, email_delivery_enabled=True)
     with authenticated_client(app_unconf) as client:
         rep = _wait_report_ready(client, run["runId"])
         rid = rep["reportId"]
@@ -453,7 +453,7 @@ def test_task_1_3_smtp_unconfigured_definite_failure_ambiguous_unknown_and_resta
                 security="NONE",
             )
         )
-        app = create_app(db_path, start_executor=False, mail_sender=sender)
+        app = create_app(db_path, start_executor=False, mail_sender=sender, email_delivery_enabled=True)
         with authenticated_client(app) as client:
             # 2a. Definite pre-DATA rejection (550 User unknown) -> FAILED
             smtp.mode = "reject_rcpt"
@@ -645,7 +645,7 @@ def test_review_hardening_report_not_ready_replay_after_smtp_cleared_and_stop_sa
         monkeypatch.setenv("SMTP_FROM", "clinic@example.test")
         monkeypatch.setenv("SMTP_SECURITY", "NONE")
 
-        app = create_app(db_path, start_executor=False)
+        app = create_app(db_path, start_executor=False, email_delivery_enabled=True)
         with authenticated_client(app) as client:
             r_not_ready = client.post(
                 f"/api/reports/{pending_rep['reportId']}/deliveries",
@@ -751,5 +751,43 @@ def test_email_html_renders_signed_weekly_target_deviations_and_legacy_payloads(
     assert "未達軟目標缺口明細" in email_r2
     assert ">-1</td>" in email_r2
     assert ">+1</td>" not in email_r2
+
+
+def test_email_delivery_disabled_by_default_returns_403_feature_disabled(tmp_path):
+    db_path = tmp_path / "email_disabled.sqlite3"
+    app = create_app(db_path, start_executor=False)
+    sample_id = uuid4()
+
+    with TestClient(app) as client:
+        assert app.state.email_delivery_enabled is False
+        assert app.state.delivery_service is None
+
+        me = client.get("/api/auth/me")
+        assert me.status_code == 200
+        assert me.json()["data"]["features"]["emailDeliveryEnabled"] is False
+
+        # Unauthenticated requests hit FEATURE_DISABLED FIRST (before 401 AUTH_REQUIRED or 422 header validation)
+        for resp in (
+            client.post(f"/api/reports/{sample_id}/deliveries"),
+            client.get(f"/api/reports/{sample_id}/deliveries"),
+            client.get(f"/api/deliveries/{sample_id}"),
+        ):
+            assert resp.status_code == 403
+            assert resp.json()["error"]["code"] == "FEATURE_DISABLED"
+
+    with authenticated_client(app) as auth_client:
+        me_auth = auth_client.get("/api/auth/me")
+        assert me_auth.status_code == 200
+        assert me_auth.json()["data"]["features"]["emailDeliveryEnabled"] is False
+
+        for resp in (
+            auth_client.post(f"/api/reports/{sample_id}/deliveries", json={"recipient": "a@clinic.test"}),
+            auth_client.post(f"/api/reports/{sample_id}/deliveries"),
+            auth_client.get(f"/api/reports/{sample_id}/deliveries"),
+            auth_client.get(f"/api/deliveries/{sample_id}"),
+        ):
+            assert resp.status_code == 403
+            assert resp.json()["error"]["code"] == "FEATURE_DISABLED"
+
 
 

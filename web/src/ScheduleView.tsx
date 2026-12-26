@@ -1,5 +1,5 @@
 import {useEffect, useMemo, useRef, useState} from "react";
-import {useAuth} from "./auth";
+import {notifyIfUnauthorized, useAuth} from "./auth";
 import {ReportDeliveryPanel} from "./ReportDeliveryPanel";
 import {
   artifactStateLabel,
@@ -50,7 +50,7 @@ function formatCreatedAt(iso: string): string {
 }
 
 export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
-  const {status: authStatus, requestHeaders} = useAuth();
+  const {status: authStatus, emailDeliveryEnabled, requestHeaders} = useAuth();
   const isAuthenticated = authStatus === "authenticated";
 
   const [month, setMonth] = useState(() => urlMonth ?? "");
@@ -117,6 +117,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       signal: abort.signal,
     })
       .then(async response => {
+        if (notifyIfUnauthorized(response)) return;
         let body: RunListEnvelope | null = null;
         try {
           body = (await response.json()) as RunListEnvelope;
@@ -175,6 +176,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       signal: abort.signal,
     })
       .then(async response => {
+        if (notifyIfUnauthorized(response)) return;
         let body: RunDetailEnvelope | null = null;
         try {
           body = (await response.json()) as RunDetailEnvelope;
@@ -249,6 +251,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       signal: abort.signal,
     })
       .then(async response => {
+        if (notifyIfUnauthorized(response)) return;
         let body: ReportEnvelope | null = null;
         try {
           body = (await response.json()) as ReportEnvelope;
@@ -304,6 +307,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
         })
           .then(async response => {
             if (!active) return;
+            if (notifyIfUnauthorized(response)) return;
             if (response.status === 404) return;
             if (!response.ok) {
               scheduleNext();
@@ -357,6 +361,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
         headers: requestHeaders(),
         signal: abort.signal,
       });
+      if (notifyIfUnauthorized(response)) return;
       const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
       if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
       if (!response.ok || !body?.data) {
@@ -391,6 +396,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
         headers: requestHeaders(),
         signal: abort.signal,
       });
+      if (notifyIfUnauthorized(response)) return;
       const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
       if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
       if (!response.ok || !body?.data) {
@@ -414,12 +420,18 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     setReportError("");
     try {
       const response = await fetch(htmlUrl, {headers: requestHeaders()});
+      if (notifyIfUnauthorized(response)) return;
       if (!response.ok) {
         setReportError("無法讀取訪客暫存網頁報告，請確認頁面未重新開啟或工作階段尚未逾時");
         return;
       }
       const html = await response.text();
-      const blob = new Blob([html], {type: "text/html;charset=utf-8"});
+      // Strip inline <script> and meta-only-invalid frame-ancestors so blob: documents inheriting
+      // main-site CSP (which already enforces frame-ancestors 'none') raise zero CSP errors.
+      const safeHtml = html
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+        .replace(/\bframe-ancestors\s+'none';?\s*/gi, "");
+      const blob = new Blob([safeHtml], {type: "text/html;charset=utf-8"});
       const blobUrl = URL.createObjectURL(blob);
       const win = window.open(blobUrl, "_blank");
       if (!win) {
@@ -427,18 +439,35 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
         setReportError("瀏覽器封鎖了彈出視窗，請允許本網站開啟新分頁後再試");
         return;
       }
-      if (autoPrint) {
-        win.addEventListener(
-          "load",
-          () => {
+      let bound = false;
+      const bindPrint = () => {
+        if (bound) return;
+        try {
+          const btn = win.document?.getElementById("print-report-btn");
+          if (!btn) return;
+          bound = true;
+          btn.addEventListener("click", () => {
             try {
               win.print();
             } catch {
               // Ignore print cancellation
             }
-          },
-          {once: true},
-        );
+          });
+          if (autoPrint) {
+            try {
+              win.print();
+            } catch {
+              // Ignore print cancellation
+            }
+          }
+        } catch {
+          // Ignore cross-window errors if popup closed early
+        }
+      };
+      win.addEventListener("DOMContentLoaded", bindPrint, {once: true});
+      win.addEventListener("load", bindPrint, {once: true});
+      if (win.document?.readyState === "complete" || win.document?.readyState === "interactive") {
+        bindPrint();
       }
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
     } catch {
@@ -737,14 +766,18 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
                 </div>
 
                 {isAuthenticated ? (
-                  <ReportDeliveryPanel
-                    key={activeDetail.report.reportId}
-                    report={activeDetail.report}
-                    formatCreatedAt={formatCreatedAt}
-                  />
+                  emailDeliveryEnabled ? (
+                    <ReportDeliveryPanel
+                      key={activeDetail.report.reportId}
+                      report={activeDetail.report}
+                      formatCreatedAt={formatCreatedAt}
+                    />
+                  ) : null
                 ) : (
                   <p className="guest-mode-banner" role="note">
-                    目前為未登入訪客模式：可完整檢視月班表與網頁報告（含列印／另存 PDF），關閉網頁後資料將清除。登入 Google 帳號後可使用歷史保存與寄送功能。
+                    {emailDeliveryEnabled
+                      ? "目前為未登入訪客模式：可完整檢視月班表與網頁報告（含列印／另存 PDF），關閉網頁後資料將清除。登入 Google 帳號後可使用歷史保存與寄送功能。"
+                      : "目前為未登入訪客模式：可完整檢視月班表與網頁報告（含列印／另存 PDF），關閉網頁後資料將清除。登入 Google 帳號後可使用歷史保存功能。"}
                   </p>
                 )}
               </>

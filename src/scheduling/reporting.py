@@ -50,7 +50,10 @@ _PRINT_SCRIPT_CSP_HASH = (
     + base64.b64encode(hashlib.sha256(_PRINT_SCRIPT_BODY.encode("utf-8")).digest()).decode("ascii")
     + "'"
 )
-REPORT_HTML_CSP = f"default-src 'none'; style-src 'unsafe-inline'; script-src {_PRINT_SCRIPT_CSP_HASH};"
+REPORT_HTML_CSP = (
+    f"default-src 'none'; style-src 'unsafe-inline'; script-src {_PRINT_SCRIPT_CSP_HASH}; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
+)
 
 
 class ReportRenderError(RuntimeError):

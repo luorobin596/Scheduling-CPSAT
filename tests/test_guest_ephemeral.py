@@ -177,20 +177,34 @@ async def test_guest_api_full_flow_clear_and_delivery_denied(tmp_path, artificia
                 await client.get(f"/api/reports/{report_id}", headers={"X-Guest-Session-Id": other_guest_sid})
             ).status_code == 404
 
-            # Guest cannot create persistent email delivery (401)
+            # Under default-off email delivery, FEATURE_DISABLED is checked FIRST (403)
             deliv = await client.post(
                 f"/api/reports/{report_id}/deliveries",
                 headers={"Idempotency-Key": "g-deliv-1", "X-Guest-Session-Id": guest_sid},
                 json={"recipient": "test@example.com"},
             )
-            assert deliv.status_code == 401
-            assert deliv.json()["error"]["code"] == "AUTH_REQUIRED"
+            assert deliv.status_code == 403
+            assert deliv.json()["error"]["code"] == "FEATURE_DISABLED"
 
             # Clear via JSON body (simulating navigator.sendBeacon on tab close)
             cleared = await client.post("/api/guest/session/clear", json={"guestSessionId": guest_sid})
             assert cleared.status_code == 200
             assert (await client.get(f"/api/runs/{run_id}", headers={"X-Guest-Session-Id": guest_sid})).status_code == 404
             assert (await client.get(f"/api/reports/{report_id}", headers={"X-Guest-Session-Id": guest_sid})).status_code == 404
+
+    # When email delivery IS enabled, guests are still denied with 401 AUTH_REQUIRED
+    app_email_on = create_app(tmp_path / "guest_email_on.sqlite3", start_executor=False, email_delivery_enabled=True)
+    async with app_email_on.router.lifespan_context(app_email_on):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_email_on), base_url="http://test"
+        ) as client_on:
+            deliv_on = await client_on.post(
+                f"/api/reports/{uuid4()}/deliveries",
+                headers={"Idempotency-Key": "g-deliv-on", "X-Guest-Session-Id": guest_sid},
+                json={"recipient": "test@example.com"},
+            )
+            assert deliv_on.status_code == 401
+            assert deliv_on.json()["error"]["code"] == "AUTH_REQUIRED"
 
     with sqlite3.connect(db_path) as db:
         for table in ("clinic_settings", "monthly_leaves", "configuration_versions", "runs", "run_results", "reports", "deliveries"):
