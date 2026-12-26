@@ -111,20 +111,23 @@ class RunExecutor:
         self._wake_event.set()
 
     def cancel_runs(self, run_ids: set[str]) -> None:
-        """Best-effort termination of an active worker process belonging to cleared guest or deleted account runs."""
+        """Best-effort non-blocking SIGTERM for active worker processes; dispatcher thread owns join/kill."""
         if not run_ids:
             return
-        proc = None
         with self._active_lock:
             for rid in run_ids:
-                self._cancelled_run_ids[str(rid)] = None
-                self._cancelled_run_ids.move_to_end(str(rid))
+                rid_str = str(rid)
+                self._cancelled_run_ids[rid_str] = None
+                self._cancelled_run_ids.move_to_end(rid_str)
             while len(self._cancelled_run_ids) > _MAX_CANCELLED_RUN_IDS:
                 self._cancelled_run_ids.popitem(last=False)
-            if self._active_run_id in run_ids:
+            if self._active_run_id in run_ids and self._active_process is not None:
                 proc = self._active_process
-        if proc is not None and proc.is_alive():
-            _terminate_process(proc, term_timeout=0.5, kill_timeout=0.5)
+                if proc.is_alive():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        logger.debug("Failed signalling worker termination", exc_info=True)
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Gracefully stop dispatcher and terminate any active child solver process."""
@@ -282,7 +285,9 @@ class RunExecutor:
                     verifying_progress["phase"] = "VERIFYING"
                     verifying_progress["objectiveStage"] = "VERIFYING"
                     verifying_progress.setdefault("elapsedMs", int((monotonic() - started) * 1000))
-                    store.update_run_progress(scope, run_id, progress=verifying_progress)
+                    if not store.update_run_progress(scope, run_id, progress=verifying_progress):
+                        terminal_recorded = True
+                        return True
 
                     normal_payload = event["normalPayload"]
                     final_payload = event["finalPayload"]
@@ -373,12 +378,16 @@ class RunExecutor:
                     return
                 self._active_process = proc
                 self._active_run_id = run_id
-            proc.start()
+                # Start inside _active_lock so cancel_runs() never sees an unstarted process.
+                proc.start()
 
             while not self._stop_event.is_set():
                 try:
                     event = event_queue.get(timeout=self.poll_interval)
                 except Empty:
+                    with self._active_lock:
+                        if run_id in self._cancelled_run_ids:
+                            break
                     if not proc.is_alive():
                         break
                     continue
@@ -386,12 +395,18 @@ class RunExecutor:
                     break
                 if _handle_event(event):
                     if proc.is_alive():
-                        proc.join(timeout=1.0)
-                        _terminate_process(proc, term_timeout=1.0, kill_timeout=1.0)
+                        with self._active_lock:
+                            cancelled_now = run_id in self._cancelled_run_ids
+                        if not cancelled_now:
+                            proc.join(timeout=1.0)
+                        _terminate_process(proc, term_timeout=0.5, kill_timeout=0.5)
                     break
 
-            # Drain any events enqueued immediately before process exit (unless stopping).
-            if not self._stop_event.is_set() and not terminal_recorded:
+            with self._active_lock:
+                was_cancelled = run_id in self._cancelled_run_ids
+
+            # Drain any events enqueued immediately before process exit (unless stopping/cancelled).
+            if not self._stop_event.is_set() and not was_cancelled and not terminal_recorded:
                 while True:
                     try:
                         event = event_queue.get_nowait()
@@ -400,8 +415,10 @@ class RunExecutor:
                     if _handle_event(event):
                         break
 
-            if self._stop_event.is_set():
-                _terminate_process(proc, term_timeout=2.0, kill_timeout=1.0)
+            if self._stop_event.is_set() or was_cancelled:
+                _terminate_process(proc, term_timeout=0.5, kill_timeout=0.5)
+                with self._active_lock:
+                    self._cancelled_run_ids.pop(run_id, None)
                 return
 
             proc.join(timeout=2.0)

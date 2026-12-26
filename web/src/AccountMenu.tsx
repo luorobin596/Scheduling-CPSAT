@@ -16,8 +16,11 @@ export function AccountMenu({loggingOut, onLogout, onDeleted}: Props) {
   const [deleteError, setDeleteError] = useState("");
 
   const wrapRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const triggerBtnRef = useRef<HTMLButtonElement>(null);
+  const deletingRef = useRef(deleting);
+  deletingRef.current = deleting;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -41,24 +44,30 @@ export function AccountMenu({loggingOut, onLogout, onDeleted}: Props) {
   }, [menuOpen]);
 
   useEffect(() => {
-    if (!dialogOpen) return;
-    // Lock initial focus on 「取消」 to prevent accidental Enter confirmation.
-    cancelBtnRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !deleting) {
-        setDialogOpen(false);
-        setConfirmed(false);
-        setDeleteError("");
-        triggerBtnRef.current?.focus();
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (dialogOpen) {
+      if (!dialog.open) {
+        dialog.showModal();
       }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [dialogOpen, deleting]);
+      // Lock initial focus on 「取消」 only when dialog opens (not when deleting state toggles).
+      cancelBtnRef.current?.focus();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [dialogOpen]);
 
   if (!user) return null;
 
   const displayLabel = user.name ? `${user.name}（${user.email}）` : user.email;
+
+  function closeDialog() {
+    if (deletingRef.current) return;
+    setDialogOpen(false);
+    setConfirmed(false);
+    setDeleteError("");
+    triggerBtnRef.current?.focus();
+  }
 
   async function handleConfirmDelete() {
     if (!confirmed || deleting) return;
@@ -128,65 +137,67 @@ export function AccountMenu({loggingOut, onLogout, onDeleted}: Props) {
         </div>
       )}
 
-      {dialogOpen && (
-        <div className="modal-backdrop">
-          <div
-            className="delete-account-dialog"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="delete-account-title"
-            aria-describedby="delete-account-desc"
-          >
-            <h2 id="delete-account-title">永久刪除帳號與所有排班資料</h2>
-            <div id="delete-account-desc">
-              <p>
-                確定後將永久刪除您的帳號紀錄（<code>{user.email}</code>）、診所設定參數、所有月份的排休資料，以及過去全部排班紀錄與班表，<strong>刪除後無法復原</strong>。
-              </p>
-              <p className="delete-account-note">
-                此操作僅刪除本系統資料，不會刪除或影響您的 Google 帳號。
-              </p>
-            </div>
-            <label className="delete-confirm-check">
-              <input
-                type="checkbox"
-                checked={confirmed}
-                disabled={deleting}
-                onChange={event => setConfirmed(event.target.checked)}
-              />
-              <span>我了解刪除後無法復原</span>
-            </label>
-            {deleteError && (
-              <p role="alert" className="error-summary">
-                {deleteError}
-              </p>
-            )}
-            <div className="delete-dialog-actions">
-              <button
-                ref={cancelBtnRef}
-                type="button"
-                className="btn-secondary"
-                disabled={deleting}
-                onClick={() => {
-                  setDialogOpen(false);
-                  setConfirmed(false);
-                  setDeleteError("");
-                  triggerBtnRef.current?.focus();
-                }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn-danger"
-                disabled={!confirmed || deleting}
-                onClick={() => void handleConfirmDelete()}
-              >
-                {deleting ? "刪除中…" : "確認永久刪除"}
-              </button>
-            </div>
+      <dialog
+        ref={dialogRef}
+        className="delete-account-dialog"
+        role="alertdialog"
+        aria-labelledby="delete-account-title"
+        aria-describedby="delete-account-desc"
+        onCancel={event => {
+          event.preventDefault();
+          closeDialog();
+        }}
+        onClick={event => {
+          if (event.target === dialogRef.current) {
+            closeDialog();
+          }
+        }}
+      >
+        <div className="delete-account-dialog-inner">
+          <h2 id="delete-account-title">永久刪除帳號與所有排班資料</h2>
+          <div id="delete-account-desc">
+            <p>
+              確定後將永久刪除您的帳號紀錄（<code>{user.email}</code>）、診所設定參數、所有月份的排休資料，以及過去全部排班紀錄與班表，<strong>刪除後無法復原</strong>。
+            </p>
+            <p className="delete-account-note">
+              此操作僅刪除本系統資料，不會刪除或影響您的 Google 帳號。
+            </p>
+          </div>
+          <label className="delete-confirm-check">
+            <input
+              type="checkbox"
+              checked={confirmed}
+              disabled={deleting}
+              onChange={event => setConfirmed(event.target.checked)}
+            />
+            <span>我了解刪除後無法復原</span>
+          </label>
+          {deleteError && (
+            <p role="alert" className="error-summary">
+              {deleteError}
+            </p>
+          )}
+          <div className="delete-dialog-actions">
+            <button
+              ref={cancelBtnRef}
+              type="button"
+              className="btn-secondary"
+              disabled={deleting}
+              onClick={closeDialog}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn-danger"
+              disabled={!confirmed || deleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {deleting ? "刪除中…" : "確認永久刪除"}
+            </button>
           </div>
         </div>
-      )}
+      </dialog>
     </div>
   );
 }

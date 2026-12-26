@@ -778,7 +778,7 @@ def test_task_1_2_startup_recovery_resets_stale_building_reports(tmp_path):
 
 
 def test_task_1_3_print_ready_html_cjk_pagination_colors_and_csp():
-    from scheduling.reporting import REPORT_HTML_CSP, build_report_data, render_report_html
+    from scheduling.reporting import REPORT_HTML_META_CSP, build_report_data, render_report_html
 
     run = _make_152_8_168_synthetic_run()
     run["inputSnapshot"]["configuration"]["staff"][0]["name"] = "林甲測試"
@@ -804,12 +804,13 @@ def test_task_1_3_print_ready_html_cjk_pagination_colors_and_csp():
         "break-before: page",
         "列印／另存 PDF",
         'id="print-report-btn"',
-        REPORT_HTML_CSP,
+        REPORT_HTML_META_CSP,
         "#cfe2f3",
         "#d9ead3",
         "#cc0000",
     ):
         assert expected_snippet in html, f"Missing {expected_snippet!r} in rendered HTML"
+    assert "frame-ancestors" not in html
 
 
 def test_task_1_3_d_api_01_reporting_module_boundaries():

@@ -9,7 +9,9 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -19,7 +21,10 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from .config import parse_session_ttl_seconds
 from .repository import Repository
+
+logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "scheduling_session"
 OAUTH_TXN_COOKIE_NAME = "scheduling_oauth_txn"
@@ -27,6 +32,8 @@ OAUTH_TXN_COOKIE_PATH = "/api/auth/google"
 OAUTH_STATE_TTL_SECONDS = 600
 DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
 _MAX_CONSUMED_STATES = 2048
+_MAX_OAUTH_TXN_LEN = 2048
+_OAUTH_TXN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -139,7 +146,8 @@ class HttpGoogleOAuthClient:
             with urlopen(token_req, timeout=self.timeout) as resp:
                 token_data = json.loads(resp.read().decode("utf-8"))
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise OAuthError("OAUTH_TOKEN_EXCHANGE_FAILED", f"Google 授權碼交換失敗：{exc}") from exc
+            logger.warning("Google OAuth token exchange failed (%s)", type(exc).__name__)
+            raise OAuthError("OAUTH_TOKEN_EXCHANGE_FAILED", "Google 授權碼交換失敗，請重新登入") from exc
 
         access_token = token_data.get("access_token")
         if not access_token:
@@ -154,12 +162,15 @@ class HttpGoogleOAuthClient:
             with urlopen(userinfo_req, timeout=self.timeout) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
         except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise OAuthError("OAUTH_USERINFO_FAILED", f"讀取 Google 帳號資訊失敗：{exc}") from exc
+            logger.warning("Google OAuth userinfo fetch failed (%s)", type(exc).__name__)
+            raise OAuthError("OAUTH_USERINFO_FAILED", "讀取 Google 帳號資訊失敗，請重新登入") from exc
 
         sub = str(info.get("sub") or "").strip()
         email = str(info.get("email") or "").strip()
         if not sub or not email:
             raise OAuthError("OAUTH_USERINFO_INVALID", "Google 帳號資訊缺少必要識別欄位")
+        if info.get("email_verified") is not True:
+            raise OAuthError("OAUTH_EMAIL_NOT_VERIFIED", "此 Google 帳號信箱尚未完成驗證，無法登入")
         name = str(info["name"]).strip() if info.get("name") else None
         picture = str(info["picture"]).strip() if info.get("picture") else None
         return GoogleUserInfo(sub=sub, email=email, name=name, picture_url=picture)
@@ -256,12 +267,16 @@ def _seal_oauth_txn(payload: dict[str, Any], secret: bytes) -> str:
 
 
 def _open_oauth_txn(token: str, secret: bytes) -> dict[str, Any] | None:
-    if not token or not isinstance(token, str):
+    if not token or not isinstance(token, str) or len(token) > _MAX_OAUTH_TXN_LEN:
+        return None
+    if not _OAUTH_TXN_RE.match(token):
         return None
     try:
         padded = token + "=" * (-len(token) % 4)
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
     except (ValueError, UnicodeEncodeError):
+        return None
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != token:
         return None
     if len(raw) < 2 + 16 + 32 or not raw.startswith(b"v1"):
         return None
@@ -303,8 +318,7 @@ class AuthService:
         self.oauth_client: GoogleOAuthClient = oauth_client or HttpGoogleOAuthClient()
         self.state_ttl_seconds = state_ttl_seconds
         if session_ttl_seconds is None:
-            raw_ttl = os.environ.get("SESSION_TTL_SECONDS", "").strip()
-            session_ttl_seconds = int(raw_ttl) if raw_ttl.isdigit() and int(raw_ttl) > 0 else DEFAULT_SESSION_TTL_SECONDS
+            session_ttl_seconds = parse_session_ttl_seconds(os.environ.get("SESSION_TTL_SECONDS"))
         self.session_ttl_seconds = session_ttl_seconds
         raw_secret = (session_secret or os.environ.get("SCHEDULING_SESSION_SECRET") or "").strip()
         self._secret_bytes = (raw_secret or secrets.token_urlsafe(32)).encode("utf-8")
@@ -345,6 +359,7 @@ class AuthService:
         state: str | None,
         code: str | None,
         txn_cookie: str | None,
+        revoke_token: str | None = None,
     ) -> tuple[dict[str, Any], str, str]:
         if not state or not code:
             raise OAuthError("OAUTH_INVALID_CALLBACK", "缺少必要的 OAuth 參數")
@@ -368,10 +383,12 @@ class AuthService:
             code_verifier=payload["v"],
             redirect_uri=payload["r"],
         )
-        user, raw_token = self._upsert_user_and_create_session(user_info)
+        user, raw_token = self._upsert_user_and_create_session(user_info, revoke_token=revoke_token)
         return user, raw_token, sanitize_return_to(payload["t"])
 
-    def _upsert_user_and_create_session(self, info: GoogleUserInfo) -> tuple[dict[str, Any], str]:
+    def _upsert_user_and_create_session(
+        self, info: GoogleUserInfo, *, revoke_token: str | None = None
+    ) -> tuple[dict[str, Any], str]:
         now_dt = datetime.now(UTC)
         now = now_dt.isoformat()
         expires_at = (now_dt + timedelta(seconds=self.session_ttl_seconds)).isoformat()
@@ -381,6 +398,12 @@ class AuthService:
 
         with self.repository.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if revoke_token and isinstance(revoke_token, str):
+                old_hash = hash_session_token(revoke_token)
+                db.execute(
+                    "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
+                    (now, old_hash),
+                )
             existing = db.execute(
                 "SELECT id, workspace_id FROM users WHERE google_sub=?",
                 (info.sub,),

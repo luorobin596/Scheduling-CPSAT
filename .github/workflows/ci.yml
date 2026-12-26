@@ -52,14 +52,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: ".nvmrc"
-          cache: "npm"
-          cache-dependency-path: "web/package-lock.json"
-
-      - name: Install frontend dependencies
-        run: npm --prefix web ci
 
       - name: Audit production frontend dependencies
-        run: npm --prefix web audit --omit=dev --audit-level=high
+        run: npm --prefix web audit --package-lock-only --omit=dev --audit-level=high
 
       - name: Install uv & Python
         uses: astral-sh/setup-uv@v5
@@ -69,7 +64,7 @@ jobs:
       - name: Audit production Python dependencies
         run: |
           uv export --frozen --no-dev --no-emit-project -o requirements-prod.txt
-          uv run --with pip-audit pip-audit -r requirements-prod.txt --no-deps --disable-pip
+          uvx --from pip-audit==2.10.1 pip-audit -r requirements-prod.txt --no-deps --disable-pip
           rm -f requirements-prod.txt
 
   backend-and-smoke:
@@ -97,3 +92,32 @@ jobs:
       - name: Run core backend tests and staffing_smoke gate
         run: |
           uv run --locked pytest --ignore=tests/browser -m "not staffing_certified and not staffing_fuzz" -q
+
+  browser-e2e:
+    name: Core Playwright E2E Tests
+    needs: web-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Install Playwright Chromium
+        run: uv run --locked playwright install --with-deps chromium
+
+      - name: Run core browser E2E tests
+        run: |
+          uv run --locked pytest tests/browser/test_browser_auth_and_split_storage.py tests/browser/test_version_reports.py -q

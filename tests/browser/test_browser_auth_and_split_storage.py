@@ -197,25 +197,42 @@ def test_guest_ephemeral_scheduling_report_and_tab_close_cleanup(context, live_u
     expect(guest_page.locator(".report-panel")).to_contain_text("登入 Google 帳號後可使用歷史保存功能")
     expect(guest_page.locator(".report-panel")).not_to_contain_text("寄送")
 
-    # Guest can open the full HTML report via Blob URL popup and print button works under main-site CSP
-    with guest_page.expect_popup() as popup_info:
-        guest_page.get_by_role("button", name="開啟本版網頁報告").click()
-    report_popup = popup_info.value
+    # Guest can open the full HTML report via popup (DOMParser + synchronous window.open) with zero CSP errors
     csp_errors: list[str] = []
-    report_popup.on(
-        "console",
-        lambda msg: csp_errors.append(msg.text)
-        if msg.type == "error" and "Content Security Policy" in msg.text
-        else None,
-    )
-    report_popup.wait_for_load_state("load")
-    assert report_popup.url.startswith("blob:")
-    expect(report_popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
-    report_popup.evaluate("() => { window.__printed = 0; window.print = () => { window.__printed += 1; }; }")
-    report_popup.locator("#print-report-btn").click()
-    assert report_popup.evaluate("() => window.__printed") == 1
-    assert csp_errors == []
-    report_popup.close()
+
+    def _attach_csp(popup):
+        popup.on(
+            "console",
+            lambda msg: csp_errors.append(msg.text)
+            if msg.type == "error" and "Content Security Policy" in msg.text
+            else None,
+        )
+
+    context.on("page", _attach_csp)
+    try:
+        with guest_page.expect_popup() as popup_info:
+            guest_page.get_by_role("button", name="開啟本版網頁報告").click()
+        report_popup = popup_info.value
+        report_popup.wait_for_load_state("load")
+        expect(report_popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
+        report_popup.evaluate("() => { window.__printed = 0; window.print = () => { window.__printed += 1; }; }")
+        report_popup.locator("#print-report-btn").click()
+        assert report_popup.evaluate("() => window.__printed") == 1
+        assert csp_errors == []
+        report_popup.close()
+
+        # autoPrint=true button ("列印／另存 PDF") also renders cleanly and calls window.print()
+        print_btn = guest_page.get_by_role("button", name="列印／另存 PDF")
+        if print_btn.count() > 0:
+            with guest_page.expect_popup() as print_popup_info:
+                print_btn.click()
+            print_popup = print_popup_info.value
+            print_popup.wait_for_load_state("load")
+            expect(print_popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
+            assert csp_errors == []
+            print_popup.close()
+    finally:
+        context.remove_listener("page", _attach_csp)
 
     # Verify ZERO SQLite rows were added during the entire guest flow
     assert db_counts() == before
@@ -243,7 +260,7 @@ def test_account_deletion_guardrails_zero_residual_and_cross_tab_sync(context, l
     expect(tab1.locator("button[aria-haspopup='menu']")).to_be_visible()
 
     tab2 = context.new_page()
-    tab2.goto(f"{live_url}/settings")
+    tab2.goto(f"{live_url}/schedules/00000000-0000-4000-8000-000000000001")
     expect(tab2.locator("button[aria-haspopup='menu']")).to_be_visible()
 
     # Seed clinic settings in tab1
@@ -276,10 +293,11 @@ def test_account_deletion_guardrails_zero_residual_and_cross_tab_sync(context, l
     expect(confirm_btn).to_be_enabled()
     confirm_btn.click()
 
-    # Redirected to /settings with completion banner; tab2 syncs back to guest mode automatically
+    # Redirected to /settings with completion banner; tab2 syncs back to guest mode and leaves /schedules
     expect(tab1.locator(".account-deleted-banner")).to_contain_text("帳號與所有排班資料已永久刪除")
     expect(tab1.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible()
     expect(tab2.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible(timeout=5000)
+    expect(tab2).to_have_url(f"{live_url}/settings")
 
     # Zero SQLite rows remain for deleted workspace
     with sqlite3.connect(live_db_path) as db:
@@ -293,17 +311,46 @@ def test_account_deletion_guardrails_zero_residual_and_cross_tab_sync(context, l
     expect(tab1.get_by_role("button", name="完成編輯")).to_be_visible()
 
 
+def test_delete_account_401_never_shows_deleted_banner(page, live_url):
+    page.goto(f"{live_url}/settings")
+    page.get_by_role("button", name="使用 Google 帳號登入").click()
+    expect(page.locator("button[aria-haspopup='menu']")).to_be_visible()
+
+    page.route(
+        "**/api/auth/account",
+        lambda route: route.fulfill(
+            status=401,
+            content_type="application/json",
+            body='{"error":{"code":"AUTH_REQUIRED","message":"expired"}}',
+        ),
+    )
+
+    page.locator("button[aria-haspopup='menu']").click()
+    page.get_by_role("menuitem", name="刪除帳號").click()
+    dialog = page.get_by_role("alertdialog")
+    dialog.get_by_label("我了解刪除後無法復原").check()
+    dialog.get_by_role("button", name="確認永久刪除").click()
+
+    expect(page.locator(".account-deleted-banner")).to_have_count(0)
+    expect(page.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible()
+
+
 def test_legal_pages_footer_and_error_boundary_non_reload_recovery(page, live_url):
-    # Direct navigation to /privacy and /terms works
+    # Direct navigation to /privacy and /terms works and discloses cookies/storage
     page.goto(f"{live_url}/privacy")
     expect(page.get_by_role("heading", name="隱私權政策")).to_be_visible()
+    expect(page.locator(".legal-page")).to_contain_text("scheduling_session")
+    expect(page.locator(".legal-page")).to_contain_text("localStorage")
     expect(page.locator("footer.site-footer")).to_contain_text("服務條款")
     expect(page.locator("footer.site-footer")).to_contain_text("問題回報與聯絡")
 
     page.goto(f"{live_url}/terms")
     expect(page.get_by_role("heading", name="服務條款")).to_be_visible()
 
-    # ErrorBoundary preserves guest sessionStorage draft when returning without reload
+    # Track /api/guest/session/clear calls and SPA liveness flag to prove NO page reload occurs
+    clear_calls: list[str] = []
+    page.on("request", lambda req: clear_calls.append(req.url) if "/api/guest/session/clear" in req.url else None)
+
     page.goto(f"{live_url}/settings?month=2032-08")
     cfg = _make_legal_month_config(month="2032-08")
     page.evaluate(
@@ -311,6 +358,8 @@ def test_legal_pages_footer_and_error_boundary_non_reload_recovery(page, live_ur
         cfg,
     )
     page.reload()
+    page.evaluate("() => { window.__spaAlive = 1; }")
+    clear_calls.clear()
     expect(page.locator("#section-staff")).to_contain_text("王小明")
 
     # Mock malformed /api/runs list payload so ScheduleView throws during render
@@ -329,3 +378,5 @@ def test_legal_pages_footer_and_error_boundary_non_reload_recovery(page, live_ur
 
     expect(page.locator("#section-staff")).to_contain_text("王小明")
     assert "/settings" in page.url
+    assert page.evaluate("() => window.__spaAlive") == 1
+    assert clear_calls == []

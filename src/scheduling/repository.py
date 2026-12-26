@@ -234,6 +234,9 @@ class Repository(ReportDeliveryMixin):
         now = datetime.now(UTC).isoformat()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            ws = db.execute("SELECT id FROM workspaces WHERE id=?", (scope,)).fetchone()
+            if ws is None:
+                raise NotFound("WORKSPACE_NOT_FOUND")
             replay = db.execute(
                 """SELECT request_hash,response_json FROM idempotency_requests
                 WHERE workspace_id=? AND operation='configuration' AND request_key=?""",
@@ -249,23 +252,28 @@ class Repository(ReportDeliveryMixin):
             ).fetchone()
             if (head[0] if head else None) != base:
                 raise Conflict("CONFIGURATION_CONFLICT")
-            self.allocate_staff(db, scope, config["staff"], now)
-            version = str(uuid4())
-            snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
-            db.execute(
-                "INSERT INTO configuration_versions VALUES (?,?,?,?,?,?,?,?)",
-                (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now),
-            )
-            db.execute(
-                """INSERT INTO configuration_heads VALUES (?,?,?) ON CONFLICT(workspace_id,month)
-                   DO UPDATE SET configuration_id=excluded.configuration_id""",
-                (scope, month, version),
-            )
-            response = {"configurationId": version, **snapshot}
-            db.execute(
-                "INSERT INTO idempotency_requests VALUES (?,'configuration',?,?,200,?,?)",
-                (scope, key, request_hash, encoded(response), now),
-            )
+            try:
+                self.allocate_staff(db, scope, config["staff"], now)
+                version = str(uuid4())
+                snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
+                db.execute(
+                    "INSERT INTO configuration_versions VALUES (?,?,?,?,?,?,?,?)",
+                    (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now),
+                )
+                db.execute(
+                    """INSERT INTO configuration_heads VALUES (?,?,?) ON CONFLICT(workspace_id,month)
+                       DO UPDATE SET configuration_id=excluded.configuration_id""",
+                    (scope, month, version),
+                )
+                response = {"configurationId": version, **snapshot}
+                db.execute(
+                    "INSERT INTO idempotency_requests VALUES (?,'configuration',?,?,200,?,?)",
+                    (scope, key, request_hash, encoded(response), now),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "FOREIGN KEY" in str(exc).upper():
+                    raise NotFound("WORKSPACE_NOT_FOUND") from exc
+                raise
             return response
 
     @staticmethod
@@ -1224,10 +1232,11 @@ class Repository(ReportDeliveryMixin):
             # Immediately invalidate all sessions first so concurrent writes fail closed with 401.
             db.execute("DELETE FROM auth_sessions WHERE user_id=? OR workspace_id=?", (uid, wid))
 
+            # Return only RUNNING IDs so deleted QUEUED runs never evict live runs from the bounded cancel cache.
             active_run_ids = [
                 str(r["id"])
                 for r in db.execute(
-                    "SELECT id FROM runs WHERE workspace_id=? AND job_state IN ('QUEUED', 'RUNNING')",
+                    "SELECT id FROM runs WHERE workspace_id=? AND job_state = 'RUNNING'",
                     (wid,),
                 ).fetchall()
             ]

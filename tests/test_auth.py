@@ -281,14 +281,14 @@ async def test_auth_api_login_logout_cookie_and_cross_account_isolation(tmp_path
 def _slow_progress_worker(payload, event_queue):
     import time
 
-    for i in range(100):
+    for i in range(600):
         event_queue.put({"type": "progress", "progress": {"phase": "NORMAL", "step": i}})
         time.sleep(0.05)
 
 
 @pytest.mark.anyio
 async def test_delete_account_hard_deletes_13_tables_isolates_others_and_cancels_active_run(tmp_path):
-    from datetime import UTC, datetime
+    import os
     import time
 
     from scheduling.repository import Conflict
@@ -356,7 +356,7 @@ async def test_delete_account_hard_deletes_13_tables_isolates_others_and_cancels
                 == "COMFORT"
             )
 
-            # Enqueue an active slow run for Account A and wait until RUNNING
+            # Enqueue an active slow run (30s) for Account A and assert RUNNING with a live worker PID
             run_live_resp = await ca.post(
                 "/api/runs",
                 headers={"Idempotency-Key": "run-live-a"},
@@ -364,36 +364,47 @@ async def test_delete_account_hard_deletes_13_tables_isolates_others_and_cancels
             )
             assert run_live_resp.status_code == 202
             run_live_id = run_live_resp.json()["data"]["runId"]
+            worker_pid = None
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
                 cur = repo.get_run(ws_a, run_live_id)
-                if cur and cur["jobState"] == "RUNNING":
+                with app.state.executor._active_lock:
+                    proc = app.state.executor._active_process
+                    active_id = app.state.executor._active_run_id
+                    if proc is not None and active_id == run_live_id and proc.pid:
+                        worker_pid = proc.pid
+                if cur and cur["jobState"] == "RUNNING" and worker_pid is not None:
                     break
                 time.sleep(0.05)
+            cur = repo.get_run(ws_a, run_live_id)
+            assert cur is not None and cur["jobState"] == "RUNNING"
+            assert worker_pid is not None
 
             old_token_a = ca.cookies.get(SESSION_COOKIE_NAME)
+            del_started = time.monotonic()
             del_resp = await ca.delete("/api/auth/account")
             assert del_resp.status_code == 200
             assert del_resp.json()["data"] == {"deleted": True}
             del_cookie = del_resp.headers.get("set-cookie", "").lower()
             assert SESSION_COOKIE_NAME in del_cookie and "httponly" in del_cookie and "samesite=lax" in del_cookie
 
-            # Give executor a moment to terminate the cancelled worker subprocess
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
+            # Real worker PID must be killed within 2s of DELETE /api/auth/account
+            pid_alive = True
+            kill_deadline = del_started + 2.0
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(worker_pid, 0)
+                except ProcessLookupError:
+                    pid_alive = False
+                    break
                 with app.state.executor._active_lock:
                     proc = app.state.executor._active_process
                     active_id = app.state.executor._active_run_id
-                if proc is None or active_id != run_live_id or not proc.is_alive():
+                if (proc is None or active_id != run_live_id or not proc.is_alive()):
+                    pid_alive = False
                     break
                 time.sleep(0.05)
-            with app.state.executor._active_lock:
-                proc = app.state.executor._active_process
-                assert (
-                    app.state.executor._active_run_id != run_live_id
-                    or proc is None
-                    or not proc.is_alive()
-                )
+            assert not pid_alive, f"Worker PID {worker_pid} still alive >2s after account deletion"
 
             # Verify ZERO rows remain for Account A across ALL 13 tables
             with repo.connect() as db:
@@ -435,3 +446,215 @@ async def test_delete_account_hard_deletes_13_tables_isolates_others_and_cancels
             assert me_a2["userId"] != uid_a
             assert (await ca.get("/api/clinic-settings")).json()["data"]["exists"] is False
             assert (await ca.get("/api/runs?month=2028-05")).json()["data"]["items"] == []
+
+
+def test_delivery_service_cancel_workspace_deliveries_prevents_send(tmp_path):
+    import threading
+
+    from scheduling.delivery_service import DeliveryService
+    from tests.test_browse_version_schedules import _make_schedule_month_config
+    from tests.test_render_version_reports import _publish_solved_run
+
+    class BlockingSender:
+        def __init__(self):
+            self.is_configured = True
+            self.from_address = "noreply@clinic.tw"
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.sent_count = 0
+
+        def send(self, msg):
+            self.sent_count += 1
+
+    db_path = tmp_path / "deliv_cancel.sqlite3"
+    repo = Repository(db_path)
+    scope = repo.workspace()
+    cfg = _make_schedule_month_config(month="2028-09", staff1_name="取消寄送測試", mon_a_target=2)
+    _, run = _publish_solved_run(repo, scope, cfg, seed=3)
+    from scheduling.report_service import ReportService
+
+    rep_svc = ReportService(repo)
+    rep = rep_svc.ensure_report_for_run(scope, run["runId"])
+
+    sender = BlockingSender()
+    svc = DeliveryService(repo, mail_sender=sender, max_workers=1)
+    svc.start()
+    try:
+        # Hold the single worker thread with a gate so our delivery sits queued in the executor.
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def blocker():
+            entered.set()
+            gate.wait(timeout=5.0)
+
+        svc._executor.submit(blocker)
+        assert entered.wait(timeout=2.0)
+
+        svc.create_and_dispatch(scope, rep["reportId"], recipient="mgr@clinic.tw", idempotency_key="cancel-q-1")
+        cancelled = svc.cancel_workspace_deliveries(scope)
+        assert cancelled == 1
+        gate.set()
+    finally:
+        svc.stop()
+    assert sender.sent_count == 0
+
+    # Also test second cancellation check inside _execute_delivery immediately before SMTP send
+    entered2 = threading.Event()
+    proceed2 = threading.Event()
+    orig_get_report = repo.get_report
+
+    def intercepting_get_report(sc, rid, include_html=False):
+        out = orig_get_report(sc, rid, include_html=include_html)
+        if sc == scope and str(rid) == str(rep["reportId"]) and not entered2.is_set():
+            entered2.set()
+            proceed2.wait(timeout=5.0)
+        return out
+
+    repo.get_report = intercepting_get_report
+    svc2 = DeliveryService(repo, mail_sender=sender, max_workers=1)
+    svc2.start()
+    try:
+        deliv2 = repo.create_delivery(scope, report_id=rep["reportId"], recipient="mgr2@clinic.tw", key="cancel-q-2")
+        fut = svc2._executor.submit(svc2._execute_delivery, scope, deliv2["deliveryId"], rep["reportId"], "mgr2@clinic.tw")
+        with svc2._lock:
+            svc2._futures_by_scope.setdefault(scope, {})[deliv2["deliveryId"]] = fut
+        assert entered2.wait(timeout=3.0)
+        svc2.cancel_workspace_deliveries(scope)
+        proceed2.set()
+        fut.result(timeout=5.0)
+    finally:
+        repo.get_report = orig_get_report
+        svc2.stop()
+    assert sender.sent_count == 0
+
+
+def _one_progress_then_sleep(payload, event_queue):
+    import time
+
+    event_queue.put({"type": "progress", "progress": {"phase": "NORMAL", "step": 1}})
+    time.sleep(30.0)
+
+
+def test_runner_stops_on_update_run_progress_false(tmp_path):
+    from scheduling.runner import RunExecutor
+    from tests.test_browse_version_schedules import _make_schedule_month_config
+
+    class DeletingRepo:
+        def recover_runs_on_startup(self):
+            return {"interruptedRunIds": [], "queuedRuns": []}
+
+        def claim_next_queued_run(self):
+            return None
+
+        def update_run_progress(self, scope, run_id, *, progress):
+            return False
+
+        def transition_run_state(self, *args, **kwargs):
+            raise AssertionError("deleted run must not transition state")
+
+    cfg = _make_schedule_month_config(month="2028-10", staff1_name="進度中止測試", mon_a_target=2)
+    executor = RunExecutor(DeletingRepo(), worker_target=_one_progress_then_sleep, poll_interval=0.02)
+    import time
+
+    t0 = time.monotonic()
+    executor._execute_claimed_run(
+        executor.repository,
+        None,
+        "ws-deleted",
+        {"runId": str(uuid4()), "inputSnapshot": {"configuration": cfg}, "seed": 1, "budgetMs": 5000},
+    )
+    assert time.monotonic() - t0 < 3.0
+
+
+def test_oauth_txn_hardening_email_verified_session_rotation_and_save_after_delete(tmp_path):
+    import json as _json
+    from unittest.mock import patch
+
+    from scheduling.auth import HttpGoogleOAuthClient, _open_oauth_txn
+    from scheduling.contracts import Configuration
+    from scheduling.repository import NotFound
+    from tests.test_browse_version_schedules import _make_schedule_month_config
+
+    # 1. _open_oauth_txn rejects oversized or non-Base64URL tokens
+    secret = b"secret-bytes-1234567890"
+    assert _open_oauth_txn("a" * 2049, secret) is None
+    assert _open_oauth_txn("abc+def/===", secret) is None
+
+    # 2. HttpGoogleOAuthClient rejects unverified emails and hides raw exceptions
+    client = HttpGoogleOAuthClient(client_id="cid", client_secret="sec", redirect_uri="https://app.clinic.tw/cb")
+
+    class _FakeResp:
+        def __init__(self, body: dict):
+            self._raw = _json.dumps(body).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch(
+        "scheduling.auth.urlopen",
+        side_effect=[
+            _FakeResp({"access_token": "tok"}),
+            _FakeResp({"sub": "123", "email": "unverified@clinic.tw", "email_verified": False}),
+        ],
+    ):
+        with pytest.raises(OAuthError) as unv:
+            client.exchange_code(code="c", code_verifier="v", redirect_uri="https://app.clinic.tw/cb")
+        assert unv.value.code == "OAUTH_EMAIL_NOT_VERIFIED"
+
+    with patch("scheduling.auth.urlopen", side_effect=TimeoutError("internal-host-10.0.0.9")):
+        with pytest.raises(OAuthError) as net_err:
+            client.exchange_code(code="c", code_verifier="v", redirect_uri="https://app.clinic.tw/cb")
+        assert "10.0.0.9" not in net_err.value.message
+
+    # 3. Re-login revokes previous session token
+    repo = Repository(tmp_path / "rotate.sqlite3")
+    fake = FakeGoogleOAuthClient(
+        {
+            "c1": GoogleUserInfo(sub="sub-rot", email="rot@clinic.tw", name="Rot"),
+            "c2": GoogleUserInfo(sub="sub-rot", email="rot@clinic.tw", name="Rot"),
+        },
+        default_code="c1",
+    )
+    auth = AuthService(repo, oauth_client=fake, session_secret="rotate-secret-0123456789")
+    _, st1, txn1 = auth.begin_login(redirect_uri="http://t/cb", return_to="/settings")
+    _, tok1, _ = auth.complete_login(state=st1, code="c1", txn_cookie=txn1)
+    assert auth.resolve_session(tok1) is not None
+    fake.default_code = "c2"
+    _, st2, txn2 = auth.begin_login(redirect_uri="http://t/cb", return_to="/settings")
+    _, tok2, _ = auth.complete_login(state=st2, code="c2", txn_cookie=txn2, revoke_token=tok1)
+    assert auth.resolve_session(tok1) is None
+    assert auth.resolve_session(tok2) is not None
+
+    # 4. Repository.save() against a deleted workspace raises NotFound (not unhandled IntegrityError)
+    cfg = _make_schedule_month_config(month="2028-11", staff1_name="不存在工作空間", mon_a_target=2)
+    with pytest.raises(NotFound):
+        repo.save(str(uuid4()), Configuration.model_validate(cfg), None, "k-missing-ws")
+
+
+@pytest.mark.anyio
+async def test_lifespan_recovers_deliveries_even_when_email_disabled(tmp_path):
+    from tests.test_browse_version_schedules import _make_schedule_month_config
+    from tests.test_render_version_reports import _publish_solved_run
+
+    db_path = tmp_path / "recover_disabled.sqlite3"
+    repo = Repository(db_path)
+    scope = repo.workspace()
+    cfg = _make_schedule_month_config(month="2028-12", staff1_name="重啟恢復", mon_a_target=2)
+    _, run = _publish_solved_run(repo, scope, cfg, seed=5)
+    from scheduling.report_service import ReportService
+
+    rep = ReportService(repo).ensure_report_for_run(scope, run["runId"])
+    deliv = repo.create_delivery(scope, report_id=rep["reportId"], recipient="x@clinic.tw", key="stale-q")
+    assert deliv["state"] == "QUEUED"
+
+    app = create_app(db_path, start_executor=False, email_delivery_enabled=False)
+    async with app.router.lifespan_context(app):
+        after = repo.get_delivery(scope, deliv["deliveryId"])
+        assert after is not None and after["state"] == "FAILED"

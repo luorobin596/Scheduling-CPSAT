@@ -12,6 +12,9 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
+MIN_SESSION_TTL_SECONDS = 60
+MAX_SESSION_TTL_SECONDS = 60 * 60 * 24 * 90
+DEFAULT_SUPPORT_EMAIL = "support@clinic-scheduling.example"
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -29,17 +32,15 @@ def parse_bool_env(raw: str | None) -> bool | None:
     raise ValueError(f"Invalid boolean environment value: {raw!r}")
 
 
-def normalize_origin(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    cleaned = raw.strip()
-    if not cleaned or cleaned.lower() == "null":
-        return None
-    parsed = urlparse(cleaned)
+def _format_normalized_origin(parsed) -> str | None:
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.hostname:
         return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
     host = parsed.hostname.lower()
+    if any(ch.isspace() for ch in host):
+        return None
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     try:
@@ -49,6 +50,35 @@ def normalize_origin(raw: str | None) -> str | None:
     if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         return f"{scheme}://{host}"
     return f"{scheme}://{host}:{port}"
+
+
+def normalize_origin(raw: str | None, *, allow_trailing_slash: bool = False) -> str | None:
+    """Strictly normalize an HTTP(S) origin; rejects userinfo, paths, queries, and fragments."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    if allow_trailing_slash:
+        if parsed.path not in ("", "/"):
+            return None
+    elif parsed.path:
+        return None
+    return _format_normalized_origin(parsed)
+
+
+def extract_origin_from_url(raw: str | None) -> str | None:
+    """Extract normalized HTTP(S) origin from a full URL (e.g. Referer or redirect URI); rejects userinfo."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return None
+    parsed = urlparse(cleaned)
+    return _format_normalized_origin(parsed)
 
 
 def _parse_trusted_proxies(raw: str | None) -> tuple[IPNetwork, ...]:
@@ -62,9 +92,12 @@ def _parse_trusted_proxies(raw: str | None) -> tuple[IPNetwork, ...]:
         if entry == "*":
             raise ValueError("SCHEDULING_TRUSTED_PROXIES must not contain wildcard '*'")
         try:
-            networks.append(ipaddress.ip_network(entry, strict=False))
+            net = ipaddress.ip_network(entry, strict=False)
         except ValueError as exc:
             raise ValueError(f"Invalid CIDR entry in SCHEDULING_TRUSTED_PROXIES: {entry!r}") from exc
+        if net.prefixlen == 0:
+            raise ValueError(f"SCHEDULING_TRUSTED_PROXIES must not contain /0 catch-all network: {entry!r}")
+        networks.append(net)
     return tuple(networks)
 
 
@@ -76,12 +109,26 @@ def _parse_allowed_origins(raw: str | None) -> tuple[str, ...]:
         entry = part.strip()
         if not entry:
             continue
-        normalized = normalize_origin(entry)
+        normalized = normalize_origin(entry, allow_trailing_slash=True)
         if normalized is None:
             raise ValueError(f"Invalid origin entry in SCHEDULING_ALLOWED_ORIGINS: {entry!r}")
         if normalized not in origins:
             origins.append(normalized)
     return tuple(origins)
+
+
+def parse_session_ttl_seconds(raw: str | None) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return DEFAULT_SESSION_TTL_SECONDS
+    if not (cleaned.isascii() and cleaned.isdigit()):
+        raise ValueError(f"Invalid SESSION_TTL_SECONDS: {raw!r}")
+    value = int(cleaned)
+    if value < MIN_SESSION_TTL_SECONDS or value > MAX_SESSION_TTL_SECONDS:
+        raise ValueError(
+            f"SESSION_TTL_SECONDS must be between {MIN_SESSION_TTL_SECONDS} and {MAX_SESSION_TTL_SECONDS}"
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -99,6 +146,8 @@ class AppConfig:
     google_client_id: str
     google_client_secret: str
     google_redirect_uri: str
+    support_email: str = DEFAULT_SUPPORT_EMAIL
+    readyz_deep_token: str | None = None
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -115,7 +164,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
     public_origin_raw = (env.get("SCHEDULING_PUBLIC_ORIGIN") or "").strip()
     public_origin: str | None = None
     if public_origin_raw:
-        public_origin = normalize_origin(public_origin_raw)
+        public_origin = normalize_origin(public_origin_raw, allow_trailing_slash=True)
         if public_origin is None:
             raise ValueError(f"Invalid SCHEDULING_PUBLIC_ORIGIN: {public_origin_raw!r}")
 
@@ -123,17 +172,36 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
     trusted_proxies = _parse_trusted_proxies(env.get("SCHEDULING_TRUSTED_PROXIES"))
     trust_cf_header = bool(parse_bool_env(env.get("SCHEDULING_TRUST_CF_HEADER")))
 
-    session_secret_raw = (env.get("SCHEDULING_SESSION_SECRET") or "").strip()
-    if public_origin and public_origin.startswith("https://") and len(session_secret_raw) < 16:
-        raise ValueError(
-            "SCHEDULING_SESSION_SECRET must be set (>= 16 chars) when SCHEDULING_PUBLIC_ORIGIN uses https://"
-        )
-    session_secret = session_secret_raw or secrets.token_urlsafe(32)
+    google_client_id = (env.get("GOOGLE_CLIENT_ID") or "").strip()
+    google_client_secret = (env.get("GOOGLE_CLIENT_SECRET") or "").strip()
+    google_redirect_uri = (env.get("GOOGLE_REDIRECT_URI") or "").strip()
+    support_email = (env.get("SCHEDULING_SUPPORT_EMAIL") or "").strip() or DEFAULT_SUPPORT_EMAIL
+    readyz_deep_token = (env.get("SCHEDULING_READYZ_DEEP_TOKEN") or "").strip() or None
 
-    raw_ttl = (env.get("SESSION_TTL_SECONDS") or "").strip()
-    session_ttl_seconds = (
-        int(raw_ttl) if raw_ttl.isdigit() and int(raw_ttl) > 0 else DEFAULT_SESSION_TTL_SECONDS
-    )
+    session_secret_raw = (env.get("SCHEDULING_SESSION_SECRET") or "").strip()
+    is_https_prod = bool(public_origin and public_origin.startswith("https://"))
+    if is_https_prod:
+        if len(session_secret_raw) < 16:
+            raise ValueError(
+                "SCHEDULING_SESSION_SECRET must be set (>= 16 chars) when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+        if cookie_secure is False:
+            raise ValueError(
+                "COOKIE_SECURE / SCHEDULING_COOKIE_SECURE cannot be false when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+        if google_client_id and google_client_secret:
+            redirect_origin = extract_origin_from_url(google_redirect_uri)
+            if not google_redirect_uri or redirect_origin != public_origin:
+                raise ValueError(
+                    "GOOGLE_REDIRECT_URI must be set and match SCHEDULING_PUBLIC_ORIGIN when OAuth is enabled over https://"
+                )
+        if "@" not in support_email or support_email.lower().endswith(".example"):
+            raise ValueError(
+                "SCHEDULING_SUPPORT_EMAIL must be a valid non-.example address when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+
+    session_secret = session_secret_raw or secrets.token_urlsafe(32)
+    session_ttl_seconds = parse_session_ttl_seconds(env.get("SESSION_TTL_SECONDS"))
 
     email_delivery_enabled = bool(parse_bool_env(env.get("SCHEDULING_EMAIL_DELIVERY_ENABLED")))
     sentry_dsn = (env.get("SENTRY_DSN") or "").strip() or None
@@ -149,7 +217,9 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         session_ttl_seconds=session_ttl_seconds,
         email_delivery_enabled=email_delivery_enabled,
         sentry_dsn=sentry_dsn,
-        google_client_id=(env.get("GOOGLE_CLIENT_ID") or "").strip(),
-        google_client_secret=(env.get("GOOGLE_CLIENT_SECRET") or "").strip(),
-        google_redirect_uri=(env.get("GOOGLE_REDIRECT_URI") or "").strip(),
+        google_client_id=google_client_id,
+        google_client_secret=google_client_secret,
+        google_redirect_uri=google_redirect_uri,
+        support_email=support_email,
+        readyz_deep_token=readyz_deep_token,
     )

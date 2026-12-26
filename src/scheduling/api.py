@@ -1,8 +1,12 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
+import hmac
 import json
+import logging
 from pathlib import Path
 import sqlite3
+import threading
+from time import monotonic
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -11,6 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError as PydanticValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
 
 from .auth import (
     AuthService,
@@ -29,9 +34,11 @@ from .ephemeral import EphemeralGuestStore
 from .ops import SecurityAndObservabilityMiddleware, TrustedProxyMiddleware, init_sentry_if_configured
 from .policy import default_presentation
 from .report_service import ReportService
-from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_CSP, ReportTemplateVersion
+from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_HEADER_CSP, ReportTemplateVersion
 from .repository import Conflict, NotFound, Repository
 from .runner import RunExecutor
+
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 GUEST_SESSION_HEADER = "X-Guest-Session-Id"
@@ -422,6 +429,8 @@ def create_app(
         g_rep_svc.start()
         if deliv_svc is not None:
             deliv_svc.start()
+        else:
+            repo.recover_deliveries_on_startup()
         if start_executor:
             runner.start()
         try:
@@ -476,24 +485,52 @@ def create_app(
             return error(503, "DATABASE_BUSY", "資料庫忙碌，請重試")
         return error(500, "INTERNAL_ERROR", "資料庫操作失敗")
 
+    @app.exception_handler(Exception)
+    async def unhandled_exception(request, exc):
+        logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+        return error(500, "INTERNAL_ERROR", "伺服器發生非預期錯誤")
+
     # ------------------------------------------------------------------
     # Health Probes (Non-DB-waking by default)
     # ------------------------------------------------------------------
+
+    deep_probe_lock = threading.Lock()
+    deep_probe_cache: dict[str, Any] = {"ts": 0.0, "ok": False}
+
+    def _check_readyz_deep_token(request: Request) -> bool:
+        expected = cfg.readyz_deep_token
+        if not expected:
+            return True
+        auth_header = request.headers.get("authorization") or ""
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+        else:
+            provided = (request.headers.get("x-readyz-token") or "").strip()
+        return bool(provided) and hmac.compare_digest(provided, expected)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz():
         return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
     @app.get("/readyz", include_in_schema=False)
-    def readyz(deep: bool = False):
+    def readyz(request: Request, deep: bool = False):
         executor_ok = (not start_executor) or (executor_ref is not None and executor_ref.is_alive())
         checks: dict[str, str] = {"executor": "ok" if executor_ok else "down"}
         if deep:
-            try:
-                db_ok = repository().ping()
-                checks["database"] = "ok" if db_ok else "error"
-            except Exception:
-                checks["database"] = "error"
+            if not _check_readyz_deep_token(request):
+                return error(403, "READYZ_FORBIDDEN", "未授權的深度就緒探針請求")
+            now_mono = monotonic()
+            with deep_probe_lock:
+                if deep_probe_cache["ts"] > 0.0 and (now_mono - deep_probe_cache["ts"]) < 5.0:
+                    db_ok = bool(deep_probe_cache["ok"])
+                else:
+                    try:
+                        db_ok = bool(repository().ping())
+                    except Exception:
+                        db_ok = False
+                    deep_probe_cache["ts"] = now_mono
+                    deep_probe_cache["ok"] = db_ok
+            checks["database"] = "ok" if db_ok else "error"
         ready = all(value == "ok" for value in checks.values())
         return JSONResponse(
             {"status": "ready" if ready else "not_ready", "checks": checks},
@@ -517,6 +554,7 @@ def create_app(
                         "authenticated": False,
                         "oauthConfigured": auth.is_oauth_configured(),
                         "features": features,
+                        "supportEmail": cfg.support_email,
                         "user": None,
                     }
                 },
@@ -528,6 +566,7 @@ def create_app(
                     "authenticated": True,
                     "oauthConfigured": auth.is_oauth_configured(),
                     "features": features,
+                    "supportEmail": cfg.support_email,
                     "user": {
                         "userId": session["userId"],
                         "workspaceId": session["workspaceId"],
@@ -577,8 +616,14 @@ def create_app(
             return resp
         auth = auth_service()
         txn_cookie = request.cookies.get(OAUTH_TXN_COOKIE_NAME)
+        old_session_cookie = request.cookies.get(SESSION_COOKIE_NAME)
         try:
-            _user, raw_token, return_to = auth.complete_login(state=state, code=code, txn_cookie=txn_cookie)
+            _user, raw_token, return_to = auth.complete_login(
+                state=state,
+                code=code,
+                txn_cookie=txn_cookie,
+                revoke_token=old_session_cookie,
+            )
         except OAuthError as exc:
             resp = error(400, exc.code, exc.message)
             _clear_oauth_txn_cookie(resp, request)
@@ -599,6 +644,7 @@ def create_app(
     @app.post("/api/auth/logout")
     def auth_logout(request: Request):
         raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+        resolve_auth_session(request)
         auth_service().revoke_session(raw_token)
         resp = JSONResponse({"data": {"loggedOut": True}}, headers={"Cache-Control": "no-store"})
         _clear_session_cookie(resp, request)
@@ -1029,7 +1075,7 @@ def create_app(
                 headers={
                     "Cache-Control": "no-store",
                     "X-Content-Type-Options": "nosniff",
-                    "Content-Security-Policy": REPORT_HTML_CSP,
+                    "Content-Security-Policy": REPORT_HTML_HEADER_CSP,
                 },
             )
         if report["htmlState"] == "FAILED":
@@ -1058,26 +1104,30 @@ def create_app(
     ):
         if not email_enabled:
             return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
-        session = resolve_auth_session(request)
+        session = await run_in_threadpool(auth_service().resolve_session, request.cookies.get(SESSION_COOKIE_NAME))
         if session is None:
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入後再寄送報告")
+        request.state.auth_mode = "account"
+        request.state.workspace_id = session["workspaceId"]
         if not idempotency_key or not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         try:
             raw_json = await request.json()
             body = CreateDeliveryRequest.model_validate(raw_json)
-        except (ValueError, UnicodeDecodeError):
-            return error(422, "INVALID_CONFIGURATION", "請檢查輸入設定")
         except PydanticValidationError as exc:
             details = [{"path": ".".join(map(str, item["loc"])), "message": item["msg"]} for item in exc.errors()]
             return error(422, "INVALID_CONFIGURATION", "請檢查輸入設定", details)
+        except (ValueError, UnicodeDecodeError):
+            return error(422, "INVALID_CONFIGURATION", "請檢查輸入設定")
         scope = session["workspaceId"]
         try:
-            receipt = deliveries().create_and_dispatch(
-                scope,
-                report_id,
-                recipient=body.recipient,
-                idempotency_key=idempotency_key,
+            receipt = await run_in_threadpool(
+                lambda: deliveries().create_and_dispatch(
+                    scope,
+                    report_id,
+                    recipient=body.recipient,
+                    idempotency_key=idempotency_key,
+                )
             )
         except Conflict as exc:
             if exc.code == "MAIL_NOT_CONFIGURED":

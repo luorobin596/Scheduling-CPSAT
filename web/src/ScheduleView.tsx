@@ -418,59 +418,60 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
 
   async function openGuestReport(htmlUrl: string, autoPrint: boolean) {
     setReportError("");
+    // Open synchronously on click to preserve Safari/iOS user gesture against popup blockers.
+    const win = window.open("", "_blank");
+    if (!win) {
+      setReportError("瀏覽器封鎖了彈出視窗，請允許本網站開啟新分頁後再試");
+      return;
+    }
     try {
       const response = await fetch(htmlUrl, {headers: requestHeaders()});
-      if (notifyIfUnauthorized(response)) return;
+      if (notifyIfUnauthorized(response)) {
+        win.close();
+        return;
+      }
       if (!response.ok) {
+        win.close();
         setReportError("無法讀取訪客暫存網頁報告，請確認頁面未重新開啟或工作階段尚未逾時");
         return;
       }
       const html = await response.text();
-      // Strip inline <script> and meta-only-invalid frame-ancestors so blob: documents inheriting
-      // main-site CSP (which already enforces frame-ancestors 'none') raise zero CSP errors.
-      const safeHtml = html
-        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-        .replace(/\bframe-ancestors\s+'none';?\s*/gi, "");
-      const blob = new Blob([safeHtml], {type: "text/html;charset=utf-8"});
-      const blobUrl = URL.createObjectURL(blob);
-      const win = window.open(blobUrl, "_blank");
-      if (!win) {
-        URL.revokeObjectURL(blobUrl);
-        setReportError("瀏覽器封鎖了彈出視窗，請允許本網站開啟新分頁後再試");
-        return;
+      const parsed = new DOMParser().parseFromString(html, "text/html");
+      // Remove inline <script> elements because the popup inherits main-site CSP (script-src 'self').
+      for (const scriptEl of Array.from(parsed.querySelectorAll("script"))) {
+        scriptEl.remove();
       }
-      let bound = false;
-      const bindPrint = () => {
-        if (bound) return;
-        try {
-          const btn = win.document?.getElementById("print-report-btn");
-          if (!btn) return;
-          bound = true;
-          btn.addEventListener("click", () => {
-            try {
-              win.print();
-            } catch {
-              // Ignore print cancellation
-            }
-          });
-          if (autoPrint) {
-            try {
-              win.print();
-            } catch {
-              // Ignore print cancellation
-            }
+      // Remove meta CSP so the popup cleanly inherits the main-site CSP without redundant meta warnings.
+      for (const metaEl of Array.from(parsed.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]'))) {
+        metaEl.remove();
+      }
+      win.document.open();
+      win.document.write(`<!DOCTYPE html>${parsed.documentElement.outerHTML}`);
+      win.document.close();
+
+      const btn = win.document.getElementById("print-report-btn");
+      if (btn) {
+        btn.addEventListener("click", () => {
+          try {
+            win.print();
+          } catch {
+            // Ignore print cancellation
           }
-        } catch {
-          // Ignore cross-window errors if popup closed early
-        }
-      };
-      win.addEventListener("DOMContentLoaded", bindPrint, {once: true});
-      win.addEventListener("load", bindPrint, {once: true});
-      if (win.document?.readyState === "complete" || win.document?.readyState === "interactive") {
-        bindPrint();
+        });
       }
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+      if (autoPrint) {
+        try {
+          win.print();
+        } catch {
+          // Ignore print cancellation
+        }
+      }
     } catch {
+      try {
+        win.close();
+      } catch {
+        // Ignore if popup already closed
+      }
       setReportError("讀取訪客網頁報告時連線失敗，請重試");
     }
   }

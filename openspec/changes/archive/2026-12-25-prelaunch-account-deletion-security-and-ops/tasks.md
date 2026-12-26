@@ -27,3 +27,12 @@
 ## Workflow follow-up
 
 - 待全部任務完成、測試通過並經使用者確認後，歸檔 `2026-12-25-prelaunch-account-deletion-security-and-ops` 並同步主規格，開立 PR 合併回 `main`。
+
+## Verification summary (PR #23 P0/P1 review fixes)
+
+- `npm --prefix web run build`：`tsc --noEmit && vite build` 通過（`dist/assets/index-taaLaYsQ.js`）。
+- `openspec validate --all --strict`：`11 passed, 0 failed`。
+- `npm --prefix web audit --package-lock-only --omit=dev --audit-level=high`：`found 0 vulnerabilities`。
+- `uvx --from pip-audit==2.10.1 pip-audit -r requirements-prod.txt --no-deps --disable-pip`：`No known vulnerabilities found`。
+- `uv run --locked pytest -m "not staffing_certified and not staffing_fuzz" -q`：首輪 `263 passed, 5 failed`（修補 canonical Base64URL、middleware 500 安全標頭、FK `IntegrityError` 區分、worker 函式 pickle 範圍與跨分頁保護路由測試）。
+- 受影響模組回歸 `uv run --locked pytest tests/test_ops_security.py tests/test_auth.py tests/test_render_version_reports.py tests/test_deliver_selected_report.py tests/test_configuration.py tests/browser/test_browser_auth_and_split_storage.py tests/browser/test_version_reports.py -q`：`47 passed`（含 5 項修復全數通過）。

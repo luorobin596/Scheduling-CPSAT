@@ -14,19 +14,24 @@ export type AuthContextValue = {
   status: AuthStatus;
   oauthConfigured: boolean;
   emailDeliveryEnabled: boolean;
+  supportEmail: string;
   user: AuthUser | null;
   guestSessionId: string;
   authEpoch: number;
   accountDeletedBanner: boolean;
   dismissAccountDeletedBanner: () => void;
   loginWithGoogle: (returnTo?: string) => void;
-  logout: () => Promise<void>;
+  logout: () => Promise<{ok: boolean; message?: string}>;
   deleteAccount: () => Promise<{ok: boolean; message?: string}>;
   rotateGuestSessionId: () => string;
   handleUnauthorized: () => void;
   refreshAuth: () => Promise<void>;
   requestHeaders: (extra?: Record<string, string>) => Record<string, string>;
 };
+
+const DEFAULT_SUPPORT_EMAIL =
+  (import.meta as ImportMeta & {env?: Record<string, string | undefined>}).env?.VITE_SUPPORT_EMAIL?.trim() ||
+  "support@clinic-scheduling.example";
 
 const GUEST_SESSION_KEY = "clinic_guest_session_id_v1";
 export const GUEST_DRAFT_KEY = "clinic_guest_draft_v1";
@@ -107,6 +112,7 @@ type AuthMeResponse = {
     features?: {
       emailDeliveryEnabled?: boolean;
     };
+    supportEmail?: string;
     user: AuthUser | null;
   };
 };
@@ -122,6 +128,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [emailDeliveryEnabled, setEmailDeliveryEnabled] = useState(false);
+  const [supportEmail, setSupportEmail] = useState(DEFAULT_SUPPORT_EMAIL);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [guestSessionId, setGuestSessionId] = useState<string>(() => getOrCreateGuestSessionId());
   const [authEpoch, setAuthEpoch] = useState(0);
@@ -167,6 +174,9 @@ export function AuthProvider({children}: {children: ReactNode}) {
       if (response.ok && body?.data) {
         setOauthConfigured(Boolean(body.data.oauthConfigured));
         setEmailDeliveryEnabled(Boolean(body.data.features?.emailDeliveryEnabled));
+        if (typeof body.data.supportEmail === "string" && body.data.supportEmail.trim()) {
+          setSupportEmail(body.data.supportEmail.trim());
+        }
         if (body.data.authenticated && body.data.user) {
           setUser(body.data.user);
           setStatus("authenticated");
@@ -238,13 +248,17 @@ export function AuthProvider({children}: {children: ReactNode}) {
     window.location.assign(target);
   }, []);
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (): Promise<{ok: boolean; message?: string}> => {
     try {
-      await fetch("/api/auth/logout", {method: "POST"});
+      const response = await fetch("/api/auth/logout", {method: "POST"});
+      if (response.ok || response.status === 401) {
+        resetToGuest({broadcast: "logout"});
+        return {ok: true};
+      }
+      return {ok: false, message: "登出失敗，請稍後再試"};
     } catch {
-      // Best effort even if network hiccups
+      return {ok: false, message: "網路連線失敗，未能完成登出，請稍後再試"};
     }
-    resetToGuest({broadcast: "logout"});
   }, [resetToGuest]);
 
   const deleteAccount = useCallback(async (): Promise<{ok: boolean; message?: string}> => {
@@ -252,8 +266,8 @@ export function AuthProvider({children}: {children: ReactNode}) {
       const response = await fetch("/api/auth/account", {method: "DELETE"});
       const body = (await response.json().catch(() => null)) as DeleteAccountResponse | null;
       if (response.status === 401) {
-        resetToGuest({showDeletedBanner: true, broadcast: "deleted"});
-        return {ok: true};
+        resetToGuest({showDeletedBanner: false, broadcast: "logout"});
+        return {ok: false, message: "登入階段已過期，系統未能完成刪除，請重新登入後再執行刪除"};
       }
       if (!response.ok || !body?.data?.deleted) {
         return {ok: false, message: body?.error?.message ?? "刪除帳號失敗，請稍後再試"};
@@ -284,6 +298,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
       status,
       oauthConfigured,
       emailDeliveryEnabled,
+      supportEmail,
       user,
       guestSessionId,
       authEpoch,
@@ -301,6 +316,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
       status,
       oauthConfigured,
       emailDeliveryEnabled,
+      supportEmail,
       user,
       guestSessionId,
       authEpoch,

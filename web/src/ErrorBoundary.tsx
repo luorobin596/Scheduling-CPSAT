@@ -1,7 +1,8 @@
 import {Component, type ErrorInfo, type ReactNode} from "react";
 
 type Props = {
-  onReturnToSettings: () => void;
+  onReturnToSettings?: () => void;
+  resetKey?: string | number;
   children: ReactNode;
 };
 
@@ -16,13 +17,25 @@ export class ErrorBoundary extends Component<Props, State> {
     return {hasError: true};
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo) {
-    // Error details intentionally withheld from UI to avoid exposing sensitive draft state.
+  componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && this.props.resetKey !== prevProps.resetKey) {
+      this.setState({hasError: false});
+    }
+  }
+
+  componentDidCatch(error: Error, _info: ErrorInfo) {
+    // Log only de-identified error name so draft/staff details are never exposed.
+    console.error("UI render error:", error?.name || "Error");
   }
 
   private handleReturn = () => {
     this.setState({hasError: false});
-    this.props.onReturnToSettings();
+    if (this.props.onReturnToSettings) {
+      this.props.onReturnToSettings();
+    } else {
+      history.pushState(null, "", "/settings");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }
   };
 
   render() {

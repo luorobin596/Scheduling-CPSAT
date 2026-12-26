@@ -76,15 +76,16 @@ class DeliveryService:
             executor.shutdown(wait=True, cancel_futures=False)
 
     def cancel_workspace_deliveries(self, scope: str) -> int:
-        """Cancel queued futures for a deleted workspace and mark them skipped before SMTP I/O."""
+        """Cancel queued futures for a deleted workspace and mark in-flight ones skipped before SMTP I/O."""
         cancelled = 0
         with self._lock:
             scope_futures = self._futures_by_scope.pop(scope, {})
             for delivery_id, fut in scope_futures.items():
-                self._cancelled_delivery_ids[delivery_id] = None
-                self._cancelled_delivery_ids.move_to_end(delivery_id)
                 if fut.cancel():
                     self._scheduled_ids.discard(delivery_id)
+                else:
+                    self._cancelled_delivery_ids[delivery_id] = None
+                    self._cancelled_delivery_ids.move_to_end(delivery_id)
                 cancelled += 1
             while len(self._cancelled_delivery_ids) > _MAX_CANCELLED_DELIVERY_IDS:
                 self._cancelled_delivery_ids.popitem(last=False)
@@ -233,7 +234,13 @@ class DeliveryService:
                 )
                 return
 
-            # 3. Execute SMTP send outside any SQLite transaction.
+            # 3. Second cancellation check immediately before external SMTP I/O.
+            with self._lock:
+                if delivery_id in self._cancelled_delivery_ids:
+                    self._cancelled_delivery_ids.pop(delivery_id, None)
+                    return
+
+            # Execute SMTP send outside any SQLite transaction.
             try:
                 self._mail_sender.send(msg)
             except MailNotConfiguredError as exc:
@@ -283,6 +290,7 @@ class DeliveryService:
         finally:
             with self._lock:
                 self._scheduled_ids.discard(delivery_id)
+                self._cancelled_delivery_ids.pop(delivery_id, None)
                 scope_map = self._futures_by_scope.get(scope)
                 if scope_map is not None:
                     scope_map.pop(delivery_id, None)

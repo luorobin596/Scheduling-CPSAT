@@ -1,9 +1,9 @@
-import {useEffect, useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
 import {AccountMenu} from "./AccountMenu";
 import {AuthProvider, useAuth} from "./auth";
 import {ErrorBoundary} from "./ErrorBoundary";
-import {PrivacyPage, SUPPORT_EMAIL, TermsPage} from "./LegalPages";
+import {PrivacyPage, TermsPage} from "./LegalPages";
 import {RunStatus} from "./RunStatus";
 import {ScheduleView} from "./ScheduleView";
 import {Settings} from "./Settings";
@@ -30,6 +30,7 @@ function AppShell() {
   const {
     status,
     oauthConfigured,
+    supportEmail,
     user,
     authEpoch,
     accountDeletedBanner,
@@ -38,6 +39,8 @@ function AppShell() {
     logout,
   } = useAuth();
   const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
+  const prevStatusRef = useRef(status);
 
   useEffect(() => {
     const onPopState = () => setLoc(readLocation());
@@ -52,12 +55,29 @@ function AppShell() {
     window.scrollTo(0, 0);
   }
 
+  // When transitioning from authenticated -> guest (logout, 401, or cross-tab account deletion),
+  // redirect tabs viewing protected /runs/* or /schedules/* views back to /settings.
+  useEffect(() => {
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = status;
+    if (prevStatus === "authenticated" && status === "guest") {
+      if (matchParam(loc.pathname, "runs") !== null || matchParam(loc.pathname, "schedules") !== null) {
+        navigate("/settings");
+      }
+    }
+  }, [status, loc.pathname]);
+
   async function handleLogout() {
     if (loggingOut) return;
     setLoggingOut(true);
+    setLogoutError("");
     try {
-      await logout();
-      navigate("/settings");
+      const result = await logout();
+      if (result.ok) {
+        navigate("/settings");
+      } else {
+        setLogoutError(result.message ?? "登出失敗，請稍後再試");
+      }
     } finally {
       setLoggingOut(false);
     }
@@ -139,7 +159,12 @@ function AppShell() {
             </button>
           </div>
         )}
-        <ErrorBoundary onReturnToSettings={() => navigate("/settings")}>
+        {logoutError && (
+          <div role="alert" className="error-summary">
+            {logoutError}
+          </div>
+        )}
+        <ErrorBoundary resetKey={`${pathname}${search}-${authEpoch}`} onReturnToSettings={() => navigate("/settings")}>
           {runId ? (
             <RunStatus key={`${authEpoch}-${runId}`} runId={runId} onNavigate={navigate} />
           ) : isSchedules ? (
@@ -147,9 +172,9 @@ function AppShell() {
           ) : isStaffingGuide ? (
             <StaffingGuide />
           ) : isPrivacy ? (
-            <PrivacyPage />
+            <PrivacyPage supportEmail={supportEmail} />
           ) : isTerms ? (
-            <TermsPage />
+            <TermsPage supportEmail={supportEmail} />
           ) : (
             <Settings key={authEpoch} onNavigate={navigate} />
           )}
@@ -174,7 +199,7 @@ function AppShell() {
         >
           服務條款
         </a>
-        <a href={`mailto:${SUPPORT_EMAIL}`}>問題回報與聯絡</a>
+        <a href={`mailto:${supportEmail}`}>問題回報與聯絡</a>
       </footer>
     </div>
   );
@@ -182,9 +207,11 @@ function AppShell() {
 
 function App() {
   return (
-    <AuthProvider>
-      <AppShell />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <AppShell />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 
