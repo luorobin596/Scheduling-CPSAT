@@ -736,3 +736,93 @@ def test_delivery_cross_report_conflict_multi_workspace_keys_recipient_hardening
     with pytest.raises(NotFound, match="DELIVERY_NOT_FOUND"):
         repo.transition_delivery_state(scope_b, da["deliveryId"], expected_states=("FAILED",), new_state="SENDING")
 
+
+def test_migrate_existing_v4_database_to_v5_drops_duplicate_index_and_orders_by_seq(tmp_path):
+    """Real v4 -> v5 upgrade drops duplicate deliveries_history index, backfills seq, and preserves strict order."""
+    path = tmp_path / "legacy_v4.sqlite3"
+    sched_dir = Path(__file__).resolve().parents[1] / "src" / "scheduling"
+    scope = "d82717a7-af7c-456d-92d3-105747a54145"
+    same_ts = "2026-12-25T10:00:00+00:00"
+
+    raw_cfg = _make_backfill_month_config()
+    for idx, person in enumerate(raw_cfg["staff"], start=1):
+        person["employeeNumber"] = idx
+    cfg_snapshot = {"configuration": raw_cfg, "effectivePolicy": effective_policy(raw_cfg)}
+    cfg_id = str(uuid4())
+    run_id = str(uuid4())
+    result_id = str(uuid4())
+    report_id = str(uuid4())
+    d_ids = [str(uuid4()) for _ in range(3)]
+
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        for sql_name in ("schema.sql", "schema_v2.sql", "schema_v3.sql", "schema_v4.sql"):
+            db.executescript((sched_dir / sql_name).read_text(encoding="utf-8"))
+        db.execute("INSERT INTO workspaces VALUES (?,?,?)", (scope, "LOCAL", same_ts))
+        for person in raw_cfg["staff"]:
+            db.execute("INSERT INTO staff_registry VALUES (?,?,?,?)", (person["staffId"], scope, person["employeeNumber"], same_ts))
+        db.execute(
+            "INSERT INTO configuration_versions VALUES (?,?,?,?,?,?,?,?)",
+            (cfg_id, scope, "2026-11", 1, POLICY_VERSION, encoded(cfg_snapshot), digest(cfg_snapshot), same_ts),
+        )
+        db.execute("INSERT INTO configuration_heads VALUES (?,?,?)", (scope, "2026-11", cfg_id))
+        db.execute(
+            "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id, scope, cfg_id, "2026-11", "COMFORT",
+                encoded({"configuration": raw_cfg}), "ih", 7, 5000,
+                "COMPLETED", "SOLVED", encoded({"phase": "COMPLETED"}),
+                same_ts, same_ts, same_ts, None,
+            ),
+        )
+        db.execute(
+            "INSERT INTO run_results VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (result_id, scope, run_id, encoded({"ok": 1}), encoded({"ok": 2}), encoded({"ok": True}), "nh", "fh", same_ts, same_ts),
+        )
+        db.execute(
+            """INSERT INTO reports (
+                id, workspace_id, result_id, template_version,
+                data_state, html_state, pdf_state, error_json,
+                created_at, data_json, html, pdf_bytes
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                report_id, scope, result_id, "report-1",
+                "READY", "READY", "PENDING", None,
+                same_ts, encoded({"ok": True}), "<html/>", None,
+            ),
+        )
+        for idx, did in enumerate(d_ids):
+            db.execute(
+                "INSERT INTO deliveries (id, workspace_id, report_id, recipient, state, error_json, created_at, sent_at) VALUES (?,?,?,?,?,?,?,?)",
+                (did, scope, report_id, f"u{idx}@clinic.tw", "QUEUED", None, same_ts, None),
+            )
+        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [(1,), (2,), (3,), (4,)]
+        idx_before = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "deliveries_history" in idx_before
+
+    # Open with Repository -> applies schema_v5.sql
+    repo = Repository(path)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [
+            (v,) for v, _ in MIGRATIONS
+        ]
+        idx_after = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "deliveries_history" not in idx_after
+        assert "deliveries_history_seq" in idx_after
+        seqs = [
+            row[0]
+            for row in db.execute(
+                "SELECT seq FROM deliveries WHERE workspace_id=? AND report_id=? ORDER BY seq",
+                (scope, report_id),
+            )
+        ]
+        assert seqs == [1, 2, 3]
+
+    # Insert a new delivery and confirm strict seq ordering even with identical created_at
+    d4 = repo.create_delivery(scope, report_id=report_id, recipient="u3@clinic.tw", key="d4-key")
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE deliveries SET created_at=? WHERE id=?", (same_ts, d4["deliveryId"]))
+    listed = repo.list_deliveries(scope, report_id)
+    assert [item["deliveryId"] for item in listed] == [*d_ids, d4["deliveryId"]]
+
+
