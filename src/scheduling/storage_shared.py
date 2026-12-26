@@ -102,7 +102,14 @@ def format_iso_utc(value: Any) -> str | None:
     if isinstance(value, datetime):
         dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
         return dt.astimezone(UTC).isoformat()
-    return str(value)
+    text = str(value)
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return text
+    dt = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat()
 
 
 def normal_core(payload: Mapping[str, Any]) -> dict[str, Any]:

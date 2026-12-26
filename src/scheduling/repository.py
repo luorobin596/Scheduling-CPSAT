@@ -133,17 +133,7 @@ class Repository(ReportDeliveryMixin):
                 WHERE workspace_id=? AND id=?""",
                 (scope, _canon_uuid(configuration_id)),
             ).fetchone()
-        if row:
-            return {
-                "configurationId": row["id"],
-                "month": row["month"],
-                "schemaVersion": row["schema_version"],
-                "policyVersion": row["policy_version"],
-                "contentHash": row["content_hash"],
-                "createdAt": row["created_at"],
-                **json.loads(row["content_json"]),
-            }
-        return None
+        return format_configuration_version_row(row) if row else None
 
     def save(self, scope, model: Configuration, base, key):
         config = model.model_dump(mode="json", by_alias=True)
@@ -228,18 +218,7 @@ class Repository(ReportDeliveryMixin):
                 FROM clinic_settings WHERE workspace_id=?""",
                 (scope,),
             ).fetchone()
-        if row is None:
-            return None
-        payload = json.loads(row["content_json"])
-        return {
-            "exists": True,
-            "schemaVersion": row["schema_version"],
-            "policyVersion": row["policy_version"],
-            "clinicSettings": payload["clinicSettings"],
-            "effectivePolicy": payload["effectivePolicy"],
-            "contentHash": row["content_hash"],
-            "updatedAt": row["updated_at"],
-        }
+        return format_clinic_settings_row(row) if row is not None else None
 
     def upsert_clinic_settings(self, scope: str, model: ClinicSettingsPayload) -> dict[str, Any]:
         clinic_data = model.model_dump(mode="json", by_alias=True)
@@ -283,24 +262,7 @@ class Repository(ReportDeliveryMixin):
                 FROM monthly_leaves WHERE workspace_id=? AND month=?""",
                 (scope, month),
             ).fetchone()
-        if row is None:
-            return {
-                "exists": False,
-                "month": month,
-                "closedDates": [],
-                "requests": [],
-                "contentHash": None,
-                "updatedAt": None,
-            }
-        content = json.loads(row["content_json"])
-        return {
-            "exists": True,
-            "month": month,
-            "closedDates": list(content.get("closedDates", ())),
-            "requests": list(content.get("requests", ())),
-            "contentHash": row["content_hash"],
-            "updatedAt": row["updated_at"],
-        }
+        return format_monthly_leave_row(month, row)
 
     def upsert_monthly_leave(self, scope: str, model: MonthlyLeavePayload) -> dict[str, Any]:
         leave_data = model.model_dump(mode="json", by_alias=True)

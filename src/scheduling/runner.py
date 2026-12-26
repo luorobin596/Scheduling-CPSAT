@@ -16,6 +16,7 @@ import logging
 import multiprocessing
 import pickle
 from queue import Empty
+import sqlite3
 import threading
 from time import monotonic
 from typing import Any
@@ -32,6 +33,19 @@ logger = logging.getLogger(__name__)
 
 _BENIGN_STATE_CONFLICTS = frozenset({"RUN_STATE_CONFLICT", "RESULT_ALREADY_FINALIZED"})
 _MAX_CANCELLED_RUN_IDS = 1024
+_CLAIM_FAILURE_BACKOFFS = (1.0, 2.0, 5.0, 15.0, 30.0)
+_PUBLISH_TRANSIENT_BACKOFFS = (0.5, 1.5)
+
+
+def _is_transient_db_error(exc: BaseException) -> bool:
+    """Return True for transient SQLite busy/locked or PostgreSQL transient/pool errors."""
+    if isinstance(exc, sqlite3.OperationalError):
+        return (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    try:
+        from .pg_repository import is_transient_pg_api_error
+    except ImportError:  # pragma: no cover - psycopg is installed in standard environments
+        return False
+    return is_transient_pg_api_error(exc)
 
 
 def _default_worker_entry(payload: Mapping[str, Any], event_queue: Any) -> None:
@@ -65,6 +79,7 @@ class RunExecutor:
         ephemeral_store: Any = None,
         worker_target: Callable[[Mapping[str, Any], Any], None] | None = None,
         poll_interval: float = 0.05,
+        claim_failure_backoffs: tuple[float, ...] = _CLAIM_FAILURE_BACKOFFS,
         on_run_published: Callable[[str, str], None] | None = None,
         on_ephemeral_run_published: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -72,6 +87,7 @@ class RunExecutor:
         self.ephemeral_store = ephemeral_store
         self.worker_target = worker_target or _default_worker_entry
         self.poll_interval = poll_interval
+        self._claim_failure_backoffs = claim_failure_backoffs or _CLAIM_FAILURE_BACKOFFS
         self.on_run_published = on_run_published
         self.on_ephemeral_run_published = on_ephemeral_run_published
         self._stop_event = threading.Event()
@@ -109,6 +125,10 @@ class RunExecutor:
             and self._thread.is_alive()
         )
 
+    def is_draining(self) -> bool:
+        """Return True once graceful shutdown/draining has started."""
+        return self._draining.is_set() or self._stop_event.is_set()
+
     def notify(self) -> None:
         """Wake dispatcher immediately when a new run is enqueued."""
         self._wake_event.set()
@@ -132,7 +152,7 @@ class RunExecutor:
                     except Exception:
                         logger.debug("Failed signalling worker termination", exc_info=True)
 
-    def stop(self, *, drain_timeout: float = 65.0, timeout: float | None = None) -> None:
+    def stop(self, *, drain_timeout: float = 60.0, timeout: float | None = None) -> None:
         """Gracefully drain any in-flight solve up to drain_timeout before force-terminating."""
         if not self._started:
             return
@@ -143,7 +163,7 @@ class RunExecutor:
         if self._thread is not None and effective_drain > 0.0:
             self._thread.join(timeout=effective_drain)
 
-        # Phase 2: If an active worker exceeded drain_timeout, force-stop and terminate cleanly.
+        # Phase 2: If an active worker exceeded drain_timeout, force-stop and terminate cleanly (<= 4.5s).
         if self._thread is not None and self._thread.is_alive():
             with self._active_lock:
                 self._stop_event.set()
@@ -154,7 +174,7 @@ class RunExecutor:
                     proc.terminate()
                 except Exception:
                     pass
-            self._thread.join(timeout=5.0)
+            self._thread.join(timeout=3.0)
             with self._active_lock:
                 proc = self._active_process
             if proc is not None and proc.is_alive():
@@ -176,6 +196,7 @@ class RunExecutor:
         return None
 
     def _dispatch_loop(self) -> None:
+        consecutive_claim_failures = 0
         while not self._stop_event.is_set() and not self._draining.is_set():
             claimed_store: Any = None
             claimed_scope: str | None = None
@@ -184,6 +205,7 @@ class RunExecutor:
                 # Clear before claiming so any concurrent notify() after claim starts is never lost.
                 self._wake_event.clear()
                 claimed = self._claim_next()
+                consecutive_claim_failures = 0
                 if claimed is None:
                     if self._stop_event.is_set() or self._draining.is_set():
                         break
@@ -194,7 +216,15 @@ class RunExecutor:
                 claimed_run_id = str(run["runId"])
                 self._execute_claimed_run(claimed_store, publish_hook, claimed_scope, run)
             except Exception as exc:
-                logger.exception("Unhandled error in run executor dispatch loop")
+                delay = self._claim_failure_backoffs[
+                    min(consecutive_claim_failures, len(self._claim_failure_backoffs) - 1)
+                ]
+                consecutive_claim_failures += 1
+                logger.exception(
+                    "Unhandled error in run executor dispatch loop (failure #%d, backing off %.1fs)",
+                    consecutive_claim_failures,
+                    delay,
+                )
                 if (
                     claimed_store is not None
                     and claimed_scope is not None
@@ -217,7 +247,9 @@ class RunExecutor:
                         )
                     except Exception:
                         logger.debug("Best-effort transition to FAILED after dispatcher error failed", exc_info=True)
-                self._stop_event.wait(timeout=self.poll_interval)
+                if self._stop_event.is_set() or self._draining.is_set():
+                    break
+                self._wake_event.wait(timeout=delay)
 
     def _execute_claimed_run(
         self,
@@ -255,6 +287,15 @@ class RunExecutor:
                 except (NotFound, Conflict):
                     terminal_recorded = True
                     return True
+                except Exception as exc:
+                    if _is_transient_db_error(exc):
+                        logger.warning(
+                            "Transient DB error updating progress for run %s (%s); continuing solve",
+                            run_id,
+                            type(exc).__name__,
+                        )
+                        return False
+                    raise
                 if not updated:
                     terminal_recorded = True
                     return True
@@ -293,6 +334,15 @@ class RunExecutor:
                     self._record_validation_failure(store, scope, run_id, started, exc)
                     terminal_recorded = True
                     return True
+                except Exception as exc:
+                    if _is_transient_db_error(exc):
+                        logger.warning(
+                            "Transient DB error saving normal checkpoint for run %s (%s); continuing solve",
+                            run_id,
+                            type(exc).__name__,
+                        )
+                        return False
+                    raise
 
             if etype == "final_result":
                 try:
@@ -302,9 +352,19 @@ class RunExecutor:
                     verifying_progress["phase"] = "VERIFYING"
                     verifying_progress["objectiveStage"] = "VERIFYING"
                     verifying_progress.setdefault("elapsedMs", int((monotonic() - started) * 1000))
-                    if not store.update_run_progress(scope, run_id, progress=verifying_progress):
-                        terminal_recorded = True
-                        return True
+                    try:
+                        if not store.update_run_progress(scope, run_id, progress=verifying_progress):
+                            terminal_recorded = True
+                            return True
+                    except Exception as exc:
+                        if _is_transient_db_error(exc):
+                            logger.warning(
+                                "Transient DB error marking VERIFYING for run %s (%s); proceeding to publish",
+                                run_id,
+                                type(exc).__name__,
+                            )
+                        else:
+                            raise
 
                     normal_payload = event["normalPayload"]
                     final_payload = event["finalPayload"]
@@ -321,16 +381,52 @@ class RunExecutor:
                     done_progress["elapsedMs"] = int((monotonic() - started) * 1000)
                     if solver_info is not None:
                         done_progress["solverInfo"] = solver_info
-                    store.publish_final_result(
-                        scope,
-                        run_id,
-                        month_input,
-                        normal_snapshot,
-                        final_snapshot,
-                        solver_info=solver_info,
-                        progress=done_progress,
-                    )
-                    if publish_hook is not None:
+
+                    published = False
+                    for attempt in range(len(_PUBLISH_TRANSIENT_BACKOFFS) + 1):
+                        try:
+                            store.publish_final_result(
+                                scope,
+                                run_id,
+                                month_input,
+                                normal_snapshot,
+                                final_snapshot,
+                                solver_info=solver_info,
+                                progress=done_progress,
+                            )
+                            published = True
+                            break
+                        except Conflict as exc:
+                            if attempt > 0 and exc.code in _BENIGN_STATE_CONFLICTS:
+                                # Previous transient publish error may have committed before the response dropped.
+                                existing = None
+                                try:
+                                    existing = store.get_run(scope, run_id)
+                                except Exception:
+                                    existing = None
+                                published = bool(existing and existing.get("hasFinalSolution"))
+                                if not published:
+                                    raise
+                                break
+                            raise
+                        except Exception as exc:
+                            if (
+                                _is_transient_db_error(exc)
+                                and attempt < len(_PUBLISH_TRANSIENT_BACKOFFS)
+                                and not self._stop_event.is_set()
+                            ):
+                                logger.warning(
+                                    "Transient DB error publishing final result for run %s (%s); retrying (%d/%d)",
+                                    run_id,
+                                    type(exc).__name__,
+                                    attempt + 1,
+                                    len(_PUBLISH_TRANSIENT_BACKOFFS),
+                                )
+                                self._stop_event.wait(timeout=_PUBLISH_TRANSIENT_BACKOFFS[attempt])
+                                continue
+                            raise
+
+                    if published and publish_hook is not None:
                         try:
                             publish_hook(scope, run_id)
                         except Exception:
@@ -366,23 +462,43 @@ class RunExecutor:
                 if event.get("diagnostics") is not None:
                     progress_update["diagnostics"] = list(event["diagnostics"])
                 err_obj = event.get("error")
-                try:
-                    store.transition_run_state(
-                        scope,
-                        run_id,
-                        expected_states=("RUNNING",),
-                        new_state=job_state,
-                        outcome=outcome,
-                        progress=progress_update,
-                        error=err_obj,
-                    )
-                except Conflict as exc:
-                    if exc.code not in _BENIGN_STATE_CONFLICTS:
+                for attempt in range(len(_PUBLISH_TRANSIENT_BACKOFFS) + 1):
+                    try:
+                        store.transition_run_state(
+                            scope,
+                            run_id,
+                            expected_states=("RUNNING",),
+                            new_state=job_state,
+                            outcome=outcome,
+                            progress=progress_update,
+                            error=err_obj,
+                        )
+                        break
+                    except Conflict as exc:
+                        if exc.code not in _BENIGN_STATE_CONFLICTS:
+                            self._record_validation_failure(store, scope, run_id, started, exc)
+                        break
+                    except NotFound:
+                        break
+                    except (ValueError, TypeError) as exc:
                         self._record_validation_failure(store, scope, run_id, started, exc)
-                except NotFound:
-                    pass
-                except (ValueError, TypeError) as exc:
-                    self._record_validation_failure(store, scope, run_id, started, exc)
+                        break
+                    except Exception as exc:
+                        if (
+                            _is_transient_db_error(exc)
+                            and attempt < len(_PUBLISH_TRANSIENT_BACKOFFS)
+                            and not self._stop_event.is_set()
+                        ):
+                            logger.warning(
+                                "Transient DB error recording terminal outcome for run %s (%s); retrying (%d/%d)",
+                                run_id,
+                                type(exc).__name__,
+                                attempt + 1,
+                                len(_PUBLISH_TRANSIENT_BACKOFFS),
+                            )
+                            self._stop_event.wait(timeout=_PUBLISH_TRANSIENT_BACKOFFS[attempt])
+                            continue
+                        raise
                 terminal_recorded = True
                 return True
 
@@ -469,6 +585,11 @@ class RunExecutor:
                 except (Conflict, NotFound):
                     pass
         finally:
+            try:
+                if proc.is_alive():
+                    _terminate_process(proc, term_timeout=0.5, kill_timeout=0.5)
+            except Exception:
+                logger.debug("Failed cleaning up worker process in finally", exc_info=True)
             with self._active_lock:
                 self._active_process = None
                 self._active_run_id = None

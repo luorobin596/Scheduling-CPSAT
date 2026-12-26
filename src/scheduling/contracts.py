@@ -12,8 +12,28 @@ from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticCustomError
 
 
+def _reject_nul_chars(value) -> None:
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise ValueError("字串不可包含 NUL (\\x00) 字元")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and "\x00" in k:
+                raise ValueError("欄位名稱不可包含 NUL (\\x00) 字元")
+            _reject_nul_chars(v)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_nul_chars(item)
+
+
 class Payload(BaseModel):
     model_config = ConfigDict(extra="forbid", alias_generator=to_camel)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_nul_chars(cls, data):
+        _reject_nul_chars(data)
+        return data
 
 
 def domain_error(path: str, message: str, *, staff_id=None, day=None, shift_id=None, rule_id="API-REQ-007"):

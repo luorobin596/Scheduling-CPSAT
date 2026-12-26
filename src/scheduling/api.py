@@ -40,10 +40,15 @@ from .runner import RunExecutor
 
 try:
     import psycopg
-    from psycopg_pool import PoolTimeout as PsycopgPoolTimeout
+    from psycopg_pool import PoolClosed as PsycopgPoolClosed, PoolTimeout as PsycopgPoolTimeout
+    from .pg_repository import is_transient_pg_api_error
 except ImportError:  # pragma: no cover - psycopg is installed in all standard environments
     psycopg = None  # type: ignore[assignment]
     PsycopgPoolTimeout = None  # type: ignore[assignment,misc]
+    PsycopgPoolClosed = None  # type: ignore[assignment,misc]
+
+    def is_transient_pg_api_error(_exc: BaseException) -> bool:  # type: ignore[misc]
+        return False
 
 logger = logging.getLogger(__name__)
 
@@ -134,10 +139,11 @@ def draft(month):
 
 
 def error(status, code, message, details=(), *, headers: dict[str, str] | None = None):
+    merged_headers = {"Cache-Control": "no-store", **(headers or {})}
     return JSONResponse(
         {"error": {"code": code, "message": message, "details": list(details)}},
         status_code=status,
-        headers=headers,
+        headers=merged_headers,
     )
 
 
@@ -506,22 +512,45 @@ def create_app(
             return error(503, "DATABASE_BUSY", "資料庫忙碌，請重試", headers={"Retry-After": "2"})
         return error(500, "INTERNAL_ERROR", "資料庫操作失敗")
 
-    if psycopg is not None:
-        @app.exception_handler(psycopg.OperationalError)
-        @app.exception_handler(psycopg.InterfaceError)
-        async def postgres_transient_error(request, exc):
-            logger.warning("PostgreSQL transient error (%s) on %s", type(exc).__name__, request.url.path)
-            return error(503, "DATABASE_BUSY", "資料庫忙碌或連線逾時，請稍後重試", headers={"Retry-After": "2"})
+    def _route_label(request: Request) -> str:
+        route_obj = request.scope.get("route")
+        route_path = getattr(route_obj, "path", None)
+        return route_path if isinstance(route_path, str) and route_path else "<unmatched>"
 
-    if PsycopgPoolTimeout is not None:
-        @app.exception_handler(PsycopgPoolTimeout)
-        async def postgres_pool_timeout(request, exc):
-            logger.warning("PostgreSQL pool timeout on %s", request.url.path)
-            return error(503, "DATABASE_BUSY", "資料庫忙碌或連線逾時，請稍後重試", headers={"Retry-After": "2"})
+    if psycopg is not None:
+        @app.exception_handler(psycopg.Error)
+        async def postgres_error_handler(request: Request, exc):
+            sqlstate = getattr(exc, "sqlstate", None)
+            if is_transient_pg_api_error(exc):
+                logger.warning(
+                    "PostgreSQL transient error (%s, sqlstate=%s) on %s",
+                    type(exc).__name__,
+                    sqlstate,
+                    _route_label(request),
+                )
+                return error(503, "DATABASE_BUSY", "資料庫忙碌或連線逾時，請稍後重試", headers={"Retry-After": "2"})
+            logger.error(
+                "PostgreSQL error (%s, sqlstate=%s) on %s",
+                type(exc).__name__,
+                sqlstate,
+                _route_label(request),
+            )
+            return error(500, "INTERNAL_ERROR", "資料庫操作失敗")
+
+    for _pool_exc_cls in (PsycopgPoolTimeout, PsycopgPoolClosed):
+        if _pool_exc_cls is not None:
+            @app.exception_handler(_pool_exc_cls)
+            async def postgres_pool_error(request: Request, exc):
+                logger.warning(
+                    "PostgreSQL pool error (%s) on %s",
+                    type(exc).__name__,
+                    _route_label(request),
+                )
+                return error(503, "DATABASE_BUSY", "資料庫忙碌或連線逾時，請稍後重試", headers={"Retry-After": "2"})
 
     @app.exception_handler(Exception)
     async def unhandled_exception(request, exc):
-        logger.exception("Unhandled exception on %s %s", request.method, request.url.path)
+        logger.exception("Unhandled exception on %s %s", request.method, _route_label(request))
         return error(500, "INTERNAL_ERROR", "伺服器發生非預期錯誤")
 
     # ------------------------------------------------------------------
@@ -534,7 +563,11 @@ def create_app(
     def _check_readyz_deep_token(request: Request) -> bool:
         expected = cfg.readyz_deep_token
         if not expected:
-            return True
+            is_https_context = bool(
+                (cfg.public_origin and cfg.public_origin.startswith("https://"))
+                or request.url.scheme == "https"
+            )
+            return not is_https_context
         auth_header = request.headers.get("authorization") or ""
         if auth_header.lower().startswith("bearer "):
             provided = auth_header[7:].strip()
@@ -554,15 +587,19 @@ def create_app(
             if not _check_readyz_deep_token(request):
                 return error(403, "READYZ_FORBIDDEN", "未授權的深度就緒探針請求")
             now_mono = monotonic()
+            cached_ok: bool | None = None
             with deep_probe_lock:
                 if deep_probe_cache["ts"] > 0.0 and (now_mono - deep_probe_cache["ts"]) < 5.0:
-                    db_ok = bool(deep_probe_cache["ok"])
-                else:
-                    try:
-                        db_ok = bool(repository().ping())
-                    except Exception:
-                        db_ok = False
-                    deep_probe_cache["ts"] = now_mono
+                    cached_ok = bool(deep_probe_cache["ok"])
+            if cached_ok is not None:
+                db_ok = cached_ok
+            else:
+                try:
+                    db_ok = bool(repository().ping())
+                except Exception:
+                    db_ok = False
+                with deep_probe_lock:
+                    deep_probe_cache["ts"] = monotonic()
                     deep_probe_cache["ok"] = db_ok
             checks["database"] = "ok" if db_ok else "error"
         ready = all(value == "ok" for value in checks.values())
@@ -815,6 +852,13 @@ def create_app(
         idempotency_key: Annotated[str, Header(min_length=1)],
         x_guest_session_id: Annotated[str | None, Header(alias=GUEST_SESSION_HEADER)] = None,
     ):
+        if executor_ref is not None and executor_ref.is_draining():
+            return error(
+                503,
+                "SERVICE_DRAINING",
+                "系統正在更新重啟中，暫停受理新排班，請稍候重試",
+                headers={"Retry-After": "5"},
+            )
         if not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         guest_sid = _parse_guest_session_header(x_guest_session_id)
@@ -902,6 +946,13 @@ def create_app(
         body: CreateRun,
         idempotency_key: Annotated[str, Header(min_length=1)],
     ):
+        if executor_ref is not None and executor_ref.is_draining():
+            return error(
+                503,
+                "SERVICE_DRAINING",
+                "系統正在更新重啟中，暫停受理新排班，請稍候重試",
+                headers={"Retry-After": "5"},
+            )
         if not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         session = resolve_auth_session(request)
@@ -1240,4 +1291,13 @@ def create_app(
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
