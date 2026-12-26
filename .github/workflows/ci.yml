@@ -121,3 +121,119 @@ jobs:
       - name: Run core browser E2E tests
         run: |
           uv run --locked pytest tests/browser/test_browser_auth_and_split_storage.py tests/browser/test_version_reports.py -q
+
+  postgres-contract:
+    name: PostgreSQL 16 Contract & SHA-256 Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sched
+          POSTGRES_PASSWORD: sched_ci_password
+          POSTGRES_DB: scheduling
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U sched -d scheduling"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Run PostgreSQL repository & API parity tests
+        env:
+          TEST_DATABASE_URL: postgresql://sched:sched_ci_password@127.0.0.1:5432/scheduling?sslmode=disable
+        run: |
+          uv run --locked pytest tests/test_postgres_repository.py -q
+
+  docker-smoke:
+    name: Docker Build, Size, Trivy & Postgres Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build production multi-stage Docker image
+        run: docker build -t clinic-scheduling:ci .
+
+      - name: Verify image size (< 450 MB) and non-root runtime user
+        run: |
+          SIZE_BYTES=$(docker image inspect clinic-scheduling:ci --format='{{.Size}}')
+          SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
+          echo "Image size: ${SIZE_MB} MB (${SIZE_BYTES} bytes)"
+          if [ "$SIZE_BYTES" -ge 471859200 ]; then
+            echo "ERROR: Docker image exceeds 450 MB budget (${SIZE_MB} MB)" >&2
+            exit 1
+          fi
+          RUNTIME_UID=$(docker run --rm --entrypoint id clinic-scheduling:ci -u)
+          echo "Runtime UID: ${RUNTIME_UID}"
+          if [ "$RUNTIME_UID" = "0" ]; then
+            echo "ERROR: Container must not run as root" >&2
+            exit 1
+          fi
+
+      - name: Scan container image with Trivy (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: clinic-scheduling:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      - name: Smoke test container against Postgres 16 across restart
+        run: |
+          docker network create ci-sched-net
+          trap 'docker rm -f ci-sched-app ci-sched-pg >/dev/null 2>&1 || true; docker network rm ci-sched-net >/dev/null 2>&1 || true' EXIT
+          docker run -d --name ci-sched-pg --network ci-sched-net \
+            -e POSTGRES_USER=sched -e POSTGRES_PASSWORD=sched_ci_pw -e POSTGRES_DB=scheduling \
+            postgres:16-alpine
+          for i in $(seq 1 30); do
+            docker exec ci-sched-pg pg_isready -U sched -d scheduling >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+
+          DB_URL="postgresql://sched:sched_ci_pw@ci-sched-pg:5432/scheduling?sslmode=disable"
+          docker run -d --name ci-sched-app --network ci-sched-net -p 127.0.0.1:18000:8000 \
+            -e DATABASE_URL="$DB_URL" \
+            -e DATABASE_URL_DIRECT="$DB_URL" \
+            -e SCHEDULING_SESSION_SECRET="ci-smoke-secret-value-0123456789" \
+            clinic-scheduling:ci
+
+          for i in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18000/healthz >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18000/healthz | grep -q '"status":"ok"'
+          curl -fsS "http://127.0.0.1:18000/readyz?deep=1" | grep -q '"database":"ok"'
+          curl -fsS http://127.0.0.1:18000/settings | grep -q '<div id="root">'
+
+          # Verify schema_migrations + LOCAL workspace persist across container recreate
+          MIG_BEFORE=$(docker exec ci-sched-pg psql -U sched -d scheduling -tAc "SELECT count(*) FROM schema_migrations;")
+          test "$MIG_BEFORE" -ge 1
+
+          docker rm -f ci-sched-app
+          docker run -d --name ci-sched-app --network ci-sched-net -p 127.0.0.1:18000:8000 \
+            -e DATABASE_URL="$DB_URL" \
+            -e DATABASE_URL_DIRECT="$DB_URL" \
+            -e SCHEDULING_SESSION_SECRET="ci-smoke-secret-value-0123456789" \
+            clinic-scheduling:ci
+          for i in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18000/healthz >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS "http://127.0.0.1:18000/readyz?deep=1" | grep -q '"database":"ok"'
+          WS_COUNT=$(docker exec ci-sched-pg psql -U sched -d scheduling -tAc "SELECT count(*) FROM workspaces WHERE kind='LOCAL';")
+          test "$WS_COUNT" -eq 1

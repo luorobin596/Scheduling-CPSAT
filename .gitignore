@@ -13,6 +13,7 @@ data/
 *.sqlite3-shm
 .uv-cache/
 .env.*
+!.env.example
 *.db
 *.db-wal
 *.db-shm

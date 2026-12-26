@@ -67,8 +67,10 @@ def test_schema_v4_upgrade_from_v3_preserves_data_and_foreign_keys(tmp_path):
     repo = Repository(db_path)
     with repo.connect() as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        from scheduling.repository import MIGRATIONS
+
         versions = {r[0] for r in db.execute("SELECT version FROM schema_migrations")}
-        assert versions == {1, 2, 3, 4}
+        assert versions == {v for v, _ in MIGRATIONS}
         assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM reports").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1

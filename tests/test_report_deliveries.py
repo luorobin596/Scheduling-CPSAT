@@ -194,7 +194,7 @@ def test_reports_and_deliveries_db_constraints_and_unfinalized_result_rejection(
         # Cross-workspace FK on deliveries rejected
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO deliveries(id, workspace_id, report_id, recipient, state, error_json, created_at, sent_at) VALUES (?,?,?,?,?,?,?,?)",
                 (str(uuid4()), scope_b, rep["reportId"], "a@example.com", "QUEUED", None, now, None),
             )
 
@@ -210,7 +210,7 @@ def test_reports_and_deliveries_db_constraints_and_unfinalized_result_rejection(
         ):
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute(
-                    "INSERT INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
+                    "INSERT INTO deliveries(id, workspace_id, report_id, recipient, state, error_json, created_at, sent_at) VALUES (?,?,?,?,?,?,?,?)",
                     (str(uuid4()), scope_a, rep["reportId"], "a@example.com", bad_state, bad_err, now, bad_sent),
                 )
 
@@ -218,7 +218,7 @@ def test_reports_and_deliveries_db_constraints_and_unfinalized_result_rejection(
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("DELETE FROM run_results WHERE id=?", (pub["resultId"],))
         db.execute(
-            "INSERT INTO deliveries VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO deliveries(id, workspace_id, report_id, recipient, state, error_json, created_at, sent_at) VALUES (?,?,?,?,?,?,?,?)",
             (str(uuid4()), scope_a, rep["reportId"], "a@example.com", "QUEUED", None, now, None),
         )
         with pytest.raises(sqlite3.IntegrityError):

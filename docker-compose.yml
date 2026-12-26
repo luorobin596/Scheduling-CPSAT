@@ -1,0 +1,84 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${APP_IMAGE:-clinic-scheduling:local}
+    restart: unless-stopped
+    # Never expose app port directly to public internet; route exclusively through Caddy.
+    expose:
+      - "8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SCHEDULING_WEB_DIST_DIR: /app/web/dist
+    mem_limit: 3g
+    stop_grace_period: 75s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - internal
+
+  # Optional local PostgreSQL 16 (use `--profile local-db` for self-hosted/local smoke testing;
+  # production uses managed Neon PostgreSQL via DATABASE_URL / DATABASE_URL_DIRECT in .env).
+  postgres:
+    image: postgres:16-alpine
+    profiles:
+      - local-db
+    restart: unless-stopped
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sched}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sched_local_only}
+      POSTGRES_DB: ${POSTGRES_DB:-scheduling}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sched} -d ${POSTGRES_DB:-scheduling}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pg_data:

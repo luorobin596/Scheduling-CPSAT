@@ -75,6 +75,7 @@ class RunExecutor:
         self.on_run_published = on_run_published
         self.on_ephemeral_run_published = on_ephemeral_run_published
         self._stop_event = threading.Event()
+        self._draining = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active_lock = threading.Lock()
@@ -85,10 +86,11 @@ class RunExecutor:
         self.last_recovery: dict[str, Any] | None = None
 
     def start(self) -> dict[str, Any]:
-        """Run startup recovery and launch the background dispatcher thread."""
+        """Run startup recovery and launch the pure event-driven background dispatcher thread."""
         if self._started:
             return self.last_recovery or {"interruptedRunIds": [], "queuedRuns": []}
         self._stop_event.clear()
+        self._draining.clear()
         self.last_recovery = self.repository.recover_runs_on_startup()
         self._thread = threading.Thread(target=self._dispatch_loop, name="scheduling-run-executor", daemon=True)
         self._started = True
@@ -98,10 +100,11 @@ class RunExecutor:
         return self.last_recovery
 
     def is_alive(self) -> bool:
-        """Return True when the background dispatcher thread is active and not stopping."""
+        """Return True when the background dispatcher thread is active and not stopping/draining."""
         return bool(
             self._started
             and not self._stop_event.is_set()
+            and not self._draining.is_set()
             and self._thread is not None
             and self._thread.is_alive()
         )
@@ -129,25 +132,35 @@ class RunExecutor:
                     except Exception:
                         logger.debug("Failed signalling worker termination", exc_info=True)
 
-    def stop(self, *, timeout: float = 5.0) -> None:
-        """Gracefully stop dispatcher and terminate any active child solver process."""
+    def stop(self, *, drain_timeout: float = 65.0, timeout: float | None = None) -> None:
+        """Gracefully drain any in-flight solve up to drain_timeout before force-terminating."""
         if not self._started:
             return
-        with self._active_lock:
-            self._stop_event.set()
-            proc = self._active_process
+        effective_drain = max(0.0, float(timeout if timeout is not None else drain_timeout))
+        # Phase 1: Stop claiming new runs and wake idle dispatcher immediately; allow active worker to finish.
+        self._draining.set()
         self._wake_event.set()
-        if proc is not None and proc.is_alive():
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-        with self._active_lock:
-            proc = self._active_process
-        if proc is not None and proc.is_alive():
-            _terminate_process(proc, term_timeout=0.5, kill_timeout=1.0)
+        if self._thread is not None and effective_drain > 0.0:
+            self._thread.join(timeout=effective_drain)
+
+        # Phase 2: If an active worker exceeded drain_timeout, force-stop and terminate cleanly.
+        if self._thread is not None and self._thread.is_alive():
+            with self._active_lock:
+                self._stop_event.set()
+                proc = self._active_process
+            self._wake_event.set()
+            if proc is not None and proc.is_alive():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            self._thread.join(timeout=5.0)
+            with self._active_lock:
+                proc = self._active_process
+            if proc is not None and proc.is_alive():
+                _terminate_process(proc, term_timeout=0.5, kill_timeout=1.0)
+        else:
+            self._stop_event.set()
         self._started = False
 
     def _claim_next(self) -> tuple[Any, Callable[[str, str], None] | None, str, dict[str, Any]] | None:
@@ -163,15 +176,19 @@ class RunExecutor:
         return None
 
     def _dispatch_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not self._draining.is_set():
             claimed_store: Any = None
             claimed_scope: str | None = None
             claimed_run_id: str | None = None
             try:
+                # Clear before claiming so any concurrent notify() after claim starts is never lost.
                 self._wake_event.clear()
                 claimed = self._claim_next()
                 if claimed is None:
-                    self._wake_event.wait(timeout=self.poll_interval)
+                    if self._stop_event.is_set() or self._draining.is_set():
+                        break
+                    # Pure event-driven wait: zero DB queries while idle (lets serverless Postgres auto-sleep).
+                    self._wake_event.wait()
                     continue
                 claimed_store, publish_hook, claimed_scope, run = claimed
                 claimed_run_id = str(run["runId"])
