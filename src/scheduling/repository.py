@@ -24,27 +24,43 @@ from .report_store import (
 )
 from .rest import MonthInput
 from .snapshots import (
-    VALID_JOB_STATES,
-    VALID_OUTCOMES,
     SnapshotValidationError,
     build_input_snapshot,
-    missing_request_staff_ids,
     serialize_final_snapshot,
     serialize_normal_snapshot,
     verify_final_snapshot,
     verify_normal_snapshot,
 )
-from .storage_common import Conflict, NotFound, canon_uuid as _canon_uuid, digest, encoded
+from .storage_shared import (
+    ACTIVE_RUN_STATES as _ACTIVE_RUN_STATES,
+    Conflict,
+    INTERRUPTED_RUN_ERROR,
+    LOCAL_WORKSPACE,
+    NotFound,
+    TERMINAL_RUN_STATES as _TERMINAL_RUN_STATES,
+    canon_uuid as _canon_uuid,
+    digest,
+    encoded,
+    format_clinic_settings_row,
+    format_configuration_version_row,
+    format_monthly_leave_row,
+    format_run_creation_receipt as _format_creation_receipt,
+    format_run_row as _format_run_row,
+    merge_progress as _merge_progress,
+    normal_core as _normal_core,
+    validate_list_runs_args,
+    validate_missing_requests,
+    validate_run_creation_args,
+    validate_transition_run_state_args,
+)
 
-LOCAL_WORKSPACE = str(UUID("d82717a7-af7c-456d-92d3-105747a54145"))
 MIGRATIONS = (
     (1, Path(__file__).with_name("schema.sql")),
     (2, Path(__file__).with_name("schema_v2.sql")),
     (3, Path(__file__).with_name("schema_v3.sql")),
     (4, Path(__file__).with_name("schema_v4.sql")),
+    (5, Path(__file__).with_name("schema_v5.sql")),
 )
-_ACTIVE_RUN_STATES = ("QUEUED", "RUNNING")
-_TERMINAL_RUN_STATES = frozenset({"COMPLETED", "FAILED", "INTERRUPTED"})
 
 __all__ = [
     "Conflict",
@@ -55,108 +71,10 @@ __all__ = [
     "Repository",
     "VALID_ARTIFACT_STATES",
     "VALID_DELIVERY_STATES",
+    "create_repository",
     "digest",
     "encoded",
 ]
-
-
-def _normal_core(payload: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in payload.items() if k != "solverInfo"}
-
-
-def _is_published(run_row: sqlite3.Row, *, has_final: bool) -> bool:
-    return (
-        run_row["job_state"] == "COMPLETED"
-        and run_row["outcome"] == "SOLVED"
-        and has_final
-        and run_row["finalized_at"] is not None
-    )
-
-
-def _format_run_row(row: sqlite3.Row, *, include_snapshots: bool) -> dict[str, Any]:
-    if include_snapshots:
-        has_normal = row["normal_json"] is not None
-        has_final_blob = row["final_json"] is not None
-    else:
-        has_normal = bool(row["has_normal"])
-        has_final_blob = bool(row["has_final"])
-    has_final = _is_published(row, has_final=has_final_blob)
-    item: dict[str, Any] = {
-        "runId": row["id"],
-        "configurationId": row["configuration_id"],
-        "month": row["month"],
-        "mode": row["mode"],
-        "seed": row["seed"],
-        "budgetMs": row["budget_ms"],
-        "jobState": row["job_state"],
-        "outcome": row["outcome"],
-        "progress": json.loads(row["progress_json"]),
-        "inputHash": row["input_hash"],
-        "createdAt": row["created_at"],
-        "startedAt": row["started_at"],
-        "finishedAt": row["finished_at"],
-        "error": json.loads(row["error_json"]) if row["error_json"] is not None else None,
-        "resultId": row["result_id"],
-        "hasNormalCheckpoint": has_normal,
-        "hasFinalSolution": has_final,
-        "normalHash": row["normal_hash"],
-        "finalHash": row["final_hash"] if has_final else None,
-        "finalizedAt": row["finalized_at"] if has_final else None,
-    }
-    if include_snapshots:
-        item["inputSnapshot"] = json.loads(row["input_json"])
-        item["normalSnapshot"] = json.loads(row["normal_json"]) if has_normal else None
-        item["finalSnapshot"] = json.loads(row["final_json"]) if has_final else None
-        item["validation"] = json.loads(row["validation_json"]) if row["validation_json"] is not None else None
-    return item
-
-
-def _format_creation_receipt(run_row: sqlite3.Row) -> dict[str, Any]:
-    """Build canonical 202 creation response from immutable run columns (avoids duplicating input_json)."""
-    return {
-        "runId": run_row["id"],
-        "configurationId": run_row["configuration_id"],
-        "month": run_row["month"],
-        "mode": run_row["mode"],
-        "seed": run_row["seed"],
-        "budgetMs": run_row["budget_ms"],
-        "jobState": "QUEUED",
-        "outcome": None,
-        "progress": {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None},
-        "inputHash": run_row["input_hash"],
-        "createdAt": run_row["created_at"],
-        "startedAt": None,
-        "finishedAt": None,
-        "error": None,
-        "resultId": None,
-        "hasNormalCheckpoint": False,
-        "hasFinalSolution": False,
-        "normalHash": None,
-        "finalHash": None,
-        "finalizedAt": None,
-        "inputSnapshot": json.loads(run_row["input_json"]),
-        "normalSnapshot": None,
-        "finalSnapshot": None,
-        "validation": None,
-    }
-
-
-def _merge_progress(
-    existing_progress_json: str,
-    *,
-    phase: str,
-    proven_prefix: int,
-    solver_info: Mapping[str, Any] | None,
-    progress: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    merged = json.loads(existing_progress_json)
-    merged["phase"] = phase
-    merged["provenPrefix"] = proven_prefix
-    if solver_info is not None and "stopReason" in solver_info:
-        merged["stopReason"] = solver_info["stopReason"]
-    if progress is not None:
-        merged.update(dict(progress))
-    return merged
 
 
 class Repository(ReportDeliveryMixin):
@@ -512,18 +430,12 @@ class Repository(ReportDeliveryMixin):
             if mode != "COMFORT":
                 raise ValueError("MODE_NOT_AVAILABLE")
 
-            actual_missing = missing_request_staff_ids(configuration)
-            if actual_missing:
-                if not accept_missing_requests or confirmed_sorted != actual_missing:
-                    raise Conflict(
-                        "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
-                        details={"month": month, "missingStaffIds": list(actual_missing)},
-                    )
-            elif confirmed_sorted:
-                raise Conflict(
-                    "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
-                    details={"month": month, "missingStaffIds": []},
-                )
+            actual_missing = validate_missing_requests(
+                configuration,
+                month=month,
+                accept_missing_requests=accept_missing_requests,
+                confirmed_sorted=confirmed_sorted,
+            )
 
             input_snapshot = build_input_snapshot(
                 configuration_id=None,
@@ -595,17 +507,14 @@ class Repository(ReportDeliveryMixin):
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
     ) -> dict[str, Any]:
-        if not isinstance(key, str) or not key:
-            raise ValueError("Idempotency key must be a non-empty string")
-        if isinstance(seed, bool) or not isinstance(seed, int):
-            raise ValueError("seed must be an integer")
-        if isinstance(budget_ms, bool) or not isinstance(budget_ms, int) or budget_ms <= 0:
-            raise ValueError("budget_ms must be a positive integer")
-        if not isinstance(accept_missing_requests, bool):
-            raise ValueError("accept_missing_requests must be a boolean")
-
+        confirmed_sorted = validate_run_creation_args(
+            key=key,
+            seed=seed,
+            budget_ms=budget_ms,
+            accept_missing_requests=accept_missing_requests,
+            confirmed_missing_staff_ids=confirmed_missing_staff_ids,
+        )
         config_id_str = str(UUID(str(configuration_id)))
-        confirmed_sorted = tuple(sorted({str(UUID(str(sid))) for sid in confirmed_missing_staff_ids}))
         request_hash = digest(
             {
                 "configurationId": config_id_str,
@@ -655,18 +564,12 @@ class Repository(ReportDeliveryMixin):
             if mode != "COMFORT":
                 raise ValueError("MODE_NOT_AVAILABLE")
 
-            actual_missing = missing_request_staff_ids(configuration)
-            if actual_missing:
-                if not accept_missing_requests or confirmed_sorted != actual_missing:
-                    raise Conflict(
-                        "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
-                        details={"month": month, "missingStaffIds": list(actual_missing)},
-                    )
-            elif confirmed_sorted:
-                raise Conflict(
-                    "MISSING_REQUESTS_CONFIRMATION_REQUIRED",
-                    details={"month": month, "missingStaffIds": []},
-                )
+            actual_missing = validate_missing_requests(
+                configuration,
+                month=month,
+                accept_missing_requests=accept_missing_requests,
+                confirmed_sorted=confirmed_sorted,
+            )
 
             input_snapshot = build_input_snapshot(
                 configuration_id=config_id_str,
@@ -734,20 +637,11 @@ class Repository(ReportDeliveryMixin):
         progress: Mapping[str, Any] | None = None,
         error: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not expected_states or any(s not in VALID_JOB_STATES for s in expected_states):
-            raise ValueError("expected_states must contain valid job states")
-        if new_state not in VALID_JOB_STATES:
-            raise ValueError(f"Invalid job state: {new_state}")
-        if outcome is not None and outcome not in VALID_OUTCOMES:
-            raise ValueError(f"Invalid outcome: {outcome}")
-        if outcome == "SOLVED":
-            raise Conflict("USE_PUBLISH_FINAL_RESULT")
-        if new_state in _ACTIVE_RUN_STATES and outcome is not None:
-            raise ValueError("Active run cannot have a terminal outcome")
-        if new_state == "COMPLETED" and outcome is None:
-            raise ValueError("COMPLETED run requires an outcome")
-        if any(s in _TERMINAL_RUN_STATES for s in expected_states):
-            raise Conflict("RUN_STATE_CONFLICT")
+        validate_transition_run_state_args(
+            expected_states=expected_states,
+            new_state=new_state,
+            outcome=outcome,
+        )
 
         run_id_str = _canon_uuid(run_id)
         now = datetime.now(UTC).isoformat()
@@ -1258,3 +1152,121 @@ class Repository(ReportDeliveryMixin):
             db.execute("DELETE FROM users WHERE id=? AND workspace_id=?", (uid, wid))
             db.execute("DELETE FROM workspaces WHERE id=? AND kind='ACCOUNT'", (wid,))
             return active_run_ids
+
+    # ------------------------------------------------------------------
+    # Authentication & Session Contract Methods (dialect-agnostic)
+    # ------------------------------------------------------------------
+
+    def upsert_google_user_and_create_session(
+        self,
+        *,
+        google_sub: str,
+        email: str,
+        name: str | None,
+        picture_url: str | None,
+        token_hash: str,
+        expires_at: str,
+        revoke_token_hash: str | None = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        session_id = str(uuid4())
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if revoke_token_hash:
+                db.execute(
+                    "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
+                    (now, revoke_token_hash),
+                )
+            existing = db.execute(
+                "SELECT id, workspace_id FROM users WHERE google_sub=?",
+                (google_sub,),
+            ).fetchone()
+            if existing is None:
+                user_id = str(uuid4())
+                workspace_id = str(uuid4())
+                db.execute(
+                    "INSERT INTO workspaces(id, kind, created_at) VALUES (?, 'ACCOUNT', ?)",
+                    (workspace_id, now),
+                )
+                db.execute(
+                    """INSERT INTO users(id, google_sub, email, name, picture_url, workspace_id, created_at, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                    (user_id, google_sub, email, name, picture_url, workspace_id, now, now),
+                )
+            else:
+                user_id = existing["id"]
+                workspace_id = existing["workspace_id"]
+                db.execute(
+                    "UPDATE users SET email=?, name=?, picture_url=?, updated_at=? WHERE id=?",
+                    (email, name, picture_url, now, user_id),
+                )
+            db.execute(
+                """INSERT INTO auth_sessions(id, token_hash, user_id, workspace_id, created_at, expires_at, revoked_at)
+                VALUES (?,?,?,?,?,?,NULL)""",
+                (session_id, token_hash, user_id, workspace_id, now, expires_at),
+            )
+        return {
+            "sessionId": session_id,
+            "userId": user_id,
+            "workspaceId": workspace_id,
+            "email": email,
+            "name": name,
+            "pictureUrl": picture_url,
+        }
+
+    def get_auth_session_by_hash(self, token_hash: str, *, now: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT s.id AS session_id, s.user_id, s.workspace_id, s.expires_at,
+                          u.email, u.name, u.picture_url
+                FROM auth_sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?""",
+                (token_hash, now),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "sessionId": row["session_id"],
+            "userId": row["user_id"],
+            "workspaceId": row["workspace_id"],
+            "email": row["email"],
+            "name": row["name"],
+            "pictureUrl": row["picture_url"],
+        }
+
+    def revoke_auth_session(self, token_hash: str, *, now: str) -> bool:
+        with self.connect() as db:
+            cursor = db.execute(
+                "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
+                (now, token_hash),
+            )
+            return cursor.rowcount > 0
+
+    def close(self) -> None:
+        """No-op for SQLite (connections are short-lived per transaction); mirrors PostgresRepository.close()."""
+        return None
+
+
+def _is_postgres_url(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith(("postgres://", "postgresql://"))
+
+
+def create_repository(
+    database: Path | str | None = None,
+    *,
+    database_url: str | None = None,
+    database_url_direct: str | None = None,
+) -> Any:
+    """Instantiate PostgresRepository when a PostgreSQL URL is configured, otherwise SQLite Repository."""
+    if _is_postgres_url(database):
+        from .pg_repository import PostgresRepository
+
+        return PostgresRepository(str(database).strip(), direct_url=database_url_direct)
+    if database is not None:
+        return Repository(database)
+    if _is_postgres_url(database_url):
+        from .pg_repository import PostgresRepository
+
+        return PostgresRepository(str(database_url).strip(), direct_url=database_url_direct)
+    return Repository(Path(__file__).resolve().parents[2] / "data" / "scheduling.sqlite3")

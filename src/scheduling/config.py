@@ -131,6 +131,16 @@ def parse_session_ttl_seconds(raw: str | None) -> int:
     return value
 
 
+def _resolve_web_dist_dir(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    candidates = (ROOT / "web" / "dist", Path.cwd() / "web" / "dist")
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate
+    return candidates[0]
+
+
 @dataclass(frozen=True)
 class AppConfig:
     data_dir: Path
@@ -148,6 +158,9 @@ class AppConfig:
     google_redirect_uri: str
     support_email: str = DEFAULT_SUPPORT_EMAIL
     readyz_deep_token: str | None = None
+    database_url: str | None = None
+    database_url_direct: str | None = None
+    web_dist_dir: Path = ROOT / "web" / "dist"
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -155,6 +168,10 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
 
     data_dir_raw = (env.get("SCHEDULING_DATA_DIR") or "").strip()
     data_dir = Path(data_dir_raw) if data_dir_raw else ROOT / "data"
+    web_dist_dir = _resolve_web_dist_dir((env.get("SCHEDULING_WEB_DIST_DIR") or "").strip() or None)
+
+    database_url = (env.get("DATABASE_URL") or "").strip() or None
+    database_url_direct = (env.get("DATABASE_URL_DIRECT") or "").strip() or None
 
     # Prefer SCHEDULING_COOKIE_SECURE, fall back to legacy COOKIE_SECURE.
     cookie_secure = parse_bool_env(env.get("SCHEDULING_COOKIE_SECURE"))
@@ -222,4 +239,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         google_redirect_uri=google_redirect_uri,
         support_email=support_email,
         readyz_deep_token=readyz_deep_token,
+        database_url=database_url,
+        database_url_direct=database_url_direct,
+        web_dist_dir=web_dist_dir,
     )

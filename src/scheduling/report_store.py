@@ -10,29 +10,29 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
-from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION
-from .storage_common import Conflict, NotFound, canon_uuid, digest, encoded
-
-VALID_ARTIFACT_STATES = frozenset({"PENDING", "BUILDING", "READY", "FAILED"})
-VALID_DELIVERY_STATES = frozenset({"QUEUED", "SENDING", "SENT", "FAILED", "UNKNOWN"})
-_TERMINAL_DELIVERY_STATES = frozenset({"SENT", "FAILED", "UNKNOWN"})
-_ALLOWED_DELIVERY_TRANSITIONS = frozenset(
-    {
-        ("QUEUED", "SENDING"),
-        ("QUEUED", "FAILED"),
-        ("SENDING", "SENT"),
-        ("SENDING", "FAILED"),
-        ("SENDING", "UNKNOWN"),
-    }
+from .storage_shared import (
+    ALLOWED_DELIVERY_TRANSITIONS as _ALLOWED_DELIVERY_TRANSITIONS,
+    ARTIFACT_SPECS as _ARTIFACT_SPECS,
+    ArtifactKind,
+    Conflict,
+    DEFAULT_REPORT_TEMPLATE_VERSION,
+    DELIVERY_INTERRUPTED_BEFORE_SEND_ERROR,
+    DELIVERY_INTERRUPTED_UNKNOWN_ERROR,
+    NotFound,
+    TERMINAL_DELIVERY_STATES as _TERMINAL_DELIVERY_STATES,
+    VALID_ARTIFACT_STATES,
+    VALID_DELIVERY_STATES,
+    canon_uuid,
+    digest,
+    encoded,
+    format_delivery_creation_receipt as _format_delivery_creation_receipt,
+    format_delivery_row as _format_delivery_row,
+    format_report_row as _format_report_row,
+    validate_create_report_args,
+    validate_recipient as _validate_recipient,
+    validate_transition_delivery_args,
+    validate_update_report_artifact_args,
 )
-ArtifactKind = Literal["data", "html", "pdf"]
-_ARTIFACT_SPECS: dict[ArtifactKind, tuple[str, str, str]] = {
-    "data": ("data_state", "data_json", "REPORT_DATA_IMMUTABLE"),
-    "html": ("html_state", "html", "REPORT_ARTIFACT_ALREADY_READY"),
-    "pdf": ("pdf_state", "pdf_bytes", "REPORT_ARTIFACT_ALREADY_READY"),
-}
-_MAX_RECIPIENT_LENGTH = 320
-_UNICODE_LINE_BREAKS = frozenset({"\x85", "\u2028", "\u2029"})
 
 _REPORT_META_SELECT = """SELECT
     rep.id, rep.workspace_id, rep.result_id, rep.template_version,
@@ -54,100 +54,6 @@ FROM deliveries d
 JOIN reports rep ON (rep.workspace_id, rep.id) = (d.workspace_id, d.report_id)
 JOIN run_results rr ON (rr.workspace_id, rr.id) = (rep.workspace_id, rep.result_id)
 JOIN runs r ON (r.workspace_id, r.id) = (rr.workspace_id, rr.run_id)"""
-
-
-def _validate_recipient(recipient: str) -> str:
-    if not isinstance(recipient, str):
-        raise ValueError("recipient must be a string")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _UNICODE_LINE_BREAKS for ch in recipient):
-        raise ValueError("recipient must not contain control or line-break characters")
-    cleaned = recipient.strip()
-    if not cleaned:
-        raise ValueError("recipient must be non-empty")
-    if len(cleaned) > _MAX_RECIPIENT_LENGTH:
-        raise ValueError(f"recipient exceeds maximum length ({_MAX_RECIPIENT_LENGTH})")
-    return cleaned
-
-
-def _validate_initial_report_error(
-    error: Mapping[str, Any] | None,
-    *,
-    states: Mapping[str, str],
-) -> str | None:
-    if error is None:
-        return None
-    if not isinstance(error, Mapping):
-        raise ValueError("error must be a mapping or None")
-    failed_artifacts = {k for k, st in states.items() if st == "FAILED"}
-    if not failed_artifacts:
-        raise ValueError("error can only be provided when at least one artifact state is FAILED")
-    if not error or not set(error).issubset(failed_artifacts):
-        raise ValueError("error keys must be a non-empty subset of FAILED artifact names ('data', 'html', 'pdf')")
-    normalized: dict[str, Any] = {}
-    for key, val in error.items():
-        if not isinstance(val, Mapping):
-            raise ValueError(f"error[{key!r}] must be a mapping")
-        normalized[key] = dict(val)
-    return encoded(normalized)
-
-
-def _format_report_row(row: sqlite3.Row, *, include_html: bool, include_pdf: bool) -> dict[str, Any]:
-    item: dict[str, Any] = {
-        "reportId": row["id"],
-        "resultId": row["result_id"],
-        "runId": row["run_id"],
-        "configurationId": row["configuration_id"],
-        "month": row["month"],
-        "templateVersion": row["template_version"],
-        "data": json.loads(row["data_json"]),
-        "dataState": row["data_state"],
-        "htmlState": row["html_state"],
-        "pdfState": row["pdf_state"],
-        "hasHtml": bool(row["has_html"]),
-        "hasPdf": bool(row["has_pdf"]),
-        "pdfSize": int(row["pdf_size"]) if row["pdf_size"] is not None else None,
-        "error": json.loads(row["error_json"]) if row["error_json"] is not None else None,
-        "createdAt": row["created_at"],
-    }
-    if include_html:
-        item["html"] = row["html"] if row["html_state"] == "READY" else None
-    if include_pdf:
-        raw_pdf = row["pdf_bytes"]
-        item["pdfBytes"] = bytes(raw_pdf) if (row["pdf_state"] == "READY" and raw_pdf is not None) else None
-    return item
-
-
-def _format_delivery_row(row: sqlite3.Row) -> dict[str, Any]:
-    return {
-        "deliveryId": row["id"],
-        "reportId": row["report_id"],
-        "resultId": row["result_id"],
-        "runId": row["run_id"],
-        "configurationId": row["configuration_id"],
-        "month": row["month"],
-        "recipient": row["recipient"],
-        "state": row["state"],
-        "error": json.loads(row["error_json"]) if row["error_json"] is not None else None,
-        "createdAt": row["created_at"],
-        "sentAt": row["sent_at"],
-    }
-
-
-def _format_delivery_creation_receipt(row: sqlite3.Row) -> dict[str, Any]:
-    """Build canonical 202 creation response from immutable delivery columns."""
-    return {
-        "deliveryId": row["id"],
-        "reportId": row["report_id"],
-        "resultId": row["result_id"],
-        "runId": row["run_id"],
-        "configurationId": row["configuration_id"],
-        "month": row["month"],
-        "recipient": row["recipient"],
-        "state": "QUEUED",
-        "error": None,
-        "createdAt": row["created_at"],
-        "sentAt": None,
-    }
 
 
 class ReportDeliveryMixin:
@@ -192,35 +98,18 @@ class ReportDeliveryMixin:
         pdf_state: str = "PENDING",
         error: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(template_version, str) or not template_version.strip() or template_version != template_version.strip():
-            raise ValueError("template_version must be a non-empty trimmed string")
-        if not isinstance(data, Mapping):
-            raise ValueError("data must be a mapping")
-        for label, st in (("data_state", data_state), ("html_state", html_state), ("pdf_state", pdf_state)):
-            if st not in VALID_ARTIFACT_STATES:
-                raise ValueError(f"Invalid {label}: {st}")
-        if data_state != "READY" and (html_state in ("BUILDING", "READY") or pdf_state in ("BUILDING", "READY")):
-            raise ValueError("html/pdf cannot be BUILDING or READY before data_state is READY")
-
-        if html_state == "READY":
-            if not isinstance(html, str) or len(html) == 0:
-                raise ValueError("non-empty html string is required when html_state is READY")
-        elif html is not None:
-            raise ValueError("html must be None unless html_state is READY")
-
-        if pdf_state == "READY":
-            if not isinstance(pdf_bytes, (bytes, bytearray)) or len(pdf_bytes) == 0:
-                raise ValueError("non-empty pdf_bytes is required when pdf_state is READY")
-        elif pdf_bytes is not None:
-            raise ValueError("pdf_bytes must be None unless pdf_state is READY")
-
-        error_json = _validate_initial_report_error(
-            error, states={"data": data_state, "html": html_state, "pdf": pdf_state}
+        data_json, pdf_blob, error_json = validate_create_report_args(
+            data=data,
+            template_version=template_version,
+            data_state=data_state,
+            html=html,
+            html_state=html_state,
+            pdf_bytes=pdf_bytes,
+            pdf_state=pdf_state,
+            error=error,
         )
 
         result_id_str = canon_uuid(result_id)
-        data_json = encoded(dict(data))
-        pdf_blob = bytes(pdf_bytes) if pdf_bytes is not None else None
         now = datetime.now(UTC).isoformat()
 
         with self.connect() as db:
@@ -286,45 +175,13 @@ class ReportDeliveryMixin:
         expected_result_id: str | UUID | None = None,
         expected_states: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        if artifact not in _ARTIFACT_SPECS:
-            raise ValueError(f"Invalid artifact: {artifact}")
-        if state not in VALID_ARTIFACT_STATES:
-            raise ValueError(f"Invalid artifact state: {state}")
-        if error is not None:
-            if state != "FAILED":
-                raise ValueError("error can only be provided when state is FAILED")
-            if not isinstance(error, Mapping):
-                raise ValueError("error must be a mapping or None")
-        if expected_states is not None:
-            if not expected_states or any(s not in VALID_ARTIFACT_STATES for s in expected_states):
-                raise ValueError("expected_states must contain valid artifact states")
-
-        encoded_content: Any = None
-        if artifact == "html":
-            if state == "READY":
-                if not isinstance(content, str) or len(content) == 0:
-                    raise ValueError("non-empty html content is required when state is READY")
-                encoded_content = content
-            elif content is not None:
-                raise ValueError("html content must be None unless state is READY")
-        elif artifact == "pdf":
-            if state == "READY":
-                if not isinstance(content, (bytes, bytearray)) or len(content) == 0:
-                    raise ValueError("non-empty pdf content is required when state is READY")
-                encoded_content = bytes(content)
-            elif content is not None:
-                raise ValueError("pdf content must be None unless state is READY")
-        else:
-            if state == "READY":
-                if not isinstance(content, Mapping):
-                    raise ValueError("data mapping content is required when state is READY")
-                encoded_content = encoded(dict(content))
-            elif content is not None:
-                if not isinstance(content, Mapping):
-                    raise ValueError("data content must be a mapping")
-                encoded_content = encoded(dict(content))
-
-        state_col, content_col, immutable_code = _ARTIFACT_SPECS[artifact]
+        state_col, content_col, immutable_code, encoded_content = validate_update_report_artifact_args(
+            artifact=artifact,
+            state=state,
+            content=content,
+            error=error,
+            expected_states=expected_states,
+        )
         report_id_str = canon_uuid(report_id)
         expected_res_str = canon_uuid(expected_result_id) if expected_result_id is not None else None
 
@@ -551,12 +408,13 @@ class ReportDeliveryMixin:
                 raise NotFound("REPORT_NOT_FOUND")
 
             delivery_id = str(uuid4())
+            next_seq = db.execute("SELECT coalesce(max(seq), 0) + 1 FROM deliveries").fetchone()[0]
             db.execute(
                 """INSERT INTO deliveries(
                     id, workspace_id, report_id, recipient,
-                    state, error_json, created_at, sent_at
-                ) VALUES (?,?,?,?,?,?,?,?)""",
-                (delivery_id, scope, report_id_str, recipient_clean, "QUEUED", None, now, None),
+                    state, error_json, created_at, sent_at, seq
+                ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (delivery_id, scope, report_id_str, recipient_clean, "QUEUED", None, now, None, next_seq),
             )
             db.execute(
                 "INSERT INTO idempotency_requests VALUES (?,'delivery_create',?,?,202,?,?)",
@@ -574,14 +432,11 @@ class ReportDeliveryMixin:
         new_state: str,
         error: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not expected_states or any(s not in VALID_DELIVERY_STATES for s in expected_states):
-            raise ValueError("expected_states must contain valid delivery states")
-        if new_state not in VALID_DELIVERY_STATES:
-            raise ValueError(f"Invalid delivery state: {new_state}")
-        if error is not None and not isinstance(error, Mapping):
-            raise ValueError("error must be a mapping or None")
-        if new_state in ("QUEUED", "SENDING", "SENT") and error is not None:
-            raise ValueError(f"Delivery state {new_state} cannot carry an error")
+        validate_transition_delivery_args(
+            expected_states=expected_states,
+            new_state=new_state,
+            error=error,
+        )
 
         delivery_id_str = canon_uuid(delivery_id)
         now = datetime.now(UTC).isoformat()
@@ -630,31 +485,21 @@ class ReportDeliveryMixin:
             rows = db.execute(
                 f"""{_DELIVERY_SELECT}
                 WHERE d.workspace_id=? AND d.report_id=?
-                ORDER BY d.created_at ASC, d.rowid ASC""",
+                ORDER BY d.created_at ASC, COALESCE(d.seq, 0) ASC, d.id ASC""",
                 (scope, canon_uuid(report_id)),
             ).fetchall()
         return [_format_delivery_row(row) for row in rows]
 
     def recover_deliveries_on_startup(self) -> dict[str, list[str]]:
         """Mark interrupted SENDING deliveries as UNKNOWN and stale QUEUED as FAILED; never auto-resend on restart."""
-        unknown_err = encoded(
-            {
-                "code": "DELIVERY_INTERRUPTED_UNKNOWN",
-                "message": "寄送途中服務中斷，無法確認郵件伺服器是否已接受此封信件，請先確認收件匣後再決定是否重新寄送",
-            }
-        )
-        failed_err = encoded(
-            {
-                "code": "DELIVERY_INTERRUPTED_BEFORE_SEND",
-                "message": "服務重啟時此筆寄送尚未送出，已取消自動補寄，請由管理者明確重新發起",
-            }
-        )
+        unknown_err = encoded(DELIVERY_INTERRUPTED_UNKNOWN_ERROR)
+        failed_err = encoded(DELIVERY_INTERRUPTED_BEFORE_SEND_ERROR)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             unknown_ids = [
                 row["id"]
                 for row in db.execute(
-                    "SELECT id FROM deliveries WHERE state='SENDING' ORDER BY created_at ASC, id ASC"
+                    "SELECT id FROM deliveries WHERE state='SENDING' ORDER BY created_at ASC, COALESCE(seq, 0) ASC, id ASC"
                 ).fetchall()
             ]
             if unknown_ids:
@@ -665,7 +510,7 @@ class ReportDeliveryMixin:
             failed_ids = [
                 row["id"]
                 for row in db.execute(
-                    "SELECT id FROM deliveries WHERE state='QUEUED' ORDER BY created_at ASC, id ASC"
+                    "SELECT id FROM deliveries WHERE state='QUEUED' ORDER BY created_at ASC, COALESCE(seq, 0) ASC, id ASC"
                 ).fetchall()
             ]
             if failed_ids:

@@ -390,95 +390,31 @@ class AuthService:
         self, info: GoogleUserInfo, *, revoke_token: str | None = None
     ) -> tuple[dict[str, Any], str]:
         now_dt = datetime.now(UTC)
-        now = now_dt.isoformat()
         expires_at = (now_dt + timedelta(seconds=self.session_ttl_seconds)).isoformat()
         raw_token = secrets.token_urlsafe(32)
         token_hash = hash_session_token(raw_token)
-        session_id = str(uuid4())
-
-        with self.repository.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if revoke_token and isinstance(revoke_token, str):
-                old_hash = hash_session_token(revoke_token)
-                db.execute(
-                    "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
-                    (now, old_hash),
-                )
-            existing = db.execute(
-                "SELECT id, workspace_id FROM users WHERE google_sub=?",
-                (info.sub,),
-            ).fetchone()
-            if existing is None:
-                user_id = str(uuid4())
-                workspace_id = str(uuid4())
-                db.execute(
-                    "INSERT INTO workspaces(id, kind, created_at) VALUES (?, 'ACCOUNT', ?)",
-                    (workspace_id, now),
-                )
-                db.execute(
-                    """INSERT INTO users(id, google_sub, email, name, picture_url, workspace_id, created_at, updated_at)
-                    VALUES (?,?,?,?,?,?,?,?)""",
-                    (user_id, info.sub, info.email, info.name, info.picture_url, workspace_id, now, now),
-                )
-            else:
-                user_id = existing["id"]
-                workspace_id = existing["workspace_id"]
-                db.execute(
-                    "UPDATE users SET email=?, name=?, picture_url=?, updated_at=? WHERE id=?",
-                    (info.email, info.name, info.picture_url, now, user_id),
-                )
-
-            db.execute(
-                """INSERT INTO auth_sessions(id, token_hash, user_id, workspace_id, created_at, expires_at, revoked_at)
-                VALUES (?,?,?,?,?,?,NULL)""",
-                (session_id, token_hash, user_id, workspace_id, now, expires_at),
-            )
-
-        return (
-            {
-                "sessionId": session_id,
-                "userId": user_id,
-                "workspaceId": workspace_id,
-                "email": info.email,
-                "name": info.name,
-                "pictureUrl": info.picture_url,
-            },
-            raw_token,
+        revoke_hash = hash_session_token(revoke_token) if revoke_token and isinstance(revoke_token, str) else None
+        user = self.repository.upsert_google_user_and_create_session(
+            google_sub=info.sub,
+            email=info.email,
+            name=info.name,
+            picture_url=info.picture_url,
+            token_hash=token_hash,
+            expires_at=expires_at,
+            revoke_token_hash=revoke_hash,
         )
+        return user, raw_token
 
     def resolve_session(self, raw_token: str | None) -> dict[str, Any] | None:
         if not raw_token or not isinstance(raw_token, str):
             return None
         token_hash = hash_session_token(raw_token)
         now = datetime.now(UTC).isoformat()
-        with self.repository.connect() as db:
-            row = db.execute(
-                """SELECT s.id AS session_id, s.user_id, s.workspace_id, s.expires_at,
-                          u.email, u.name, u.picture_url
-                FROM auth_sessions s
-                JOIN users u ON u.id = s.user_id
-                WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?""",
-                (token_hash, now),
-            ).fetchone()
-        if row is None:
-            return None
-        return {
-            "sessionId": row["session_id"],
-            "userId": row["user_id"],
-            "workspaceId": row["workspace_id"],
-            "email": row["email"],
-            "name": row["name"],
-            "pictureUrl": row["picture_url"],
-        }
+        return self.repository.get_auth_session_by_hash(token_hash, now=now)
 
     def revoke_session(self, raw_token: str | None) -> bool:
         if not raw_token or not isinstance(raw_token, str):
             return False
         token_hash = hash_session_token(raw_token)
         now = datetime.now(UTC).isoformat()
-        with self.repository.connect() as db:
-            cursor = db.execute(
-                "UPDATE auth_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
-                (now, token_hash),
-            )
-            return cursor.rowcount > 0
+        return self.repository.revoke_auth_session(token_hash, now=now)

@@ -13,7 +13,7 @@
 | 排班規則、硬條件與公平性順位 | [舒適公平型](openspec/specs/comfort-scheduling/spec.md)、[時數達標型的待定範圍](openspec/specs/release-scope/spec.md) |
 | 操作流程、API 行為、資料欄位與保存規則 | [設定與輸入](openspec/specs/configuration-ui/spec.md)、[班表與報告](openspec/specs/schedule-view/spec.md)、[後端技術規格](openspec/specs/scheduling-service/spec.md)、[資料契約](openspec/specs/schedule-data/spec.md) |
 | 帳號認證、安全防護與維運監控 | [使用者認證與帳號刪除](openspec/specs/user-auth/spec.md)、[服務維運與安全](openspec/specs/service-operations/spec.md) |
-| 診所實際填值、雲端部署成本與後續版本需求 | [診所輸入參數](docs/clinic-profile.md)、[診所驗收情境](openspec/specs/clinic-acceptance-profile/spec.md)、[雲端部署選型與月成本試算](docs/cloud-deployment-cost.md)、[未來開發方向](openspec/specs/release-scope/spec.md) |
+| 診所實際填值、雲端部署成本與後續版本需求 | [診所輸入參數](docs/clinic-profile.md)、[診所驗收情境](openspec/specs/clinic-acceptance-profile/spec.md)、[雲端部署選型與月成本試算](docs/cloud-deployment-cost.md)、[發布與回滾手冊](docs/release-runbook.md)、[未來開發方向](openspec/specs/release-scope/spec.md) |
 | 規格歸屬、提案狀態、舊系統資料如何引用 | [規格撰寫與更新規則](docs/spec-writing.md) |
 
 ## 規格與索引維護

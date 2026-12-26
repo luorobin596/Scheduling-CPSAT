@@ -35,8 +35,15 @@ from .ops import SecurityAndObservabilityMiddleware, TrustedProxyMiddleware, ini
 from .policy import default_presentation
 from .report_service import ReportService
 from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_HEADER_CSP, ReportTemplateVersion
-from .repository import Conflict, NotFound, Repository
+from .repository import Conflict, NotFound, Repository, create_repository
 from .runner import RunExecutor
+
+try:
+    import psycopg
+    from psycopg_pool import PoolTimeout as PsycopgPoolTimeout
+except ImportError:  # pragma: no cover - psycopg is installed in all standard environments
+    psycopg = None  # type: ignore[assignment]
+    PsycopgPoolTimeout = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +133,12 @@ def draft(month):
     }
 
 
-def error(status, code, message, details=()):
-    return JSONResponse({"error": {"code": code, "message": message, "details": list(details)}}, status_code=status)
+def error(status, code, message, details=(), *, headers: dict[str, str] | None = None):
+    return JSONResponse(
+        {"error": {"code": code, "message": message, "details": list(details)}},
+        status_code=status,
+        headers=headers,
+    )
 
 
 def _is_cookie_secure(request: Request, cookie_secure: bool | None = None) -> bool:
@@ -293,7 +304,7 @@ def create_app(
     email_enabled = cfg.email_delivery_enabled if email_delivery_enabled is None else bool(email_delivery_enabled)
     init_sentry_if_configured(cfg.sentry_dsn)
 
-    storage: Repository | None = None
+    storage: Any = None
     auth_service_ref: AuthService | None = None
     guest_store_ref: EphemeralGuestStore | None = None
     executor_ref: RunExecutor | None = None
@@ -301,10 +312,18 @@ def create_app(
     guest_report_service_ref: ReportService | None = None
     delivery_service_ref: DeliveryService | None = None
 
-    def repository() -> Repository:
+    def repository() -> Any:
         nonlocal storage
         if storage is None:
-            storage = Repository(database or cfg.data_dir / "scheduling.sqlite3")
+            if database is not None:
+                storage = create_repository(database, database_url_direct=cfg.database_url_direct)
+            elif cfg.database_url:
+                storage = create_repository(
+                    database_url=cfg.database_url,
+                    database_url_direct=cfg.database_url_direct,
+                )
+            else:
+                storage = create_repository(cfg.data_dir / "scheduling.sqlite3")
             app.state.repository = storage
         return storage
 
@@ -442,6 +461,8 @@ def create_app(
                 deliv_svc.stop()
             g_rep_svc.stop()
             rep_svc.stop()
+            if hasattr(repo, "close"):
+                repo.close()
 
     app = FastAPI(title="診所排班", lifespan=lifespan)
     app.state.config = cfg
@@ -482,8 +503,21 @@ def create_app(
     @app.exception_handler(sqlite3.OperationalError)
     async def database_error(request, exc):
         if getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            return error(503, "DATABASE_BUSY", "資料庫忙碌，請重試")
+            return error(503, "DATABASE_BUSY", "資料庫忙碌，請重試", headers={"Retry-After": "2"})
         return error(500, "INTERNAL_ERROR", "資料庫操作失敗")
+
+    if psycopg is not None:
+        @app.exception_handler(psycopg.OperationalError)
+        @app.exception_handler(psycopg.InterfaceError)
+        async def postgres_transient_error(request, exc):
+            logger.warning("PostgreSQL transient error (%s) on %s", type(exc).__name__, request.url.path)
+            return error(503, "DATABASE_BUSY", "資料庫忙碌或連線逾時，請稍後重試", headers={"Retry-After": "2"})
+
+    if PsycopgPoolTimeout is not None:
+        @app.exception_handler(PsycopgPoolTimeout)
+        async def postgres_pool_timeout(request, exc):
+            logger.warning("PostgreSQL pool timeout on %s", request.url.path)
+            return error(503, "DATABASE_BUSY", "資料庫忙碌或連線逾時，請稍後重試", headers={"Retry-After": "2"})
 
     @app.exception_handler(Exception)
     async def unhandled_exception(request, exc):
@@ -1173,33 +1207,36 @@ def create_app(
             raise NotFound("DELIVERY_NOT_FOUND")
         return JSONResponse({"data": _format_delivery_view(item)}, headers={"Cache-Control": "no-store"})
 
+    web_dist = cfg.web_dist_dir
+    index_html = web_dist / "index.html"
+
     @app.get("/settings", include_in_schema=False)
     def settings():
-        return FileResponse(ROOT / "web/dist/index.html")
+        return FileResponse(index_html)
 
     @app.get("/runs", include_in_schema=False)
     @app.get("/runs/{run_id}", include_in_schema=False)
     def runs_page(run_id: str | None = None):
-        return FileResponse(ROOT / "web/dist/index.html")
+        return FileResponse(index_html)
 
     @app.get("/schedules", include_in_schema=False)
     @app.get("/schedules/{run_id}", include_in_schema=False)
     def schedules_page(run_id: str | None = None):
-        return FileResponse(ROOT / "web/dist/index.html")
+        return FileResponse(index_html)
 
     @app.get("/staffing-guide", include_in_schema=False)
     def staffing_guide_page():
-        return FileResponse(ROOT / "web/dist/index.html")
+        return FileResponse(index_html)
 
     @app.get("/privacy", include_in_schema=False)
     def privacy_page():
-        return FileResponse(ROOT / "web/dist/index.html")
+        return FileResponse(index_html)
 
     @app.get("/terms", include_in_schema=False)
     def terms_page():
-        return FileResponse(ROOT / "web/dist/index.html")
+        return FileResponse(index_html)
 
-    app.mount("/", StaticFiles(directory=ROOT / "web/dist", html=True, check_dir=False), name="web")
+    app.mount("/", StaticFiles(directory=web_dist, html=True, check_dir=False), name="web")
     return app
 
 
