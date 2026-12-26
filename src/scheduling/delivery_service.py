@@ -6,7 +6,8 @@ executes SMTP I/O outside any SQLite transaction, and never auto-resends on rest
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import threading
 from typing import Any, Literal
@@ -26,6 +27,7 @@ from .repository import Conflict, NotFound, Repository
 logger = logging.getLogger(__name__)
 
 _SubmitOutcome = Literal["submitted", "already_scheduled", "stopping"]
+_MAX_CANCELLED_DELIVERY_IDS = 1024
 
 
 class DeliveryService:
@@ -45,6 +47,8 @@ class DeliveryService:
         self._executor: ThreadPoolExecutor | None = None
         self._stopping = False
         self._scheduled_ids: set[str] = set()
+        self._futures_by_scope: dict[str, dict[str, Future[None]]] = {}
+        self._cancelled_delivery_ids: OrderedDict[str, None] = OrderedDict()
         self.last_recovery: dict[str, list[str]] | None = None
 
     def start(self) -> dict[str, list[str]]:
@@ -52,6 +56,8 @@ class DeliveryService:
         with self._lock:
             self._stopping = False
             self._scheduled_ids.clear()
+            self._futures_by_scope.clear()
+            self._cancelled_delivery_ids.clear()
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(
                     max_workers=self._max_workers,
@@ -69,6 +75,22 @@ class DeliveryService:
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=False)
 
+    def cancel_workspace_deliveries(self, scope: str) -> int:
+        """Cancel queued futures for a deleted workspace and mark in-flight ones skipped before SMTP I/O."""
+        cancelled = 0
+        with self._lock:
+            scope_futures = self._futures_by_scope.pop(scope, {})
+            for delivery_id, fut in scope_futures.items():
+                if fut.cancel():
+                    self._scheduled_ids.discard(delivery_id)
+                else:
+                    self._cancelled_delivery_ids[delivery_id] = None
+                    self._cancelled_delivery_ids.move_to_end(delivery_id)
+                cancelled += 1
+            while len(self._cancelled_delivery_ids) > _MAX_CANCELLED_DELIVERY_IDS:
+                self._cancelled_delivery_ids.popitem(last=False)
+        return cancelled
+
     def _is_stopping(self) -> bool:
         with self._lock:
             return self._stopping
@@ -85,10 +107,11 @@ class DeliveryService:
                     thread_name_prefix="scheduling-delivery",
                 )
             try:
-                self._executor.submit(self._execute_delivery, scope, delivery_id, report_id, recipient)
+                fut = self._executor.submit(self._execute_delivery, scope, delivery_id, report_id, recipient)
             except RuntimeError:
                 return "stopping"
             self._scheduled_ids.add(delivery_id)
+            self._futures_by_scope.setdefault(scope, {})[delivery_id] = fut
             return "submitted"
 
     def create_and_dispatch(
@@ -158,6 +181,11 @@ class DeliveryService:
 
     def _execute_delivery(self, scope: str, delivery_id: str, report_id: str, recipient: str) -> None:
         try:
+            with self._lock:
+                if delivery_id in self._cancelled_delivery_ids:
+                    self._cancelled_delivery_ids.pop(delivery_id, None)
+                    return
+
             # 1. Atomically claim QUEUED -> SENDING before any external I/O.
             try:
                 self.repository.transition_delivery_state(
@@ -206,7 +234,13 @@ class DeliveryService:
                 )
                 return
 
-            # 3. Execute SMTP send outside any SQLite transaction.
+            # 3. Second cancellation check immediately before external SMTP I/O.
+            with self._lock:
+                if delivery_id in self._cancelled_delivery_ids:
+                    self._cancelled_delivery_ids.pop(delivery_id, None)
+                    return
+
+            # Execute SMTP send outside any SQLite transaction.
             try:
                 self._mail_sender.send(msg)
             except MailNotConfiguredError as exc:
@@ -256,6 +290,12 @@ class DeliveryService:
         finally:
             with self._lock:
                 self._scheduled_ids.discard(delivery_id)
+                self._cancelled_delivery_ids.pop(delivery_id, None)
+                scope_map = self._futures_by_scope.get(scope)
+                if scope_map is not None:
+                    scope_map.pop(delivery_id, None)
+                    if not scope_map:
+                        self._futures_by_scope.pop(scope, None)
 
     def _mark_terminal(
         self,

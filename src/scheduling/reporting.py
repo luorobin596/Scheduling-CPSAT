@@ -50,7 +50,15 @@ _PRINT_SCRIPT_CSP_HASH = (
     + base64.b64encode(hashlib.sha256(_PRINT_SCRIPT_BODY.encode("utf-8")).digest()).decode("ascii")
     + "'"
 )
-REPORT_HTML_CSP = f"default-src 'none'; style-src 'unsafe-inline'; script-src {_PRINT_SCRIPT_CSP_HASH};"
+REPORT_HTML_HEADER_CSP = (
+    f"default-src 'none'; style-src 'unsafe-inline'; script-src {_PRINT_SCRIPT_CSP_HASH}; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
+)
+REPORT_HTML_META_CSP = (
+    f"default-src 'none'; style-src 'unsafe-inline'; script-src {_PRINT_SCRIPT_CSP_HASH}; "
+    "base-uri 'none'; form-action 'none';"
+)
+REPORT_HTML_CSP = REPORT_HTML_HEADER_CSP
 
 
 class ReportRenderError(RuntimeError):
@@ -1334,7 +1342,7 @@ def render_report_html(report_data: Mapping[str, Any]) -> str:
     try:
         return _REPORT_TEMPLATE.render(
             **dict(report_data),
-            report_csp=REPORT_HTML_CSP,
+            report_csp=REPORT_HTML_META_CSP,
             print_script=_PRINT_SCRIPT_BODY,
         )
     except Exception as exc:

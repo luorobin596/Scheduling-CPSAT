@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from "react";
-import {useAuth} from "./auth";
+import {notifyIfUnauthorized, useAuth} from "./auth";
 import {
   formatElapsedMs,
   isTerminalJobState,
@@ -67,6 +67,7 @@ export function RunStatus({runId, onNavigate}: Props) {
         }
         if (!active || abort.signal.aborted) return;
 
+        if (notifyIfUnauthorized(response)) return;
         if (response.status === 404 || response.status === 400 || response.status === 422) {
           setTerminalError(
             response.status === 404

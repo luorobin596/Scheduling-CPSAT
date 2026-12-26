@@ -50,6 +50,7 @@ def smtp_live_server(tmp_path):
         env = {
             **os.environ,
             "SCHEDULING_DATA_DIR": str(data_dir),
+            "SCHEDULING_EMAIL_DELIVERY_ENABLED": "1",
             "PYTHONPATH": os.pathsep.join(pp_parts),
             "SMTP_HOST": smtp.host,
             "SMTP_PORT": str(smtp.port),
@@ -94,6 +95,71 @@ def smtp_live_server(tmp_path):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+@pytest.fixture()
+def email_enabled_no_smtp_server(tmp_path):
+    """Dedicated local uvicorn with email delivery enabled but SMTP env vars cleared."""
+    root = Path(__file__).resolve().parents[2]
+    data_dir = tmp_path / "email_no_smtp_data"
+    data_dir.mkdir()
+    port = _reserve_port()
+    url = f"http://127.0.0.1:{port}"
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [str(root), str(root / "src")]
+    if existing_pp:
+        pp_parts.append(existing_pp)
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_SECURITY")
+    }
+    env.update(
+        {
+            "SCHEDULING_DATA_DIR": str(data_dir),
+            "SCHEDULING_EMAIL_DELIVERY_ENABLED": "1",
+            "PYTHONPATH": os.pathsep.join(pp_parts),
+        }
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "tests.browser.test_server:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "error",
+        ],
+        cwd=str(root),
+        env=env,
+    )
+    try:
+        deadline = monotonic() + 15
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Email-enabled no-SMTP server exited prematurely with code {proc.returncode}")
+            try:
+                with urlopen(f"{url}/api/auth/me", timeout=1) as resp:
+                    if resp.status == 200:
+                        break
+            except (URLError, OSError):
+                pass
+            if monotonic() > deadline:
+                raise RuntimeError("Email-enabled no-SMTP server did not start in time")
+            sleep(0.05)
+        yield url, data_dir / "scheduling.sqlite3"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend(page, smtp_live_server):
@@ -218,8 +284,9 @@ def test_browser_deliver_historical_version_idempotent_retry_and_explicit_resend
     expect(report_panel).to_contain_text("本版寄送紀錄（共 0 筆）", timeout=10000)
 
 
-def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, live_url, live_db_path):
-    login_fresh_account(page, live_url, live_db_path)
+def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, email_enabled_no_smtp_server):
+    url, db_path = email_enabled_no_smtp_server
+    login_fresh_account(page, url, db_path)
     month = "2030-01"
     cfg = _make_browser_schedule_config(
         month=month,
@@ -228,9 +295,9 @@ def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, live_ur
         staff1_leave_days=[],
         mon_a_target=2,
     )
-    _, run_info = _save_and_publish_run(page, live_url, cfg, base_config_id=None, seed=71)
+    _, run_info = _save_and_publish_run(page, url, cfg, base_config_id=None, seed=71)
 
-    page.goto(f"{live_url}/schedules/{run_info['runId']}?month={month}")
+    page.goto(f"{url}/schedules/{run_info['runId']}?month={month}")
     report_panel = page.get_by_role("region", name="本版報告與列印")
     expect(report_panel.get_by_role("link", name="列印／另存 PDF")).to_be_visible(timeout=20000)
 
@@ -243,3 +310,33 @@ def test_browser_unconfigured_smtp_keeps_schedule_and_print_usable(page, live_ur
     expect(page.locator("table.schedule-table thead")).to_contain_text("林未設信箱")
     expect(report_panel.get_by_role("link", name="開啟本版網頁報告")).to_be_visible()
     expect(report_panel.get_by_role("link", name="列印／另存 PDF")).to_be_visible()
+
+
+def test_browser_email_delivery_hidden_and_403_by_default(page, live_url, live_db_path):
+    login_fresh_account(page, live_url, live_db_path)
+    month = "2030-02"
+    cfg = _make_browser_schedule_config(
+        month=month,
+        staff1_name="林預設關閉寄送",
+        peds_color="#cc0000",
+        staff1_leave_days=[],
+        mon_a_target=2,
+    )
+    _, run_info = _save_and_publish_run(page, live_url, cfg, base_config_id=None, seed=72)
+
+    page.goto(f"{live_url}/schedules/{run_info['runId']}?month={month}")
+    report_panel = page.get_by_role("region", name="本版報告與列印")
+    expect(report_panel.get_by_role("link", name="開啟本版網頁報告")).to_be_visible(timeout=20000)
+    expect(report_panel.get_by_role("link", name="列印／另存 PDF")).to_be_visible()
+
+    # Entire delivery panel is hidden when email delivery feature flag is off
+    expect(report_panel.get_by_label("收件人信箱")).to_have_count(0)
+    expect(report_panel.get_by_role("button", name="寄送本版報告")).to_have_count(0)
+
+    # Direct API call deterministically returns 403 FEATURE_DISABLED
+    rep_href = report_panel.get_by_role("link", name="開啟本版網頁報告").get_attribute("href")
+    assert rep_href is not None
+    report_id = rep_href.rstrip("/").split("/")[-1]
+    resp = page.request.get(f"{live_url}/api/reports/{report_id}/deliveries")
+    assert resp.status == 403
+    assert resp.json()["error"]["code"] == "FEATURE_DISABLED"

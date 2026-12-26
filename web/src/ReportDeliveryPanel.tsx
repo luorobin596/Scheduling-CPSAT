@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState, type FormEvent} from "react";
+import {notifyIfUnauthorized} from "./auth";
 import {deliveryStateLabel, type DeliveryItem, type ReportSummary} from "./runs";
 
 type DeliveryEnvelope = {
@@ -70,6 +71,7 @@ export function ReportDeliveryPanel({report, formatCreatedAt}: Props) {
     setDeliveriesLoading(true);
     fetch(`/api/reports/${encodeURIComponent(reportId)}/deliveries`, {signal: abort.signal})
       .then(async response => {
+        if (notifyIfUnauthorized(response)) return;
         const body = (await response.json().catch(() => null)) as DeliveryListEnvelope | null;
         if (abort.signal.aborted || !mountedRef.current) return;
         if (response.ok && body?.data) {
@@ -109,7 +111,8 @@ export function ReportDeliveryPanel({report, formatCreatedAt}: Props) {
         fetch(`/api/reports/${encodeURIComponent(reportId)}/deliveries`, {signal: currentAbort.signal})
           .then(async response => {
             if (!active || !mountedRef.current) return;
-            if (response.status === 404) return;
+            if (notifyIfUnauthorized(response)) return;
+            if (response.status === 404 || response.status === 403) return;
             if (!response.ok) {
               scheduleNext();
               return;
@@ -181,6 +184,7 @@ export function ReportDeliveryPanel({report, formatCreatedAt}: Props) {
         body: JSON.stringify({recipient: trimmed}),
         signal: abort.signal,
       });
+      if (notifyIfUnauthorized(response)) return;
       const body = (await response.json().catch(() => null)) as DeliveryEnvelope | null;
       if (abort.signal.aborted || !mountedRef.current) return;
       if (!response.ok || !body?.data) {

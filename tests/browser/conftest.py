@@ -222,11 +222,19 @@ def seed_split_config(page, live_url: str, config: dict, *, save_leave: bool = F
     from scheduling.contracts import split_configuration
 
     clinic_raw, leave_raw = split_configuration(config)
-    resp = page.request.put(f"{live_url}/api/clinic-settings", data={"clinicSettings": clinic_raw})
+    resp = page.request.put(
+        f"{live_url}/api/clinic-settings",
+        headers={"Origin": live_url},
+        data={"clinicSettings": clinic_raw},
+    )
     assert resp.ok, resp.text()
     clinic_data = resp.json()["data"]
     if save_leave or leave_raw["closedDates"] or leave_raw["requests"]:
-        leave_resp = page.request.put(f"{live_url}/api/monthly-leaves", data={"monthlyLeave": leave_raw})
+        leave_resp = page.request.put(
+            f"{live_url}/api/monthly-leaves",
+            headers={"Origin": live_url},
+            data={"monthlyLeave": leave_raw},
+        )
         assert leave_resp.ok, leave_resp.text()
     return clinic_data
 

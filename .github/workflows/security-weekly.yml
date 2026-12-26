@@ -1,0 +1,57 @@
+name: Weekly Security Audit
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-audit:
+    name: Full Frontend & Python Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Full frontend audit (including dev dependencies)
+        id: npm_audit
+        continue-on-error: true
+        run: |
+          npm --prefix web audit --package-lock-only --audit-level=moderate
+
+      - name: Install uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Full Python audit (including dev dependencies)
+        id: py_audit
+        continue-on-error: true
+        run: |
+          uv export --frozen --no-emit-project -o requirements-all.txt
+          trap 'rm -f requirements-all.txt' EXIT
+          uvx --from pip-audit==2.10.1 pip-audit -r requirements-all.txt --no-deps --disable-pip
+
+      - name: Summarize weekly audit results and gate
+        run: |
+          {
+            echo "## Weekly Dependency Security Audit"
+            echo "- Frontend (npm audit, moderate+): ${{ steps.npm_audit.outcome }}"
+            echo "- Python (pip-audit): ${{ steps.py_audit.outcome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.npm_audit.outcome }}" != "success" ] || [ "${{ steps.py_audit.outcome }}" != "success" ]; then
+            echo "One or more dependency audits reported findings." >&2
+            exit 1
+          fi

@@ -1,0 +1,225 @@
+"""Centralized environment configuration for the scheduling web service."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import ipaddress
+import os
+from pathlib import Path
+import secrets
+from urllib.parse import urlparse
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
+MIN_SESSION_TTL_SECONDS = 60
+MAX_SESSION_TTL_SECONDS = 60 * 60 * 24 * 90
+DEFAULT_SUPPORT_EMAIL = "support@clinic-scheduling.example"
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_bool_env(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in ("1", "true", "yes"):
+        return True
+    if cleaned in ("0", "false", "no"):
+        return False
+    raise ValueError(f"Invalid boolean environment value: {raw!r}")
+
+
+def _format_normalized_origin(parsed) -> str | None:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.hostname.lower()
+    if any(ch.isspace() for ch in host):
+        return None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def normalize_origin(raw: str | None, *, allow_trailing_slash: bool = False) -> str | None:
+    """Strictly normalize an HTTP(S) origin; rejects userinfo, paths, queries, and fragments."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    if allow_trailing_slash:
+        if parsed.path not in ("", "/"):
+            return None
+    elif parsed.path:
+        return None
+    return _format_normalized_origin(parsed)
+
+
+def extract_origin_from_url(raw: str | None) -> str | None:
+    """Extract normalized HTTP(S) origin from a full URL (e.g. Referer or redirect URI); rejects userinfo."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return None
+    parsed = urlparse(cleaned)
+    return _format_normalized_origin(parsed)
+
+
+def _parse_trusted_proxies(raw: str | None) -> tuple[IPNetwork, ...]:
+    if not raw or not raw.strip():
+        return ()
+    networks: list[IPNetwork] = []
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry:
+            continue
+        if entry == "*":
+            raise ValueError("SCHEDULING_TRUSTED_PROXIES must not contain wildcard '*'")
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid CIDR entry in SCHEDULING_TRUSTED_PROXIES: {entry!r}") from exc
+        if net.prefixlen == 0:
+            raise ValueError(f"SCHEDULING_TRUSTED_PROXIES must not contain /0 catch-all network: {entry!r}")
+        networks.append(net)
+    return tuple(networks)
+
+
+def _parse_allowed_origins(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return ()
+    origins: list[str] = []
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry:
+            continue
+        normalized = normalize_origin(entry, allow_trailing_slash=True)
+        if normalized is None:
+            raise ValueError(f"Invalid origin entry in SCHEDULING_ALLOWED_ORIGINS: {entry!r}")
+        if normalized not in origins:
+            origins.append(normalized)
+    return tuple(origins)
+
+
+def parse_session_ttl_seconds(raw: str | None) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return DEFAULT_SESSION_TTL_SECONDS
+    if not (cleaned.isascii() and cleaned.isdigit()):
+        raise ValueError(f"Invalid SESSION_TTL_SECONDS: {raw!r}")
+    value = int(cleaned)
+    if value < MIN_SESSION_TTL_SECONDS or value > MAX_SESSION_TTL_SECONDS:
+        raise ValueError(
+            f"SESSION_TTL_SECONDS must be between {MIN_SESSION_TTL_SECONDS} and {MAX_SESSION_TTL_SECONDS}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    data_dir: Path
+    cookie_secure: bool | None
+    public_origin: str | None
+    allowed_origins: tuple[str, ...]
+    trusted_proxies: tuple[IPNetwork, ...]
+    trust_cf_header: bool
+    session_secret: str
+    session_ttl_seconds: int
+    email_delivery_enabled: bool
+    sentry_dsn: str | None
+    google_client_id: str
+    google_client_secret: str
+    google_redirect_uri: str
+    support_email: str = DEFAULT_SUPPORT_EMAIL
+    readyz_deep_token: str | None = None
+
+
+def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
+    env = os.environ if environ is None else environ
+
+    data_dir_raw = (env.get("SCHEDULING_DATA_DIR") or "").strip()
+    data_dir = Path(data_dir_raw) if data_dir_raw else ROOT / "data"
+
+    # Prefer SCHEDULING_COOKIE_SECURE, fall back to legacy COOKIE_SECURE.
+    cookie_secure = parse_bool_env(env.get("SCHEDULING_COOKIE_SECURE"))
+    if cookie_secure is None:
+        cookie_secure = parse_bool_env(env.get("COOKIE_SECURE"))
+
+    public_origin_raw = (env.get("SCHEDULING_PUBLIC_ORIGIN") or "").strip()
+    public_origin: str | None = None
+    if public_origin_raw:
+        public_origin = normalize_origin(public_origin_raw, allow_trailing_slash=True)
+        if public_origin is None:
+            raise ValueError(f"Invalid SCHEDULING_PUBLIC_ORIGIN: {public_origin_raw!r}")
+
+    allowed_origins = _parse_allowed_origins(env.get("SCHEDULING_ALLOWED_ORIGINS"))
+    trusted_proxies = _parse_trusted_proxies(env.get("SCHEDULING_TRUSTED_PROXIES"))
+    trust_cf_header = bool(parse_bool_env(env.get("SCHEDULING_TRUST_CF_HEADER")))
+
+    google_client_id = (env.get("GOOGLE_CLIENT_ID") or "").strip()
+    google_client_secret = (env.get("GOOGLE_CLIENT_SECRET") or "").strip()
+    google_redirect_uri = (env.get("GOOGLE_REDIRECT_URI") or "").strip()
+    support_email = (env.get("SCHEDULING_SUPPORT_EMAIL") or "").strip() or DEFAULT_SUPPORT_EMAIL
+    readyz_deep_token = (env.get("SCHEDULING_READYZ_DEEP_TOKEN") or "").strip() or None
+
+    session_secret_raw = (env.get("SCHEDULING_SESSION_SECRET") or "").strip()
+    is_https_prod = bool(public_origin and public_origin.startswith("https://"))
+    if is_https_prod:
+        if len(session_secret_raw) < 16:
+            raise ValueError(
+                "SCHEDULING_SESSION_SECRET must be set (>= 16 chars) when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+        if cookie_secure is False:
+            raise ValueError(
+                "COOKIE_SECURE / SCHEDULING_COOKIE_SECURE cannot be false when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+        if google_client_id and google_client_secret:
+            redirect_origin = extract_origin_from_url(google_redirect_uri)
+            if not google_redirect_uri or redirect_origin != public_origin:
+                raise ValueError(
+                    "GOOGLE_REDIRECT_URI must be set and match SCHEDULING_PUBLIC_ORIGIN when OAuth is enabled over https://"
+                )
+        if "@" not in support_email or support_email.lower().endswith(".example"):
+            raise ValueError(
+                "SCHEDULING_SUPPORT_EMAIL must be a valid non-.example address when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+
+    session_secret = session_secret_raw or secrets.token_urlsafe(32)
+    session_ttl_seconds = parse_session_ttl_seconds(env.get("SESSION_TTL_SECONDS"))
+
+    email_delivery_enabled = bool(parse_bool_env(env.get("SCHEDULING_EMAIL_DELIVERY_ENABLED")))
+    sentry_dsn = (env.get("SENTRY_DSN") or "").strip() or None
+
+    return AppConfig(
+        data_dir=data_dir,
+        cookie_secure=cookie_secure,
+        public_origin=public_origin,
+        allowed_origins=allowed_origins,
+        trusted_proxies=trusted_proxies,
+        trust_cf_header=trust_cf_header,
+        session_secret=session_secret,
+        session_ttl_seconds=session_ttl_seconds,
+        email_delivery_enabled=email_delivery_enabled,
+        sentry_dsn=sentry_dsn,
+        google_client_id=google_client_id,
+        google_client_secret=google_client_secret,
+        google_redirect_uri=google_redirect_uri,
+        support_email=support_email,
+        readyz_deep_token=readyz_deep_token,
+    )

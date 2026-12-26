@@ -231,3 +231,40 @@ th,td {padding: .5rem; border: 1px solid #c5d2ca; text-align: center; vertical-a
 .guide-row-observed td {background: #fffdf5;}
 .guide-notes {display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem;}
 .guide-note-item {background: #f6f8f5; border: 1px solid #d5e0da; border-radius: .45rem; padding: .9rem 1.05rem;}
+.app-shell {display: flex; flex-direction: column; min-height: 100dvh;}
+.app-shell > main {flex: 1 0 auto; width: 100%; box-sizing: border-box;}
+.account-menu-wrap {position: relative; display: inline-flex; align-items: center;}
+.account-menu-trigger {display: inline-flex; align-items: center; gap: .5rem;}
+.account-menu-trigger .auth-user-label {color: #164b41;}
+.account-menu-popover {position: absolute; top: calc(100% + .4rem); right: 0; min-width: 14rem; background: white; color: #193e39; border: 1px solid #aac2b8; border-radius: .5rem; box-shadow: 0 8px 24px rgba(0, 0, 0, .16); padding: .35rem 0; z-index: 40;}
+.account-menu-header {display: flex; flex-direction: column; gap: .15rem; padding: .5rem .9rem; border-bottom: 1px solid #e2ebe7; font-size: .86rem; color: #3d5a54; word-break: break-all;}
+.account-menu-header strong {color: #174d43; font-size: .92rem;}
+.account-menu-item {display: block; width: 100%; text-align: left; background: transparent; color: #193e39; border: 0; border-radius: 0; padding: .55rem .9rem; font-weight: 600;}
+.account-menu-item:hover:not(:disabled) {background: #eef3f0;}
+.account-menu-sep {border: 0; border-top: 1px solid #d5e0da; margin: .25rem 0;}
+.account-menu-danger {color: #b91c1c;}
+.account-menu-danger:hover:not(:disabled) {background: #fdecea; color: #991b1b;}
+.modal-backdrop {position: fixed; inset: 0; background: rgba(15, 23, 42, .52); display: grid; place-items: center; padding: 1rem; z-index: 100;}
+dialog.delete-account-dialog {background: white; color: #193e39; border: 2px solid #b91c1c; border-radius: .6rem; max-width: 30rem; width: calc(100% - 2rem); padding: 0; box-shadow: 0 18px 40px rgba(0, 0, 0, .25);}
+dialog.delete-account-dialog::backdrop {background: rgba(15, 23, 42, .52);}
+.delete-account-dialog-inner {padding: 1.35rem 1.5rem;}
+.delete-account-dialog h2 {margin: 0 0 .75rem; font-size: 1.25rem; color: #991b1b;}
+.delete-account-dialog p {line-height: 1.6; margin: .5rem 0;}
+.delete-account-note {background: #f0f9ff; border: 1px solid #bae6fd; border-radius: .4rem; padding: .55rem .75rem; color: #0c4a6e; font-weight: 600;}
+.delete-confirm-check {display: flex; align-items: center; gap: .5rem; margin: 1rem 0 .75rem; font-weight: 600; cursor: pointer;}
+.delete-dialog-actions {display: flex; justify-content: flex-end; gap: .6rem; margin-top: 1rem;}
+.btn-secondary {background: white; color: #193e39; border: 1px solid #879d94; font-weight: 600;}
+.btn-secondary:hover:not(:disabled) {background: #eef3f0;}
+.btn-danger {background: #b91c1c; color: white; border: 1px solid #991b1b; font-weight: 700;}
+.btn-danger:hover:not(:disabled) {background: #991b1b;}
+.account-deleted-banner {display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; background: #ecfdf5; border: 1px solid #6ee7b7; border-radius: .5rem; padding: .75rem 1rem; margin: 0 0 1rem; color: #065f46; font-weight: 600;}
+.banner-dismiss-btn {background: white; color: #065f46; border: 1px solid #6ee7b7; padding: .3rem .75rem; font-size: .88rem;}
+.error-boundary-card {background: white; border: 2px solid #d9534f; border-radius: .5rem; padding: 1.5rem; margin: 1.5rem 0;}
+.error-boundary-card h1 {margin: 0 0 .6rem; font-size: 1.4rem; color: #991b1b;}
+.legal-page {background: white; border: 1px solid #c5d2ca; border-radius: .5rem; padding: 1.5rem 1.75rem; line-height: 1.7;}
+.legal-page h1 {margin-top: 0; font-size: 1.75rem; color: #174d43;}
+.legal-page h2 {margin: 1.25rem 0 .45rem; font-size: 1.15rem; color: #193e39;}
+.legal-page ul {padding-left: 1.25rem;}
+.site-footer {display: flex; flex-wrap: wrap; justify-content: center; gap: .75rem 1.5rem; padding: 1rem clamp(1rem, 6vw, 6rem); border-top: 1px solid #d5e0da; background: #eef3f0; font-size: .9rem;}
+.site-footer a {color: #164b41; text-decoration: none; font-weight: 600;}
+.site-footer a:hover {text-decoration: underline;}

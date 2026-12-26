@@ -45,11 +45,11 @@ def test_authenticated_oauth_freeze_edit_auto_jump_split_save_and_multi_version(
     expect(login_btn).to_be_visible()
     expect(page.locator(".guest-mode-banner")).to_be_visible()
 
-    # 2. Click Google login -> OAuth flow completes -> button turns into "登出"
+    # 2. Click Google login -> OAuth flow completes -> header shows AccountMenu trigger
     login_btn.click()
-    logout_btn = page.get_by_role("button", name="登出")
-    expect(logout_btn).to_be_visible()
-    expect(page.locator(".auth-user-label")).to_contain_text("admin@clinic.test")
+    menu_trigger = page.locator("button[aria-haspopup='menu']")
+    expect(menu_trigger).to_be_visible()
+    expect(menu_trigger).to_contain_text("admin@clinic.test")
 
     # 3. Default month is n+1 (Asia/Taipei)
     month_input = page.get_by_label("排班月份")
@@ -142,13 +142,14 @@ def test_authenticated_oauth_freeze_edit_auto_jump_split_save_and_multi_version(
         assert db.execute("SELECT count(*) FROM monthly_leaves WHERE workspace_id=? AND month='2032-01'", (ws_id,)).fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM runs WHERE workspace_id=? AND month='2032-01'", (ws_id,)).fetchone()[0] == 2
 
-    # 10. Logout -> switches back to guest mode; re-login restores both historical versions & frozen v1 name
-    page.get_by_role("button", name="登出").click()
+    # 10. Logout via AccountMenu -> switches back to guest mode; re-login restores both historical versions & frozen v1 name
+    menu_trigger.click()
+    page.get_by_role("menuitem", name="登出").click()
     expect(page.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible()
     expect(page.locator(".guest-mode-banner")).to_be_visible()
 
     page.get_by_role("button", name="使用 Google 帳號登入").click()
-    expect(page.get_by_role("button", name="登出")).to_be_visible()
+    expect(page.locator("button[aria-haspopup='menu']")).to_be_visible()
     page.goto(f"{live_url}{run1_href}")
     expect(page.locator(".schedule-result")).to_contain_text("王小明一版")
     expect(page.get_by_role("link", name="開啟本版網頁報告")).to_be_visible()
@@ -191,18 +192,47 @@ def test_guest_ephemeral_scheduling_report_and_tab_close_cleanup(context, live_u
     guest_page.wait_for_url("**/schedules/**")
     expect(guest_page.locator(".schedule-result")).to_contain_text("2032-03 月班表")
     expect(guest_page.locator(".schedule-result")).to_contain_text("王小明")
-    # Delivery form is hidden for guests, guest banner shown instead
+    # Delivery form is hidden for guests and default-off copy omits 寄送
     expect(guest_page.get_by_role("button", name="寄送本版報告")).to_have_count(0)
-    expect(guest_page.locator(".report-panel")).to_contain_text("登入 Google 帳號後可使用歷史保存與寄送功能")
+    expect(guest_page.locator(".report-panel")).to_contain_text("登入 Google 帳號後可使用歷史保存功能")
+    expect(guest_page.locator(".report-panel")).not_to_contain_text("寄送")
 
-    # Guest can open the full HTML report via Blob URL popup
-    with guest_page.expect_popup() as popup_info:
-        guest_page.get_by_role("button", name="開啟本版網頁報告").click()
-    report_popup = popup_info.value
-    report_popup.wait_for_load_state("domcontentloaded")
-    assert report_popup.url.startswith("blob:")
-    expect(report_popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
-    report_popup.close()
+    # Guest can open the full HTML report via popup (DOMParser + synchronous window.open) with zero CSP errors
+    csp_errors: list[str] = []
+
+    def _attach_csp(popup):
+        popup.on(
+            "console",
+            lambda msg: csp_errors.append(msg.text)
+            if msg.type == "error" and "Content Security Policy" in msg.text
+            else None,
+        )
+
+    context.on("page", _attach_csp)
+    try:
+        with guest_page.expect_popup() as popup_info:
+            guest_page.get_by_role("button", name="開啟本版網頁報告").click()
+        report_popup = popup_info.value
+        report_popup.wait_for_load_state("load")
+        expect(report_popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
+        report_popup.evaluate("() => { window.__printed = 0; window.print = () => { window.__printed += 1; }; }")
+        report_popup.locator("#print-report-btn").click()
+        assert report_popup.evaluate("() => window.__printed") == 1
+        assert csp_errors == []
+        report_popup.close()
+
+        # autoPrint=true button ("列印／另存 PDF") also renders cleanly and calls window.print()
+        print_btn = guest_page.get_by_role("button", name="列印／另存 PDF")
+        if print_btn.count() > 0:
+            with guest_page.expect_popup() as print_popup_info:
+                print_btn.click()
+            print_popup = print_popup_info.value
+            print_popup.wait_for_load_state("load")
+            expect(print_popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
+            assert csp_errors == []
+            print_popup.close()
+    finally:
+        context.remove_listener("page", _attach_csp)
 
     # Verify ZERO SQLite rows were added during the entire guest flow
     assert db_counts() == before
@@ -221,3 +251,132 @@ def test_guest_ephemeral_scheduling_report_and_tab_close_cleanup(context, live_u
     reopened.goto(f"{live_url}/schedules/{guest_run_id}?month=2032-03")
     expect(reopened.get_by_role("alert")).to_contain_text("找不到此排班版本")
     reopened.close()
+
+
+def test_account_deletion_guardrails_zero_residual_and_cross_tab_sync(context, live_url, live_db_path):
+    tab1 = context.new_page()
+    tab1.goto(f"{live_url}/settings")
+    tab1.get_by_role("button", name="使用 Google 帳號登入").click()
+    expect(tab1.locator("button[aria-haspopup='menu']")).to_be_visible()
+
+    tab2 = context.new_page()
+    tab2.goto(f"{live_url}/schedules/00000000-0000-4000-8000-000000000001")
+    expect(tab2.locator("button[aria-haspopup='menu']")).to_be_visible()
+
+    # Seed clinic settings in tab1
+    _fill_minimal_solvable_clinic_via_api(tab1, month="2032-06")
+    tab1.goto(f"{live_url}/settings?month=2032-06")
+    expect(tab1.get_by_role("button", name="編輯設定")).to_be_visible()
+
+    with sqlite3.connect(live_db_path) as db:
+        ws_id = db.execute("SELECT workspace_id FROM users WHERE email='admin@clinic.test'").fetchone()[0]
+
+    # Open AccountMenu -> verify separator & red delete item -> open dialog
+    tab1.locator("button[aria-haspopup='menu']").click()
+    menu = tab1.get_by_role("menu", name="帳號選單")
+    expect(menu.get_by_role("separator")).to_be_visible()
+    del_item = menu.get_by_role("menuitem", name="刪除帳號")
+    expect(del_item).to_be_visible()
+    del_item.click()
+
+    dialog = tab1.get_by_role("alertdialog")
+    expect(dialog).to_be_visible()
+    cancel_btn = dialog.get_by_role("button", name="取消")
+    confirm_btn = dialog.get_by_role("button", name="確認永久刪除")
+    expect(cancel_btn).to_be_focused()
+    expect(confirm_btn).to_be_disabled()
+    expect(dialog).to_contain_text("不會刪除或影響您的 Google 帳號")
+
+    # Check single acknowledgement checkbox (no email re-entry input)
+    expect(dialog.locator("input[type='email']")).to_have_count(0)
+    dialog.get_by_label("我了解刪除後無法復原").check()
+    expect(confirm_btn).to_be_enabled()
+    confirm_btn.click()
+
+    # Redirected to /settings with completion banner; tab2 syncs back to guest mode and leaves /schedules
+    expect(tab1.locator(".account-deleted-banner")).to_contain_text("帳號與所有排班資料已永久刪除")
+    expect(tab1.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible()
+    expect(tab2.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible(timeout=5000)
+    expect(tab2).to_have_url(f"{live_url}/settings")
+
+    # Zero SQLite rows remain for deleted workspace
+    with sqlite3.connect(live_db_path) as db:
+        assert db.execute("SELECT count(*) FROM workspaces WHERE id=?", (ws_id,)).fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM clinic_settings WHERE workspace_id=?", (ws_id,)).fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM users WHERE workspace_id=?", (ws_id,)).fetchone()[0] == 0
+
+    # Re-login with same Google account starts fresh & blank
+    tab1.get_by_role("button", name="使用 Google 帳號登入").click()
+    expect(tab1.locator("button[aria-haspopup='menu']")).to_be_visible()
+    expect(tab1.get_by_role("button", name="完成編輯")).to_be_visible()
+
+
+def test_delete_account_401_never_shows_deleted_banner(page, live_url):
+    page.goto(f"{live_url}/settings")
+    page.get_by_role("button", name="使用 Google 帳號登入").click()
+    expect(page.locator("button[aria-haspopup='menu']")).to_be_visible()
+
+    page.route(
+        "**/api/auth/account",
+        lambda route: route.fulfill(
+            status=401,
+            content_type="application/json",
+            body='{"error":{"code":"AUTH_REQUIRED","message":"expired"}}',
+        ),
+    )
+
+    page.locator("button[aria-haspopup='menu']").click()
+    page.get_by_role("menuitem", name="刪除帳號").click()
+    dialog = page.get_by_role("alertdialog")
+    dialog.get_by_label("我了解刪除後無法復原").check()
+    dialog.get_by_role("button", name="確認永久刪除").click()
+
+    expect(page.locator(".account-deleted-banner")).to_have_count(0)
+    expect(page.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible()
+
+
+def test_legal_pages_footer_and_error_boundary_non_reload_recovery(page, live_url):
+    # Direct navigation to /privacy and /terms works and discloses cookies/storage
+    page.goto(f"{live_url}/privacy")
+    expect(page.get_by_role("heading", name="隱私權政策")).to_be_visible()
+    expect(page.locator(".legal-page")).to_contain_text("scheduling_session")
+    expect(page.locator(".legal-page")).to_contain_text("localStorage")
+    expect(page.locator("footer.site-footer")).to_contain_text("服務條款")
+    expect(page.locator("footer.site-footer")).to_contain_text("問題回報與聯絡")
+
+    page.goto(f"{live_url}/terms")
+    expect(page.get_by_role("heading", name="服務條款")).to_be_visible()
+
+    # Track /api/guest/session/clear calls and SPA liveness flag to prove NO page reload occurs
+    clear_calls: list[str] = []
+    page.on("request", lambda req: clear_calls.append(req.url) if "/api/guest/session/clear" in req.url else None)
+
+    page.goto(f"{live_url}/settings?month=2032-08")
+    cfg = _make_legal_month_config(month="2032-08")
+    page.evaluate(
+        "(cfg) => window.sessionStorage.setItem('clinic_guest_draft_v1', JSON.stringify(cfg))",
+        cfg,
+    )
+    page.reload()
+    page.evaluate("() => { window.__spaAlive = 1; }")
+    clear_calls.clear()
+    expect(page.locator("#section-staff")).to_contain_text("王小明")
+
+    # Mock malformed /api/runs list payload so ScheduleView throws during render
+    page.route(
+        "**/api/runs?*",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body='{"data":{"items":"BROKEN_NON_ARRAY","total":1}}',
+        ),
+    )
+    page.get_by_role("link", name="月班表與版本").click()
+    page.get_by_label("查詢月份").fill("2032-08")
+    expect(page.get_by_role("heading", name="畫面發生非預期錯誤")).to_be_visible(timeout=5000)
+    page.get_by_role("button", name="返回排班設定（不重新整理頁面）").click()
+
+    expect(page.locator("#section-staff")).to_contain_text("王小明")
+    assert "/settings" in page.url
+    assert page.evaluate("() => window.__spaAlive") == 1
+    assert clear_calls == []

@@ -234,6 +234,9 @@ class Repository(ReportDeliveryMixin):
         now = datetime.now(UTC).isoformat()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            ws = db.execute("SELECT id FROM workspaces WHERE id=?", (scope,)).fetchone()
+            if ws is None:
+                raise NotFound("WORKSPACE_NOT_FOUND")
             replay = db.execute(
                 """SELECT request_hash,response_json FROM idempotency_requests
                 WHERE workspace_id=? AND operation='configuration' AND request_key=?""",
@@ -249,23 +252,28 @@ class Repository(ReportDeliveryMixin):
             ).fetchone()
             if (head[0] if head else None) != base:
                 raise Conflict("CONFIGURATION_CONFLICT")
-            self.allocate_staff(db, scope, config["staff"], now)
-            version = str(uuid4())
-            snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
-            db.execute(
-                "INSERT INTO configuration_versions VALUES (?,?,?,?,?,?,?,?)",
-                (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now),
-            )
-            db.execute(
-                """INSERT INTO configuration_heads VALUES (?,?,?) ON CONFLICT(workspace_id,month)
-                   DO UPDATE SET configuration_id=excluded.configuration_id""",
-                (scope, month, version),
-            )
-            response = {"configurationId": version, **snapshot}
-            db.execute(
-                "INSERT INTO idempotency_requests VALUES (?,'configuration',?,?,200,?,?)",
-                (scope, key, request_hash, encoded(response), now),
-            )
+            try:
+                self.allocate_staff(db, scope, config["staff"], now)
+                version = str(uuid4())
+                snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
+                db.execute(
+                    "INSERT INTO configuration_versions VALUES (?,?,?,?,?,?,?,?)",
+                    (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now),
+                )
+                db.execute(
+                    """INSERT INTO configuration_heads VALUES (?,?,?) ON CONFLICT(workspace_id,month)
+                       DO UPDATE SET configuration_id=excluded.configuration_id""",
+                    (scope, month, version),
+                )
+                response = {"configurationId": version, **snapshot}
+                db.execute(
+                    "INSERT INTO idempotency_requests VALUES (?,'configuration',?,?,200,?,?)",
+                    (scope, key, request_hash, encoded(response), now),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "FOREIGN KEY" in str(exc).upper():
+                    raise NotFound("WORKSPACE_NOT_FOUND") from exc
+                raise
             return response
 
     @staticmethod
@@ -1199,3 +1207,54 @@ class Repository(ReportDeliveryMixin):
             ).fetchall()
             queued_runs = [{"workspaceId": r["workspace_id"], "runId": r["id"]} for r in queued_rows]
         return {"interruptedRunIds": interrupted_ids, "queuedRuns": queued_runs}
+
+    def ping(self) -> bool:
+        """Execute lightweight SELECT 1 probe for explicit deep readiness checks."""
+        with self.connect() as db:
+            row = db.execute("SELECT 1").fetchone()
+            return bool(row and row[0] == 1)
+
+    def delete_account_workspace(self, user_id: str | UUID, workspace_id: str | UUID) -> list[str]:
+        """Atomically hard-delete an ACCOUNT workspace and all 13 dependent tables; return active run IDs."""
+        uid = _canon_uuid(user_id)
+        wid = _canon_uuid(workspace_id)
+        if wid == LOCAL_WORKSPACE:
+            raise Conflict("CANNOT_DELETE_LOCAL_WORKSPACE")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ws_row = db.execute("SELECT kind FROM workspaces WHERE id=?", (wid,)).fetchone()
+            if ws_row is None or ws_row["kind"] != "ACCOUNT":
+                raise NotFound("ACCOUNT_NOT_FOUND")
+            user_row = db.execute("SELECT id FROM users WHERE id=? AND workspace_id=?", (uid, wid)).fetchone()
+            if user_row is None:
+                raise NotFound("ACCOUNT_NOT_FOUND")
+
+            # Immediately invalidate all sessions first so concurrent writes fail closed with 401.
+            db.execute("DELETE FROM auth_sessions WHERE user_id=? OR workspace_id=?", (uid, wid))
+
+            # Return only RUNNING IDs so deleted QUEUED runs never evict live runs from the bounded cancel cache.
+            active_run_ids = [
+                str(r["id"])
+                for r in db.execute(
+                    "SELECT id FROM runs WHERE workspace_id=? AND job_state = 'RUNNING'",
+                    (wid,),
+                ).fetchall()
+            ]
+
+            for table in (
+                "deliveries",
+                "reports",
+                "run_results",
+                "runs",
+                "monthly_leaves",
+                "clinic_settings",
+                "configuration_heads",
+                "configuration_versions",
+                "staff_registry",
+                "idempotency_requests",
+            ):
+                db.execute(f"DELETE FROM {table} WHERE workspace_id=?", (wid,))
+
+            db.execute("DELETE FROM users WHERE id=? AND workspace_id=?", (uid, wid))
+            db.execute("DELETE FROM workspaces WHERE id=? AND kind='ACCOUNT'", (wid,))
+            return active_run_ids

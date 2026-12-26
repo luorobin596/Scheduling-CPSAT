@@ -163,6 +163,7 @@ def authenticated_client(app, *, workspace_id: str | None = None):
     with TestClient(app) as client:
         token = bind_session_for_workspace(app.state.repository.path, workspace_id=workspace_id)
         client.cookies.set(SESSION_COOKIE_NAME, token)
+        client.headers["Origin"] = "http://testserver"
         yield client
 
 

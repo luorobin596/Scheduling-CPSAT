@@ -1,9 +1,12 @@
-import {useEffect, useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
+import {AccountMenu} from "./AccountMenu";
 import {AuthProvider, useAuth} from "./auth";
-import {Settings} from "./Settings";
+import {ErrorBoundary} from "./ErrorBoundary";
+import {PrivacyPage, TermsPage} from "./LegalPages";
 import {RunStatus} from "./RunStatus";
 import {ScheduleView} from "./ScheduleView";
+import {Settings} from "./Settings";
 import {StaffingGuide} from "./StaffingGuide";
 import "./style.css";
 
@@ -24,8 +27,20 @@ function readLocation(): {pathname: string; search: string} {
 
 function AppShell() {
   const [loc, setLoc] = useState(readLocation);
-  const {status, oauthConfigured, user, authEpoch, loginWithGoogle, logout} = useAuth();
+  const {
+    status,
+    oauthConfigured,
+    supportEmail,
+    user,
+    authEpoch,
+    accountDeletedBanner,
+    dismissAccountDeletedBanner,
+    loginWithGoogle,
+    logout,
+  } = useAuth();
   const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
+  const prevStatusRef = useRef(status);
 
   useEffect(() => {
     const onPopState = () => setLoc(readLocation());
@@ -40,12 +55,29 @@ function AppShell() {
     window.scrollTo(0, 0);
   }
 
+  // When transitioning from authenticated -> guest (logout, 401, or cross-tab account deletion),
+  // redirect tabs viewing protected /runs/* or /schedules/* views back to /settings.
+  useEffect(() => {
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = status;
+    if (prevStatus === "authenticated" && status === "guest") {
+      if (matchParam(loc.pathname, "runs") !== null || matchParam(loc.pathname, "schedules") !== null) {
+        navigate("/settings");
+      }
+    }
+  }, [status, loc.pathname]);
+
   async function handleLogout() {
     if (loggingOut) return;
     setLoggingOut(true);
+    setLogoutError("");
     try {
-      await logout();
-      navigate("/settings");
+      const result = await logout();
+      if (result.ok) {
+        navigate("/settings");
+      } else {
+        setLogoutError(result.message ?? "登出失敗，請稍後再試");
+      }
     } finally {
       setLoggingOut(false);
     }
@@ -56,11 +88,13 @@ function AppShell() {
   const scheduleRunId = matchParam(pathname, "schedules");
   const isSchedules = pathname === "/schedules" || pathname === "/schedules/" || scheduleRunId !== null;
   const isStaffingGuide = pathname === "/staffing-guide" || pathname === "/staffing-guide/";
-  const isSettings = runId === null && !isSchedules && !isStaffingGuide;
+  const isPrivacy = pathname === "/privacy" || pathname === "/privacy/";
+  const isTerms = pathname === "/terms" || pathname === "/terms/";
+  const isSettings = runId === null && !isSchedules && !isStaffingGuide && !isPrivacy && !isTerms;
   const urlMonth = new URLSearchParams(search).get("month");
 
   return (
-    <>
+    <div className="app-shell">
       <header>
         <nav className="header-nav" aria-label="主要導覽">
           <a
@@ -98,19 +132,11 @@ function AppShell() {
           {status === "loading" ? (
             <span className="auth-status-text">載入帳號狀態…</span>
           ) : status === "authenticated" && user ? (
-            <>
-              <span className="auth-user-label" title={user.email}>
-                {user.name ? `${user.name}（${user.email}）` : user.email}
-              </span>
-              <button
-                type="button"
-                className="header-auth-btn"
-                disabled={loggingOut}
-                onClick={() => void handleLogout()}
-              >
-                {loggingOut ? "登出中…" : "登出"}
-              </button>
-            </>
+            <AccountMenu
+              loggingOut={loggingOut}
+              onLogout={handleLogout}
+              onDeleted={() => navigate("/settings")}
+            />
           ) : (
             <button
               type="button"
@@ -125,25 +151,67 @@ function AppShell() {
         </div>
       </header>
       <main>
-        {runId ? (
-          <RunStatus key={`${authEpoch}-${runId}`} runId={runId} onNavigate={navigate} />
-        ) : isSchedules ? (
-          <ScheduleView key={authEpoch} initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
-        ) : isStaffingGuide ? (
-          <StaffingGuide />
-        ) : (
-          <Settings key={authEpoch} onNavigate={navigate} />
+        {accountDeletedBanner && (
+          <div role="status" className="account-deleted-banner">
+            <span>帳號與所有排班資料已永久刪除。</span>
+            <button type="button" className="banner-dismiss-btn" onClick={dismissAccountDeletedBanner}>
+              關閉
+            </button>
+          </div>
         )}
+        {logoutError && (
+          <div role="alert" className="error-summary">
+            {logoutError}
+          </div>
+        )}
+        <ErrorBoundary resetKey={`${pathname}${search}-${authEpoch}`} onReturnToSettings={() => navigate("/settings")}>
+          {runId ? (
+            <RunStatus key={`${authEpoch}-${runId}`} runId={runId} onNavigate={navigate} />
+          ) : isSchedules ? (
+            <ScheduleView key={authEpoch} initialRunId={scheduleRunId} urlMonth={urlMonth} onNavigate={navigate} />
+          ) : isStaffingGuide ? (
+            <StaffingGuide />
+          ) : isPrivacy ? (
+            <PrivacyPage supportEmail={supportEmail} />
+          ) : isTerms ? (
+            <TermsPage supportEmail={supportEmail} />
+          ) : (
+            <Settings key={authEpoch} onNavigate={navigate} />
+          )}
+        </ErrorBoundary>
       </main>
-    </>
+      <footer className="site-footer" aria-label="法律資訊與聯絡">
+        <a
+          href="/privacy"
+          onClick={event => {
+            event.preventDefault();
+            navigate("/privacy");
+          }}
+        >
+          隱私權政策
+        </a>
+        <a
+          href="/terms"
+          onClick={event => {
+            event.preventDefault();
+            navigate("/terms");
+          }}
+        >
+          服務條款
+        </a>
+        <a href={`mailto:${supportEmail}`}>問題回報與聯絡</a>
+      </footer>
+    </div>
   );
 }
 
 function App() {
   return (
-    <AuthProvider>
-      <AppShell />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <AppShell />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 
