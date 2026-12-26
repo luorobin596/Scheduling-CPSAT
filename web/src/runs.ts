@@ -23,11 +23,14 @@ export type MissingConfirmationDetail = {
   missingStaff: MissingStaffItem[];
 };
 
+export type QueueTier = "AUTHENTICATED" | "GUEST";
+
 export type CreateRunAccepted = {
   runId: string;
   configurationId: string | null;
   month: string;
   jobState: JobState;
+  effectiveBudgetMs?: number;
   statusUrl: string;
 };
 
@@ -212,6 +215,7 @@ export type RunSummary = {
   mode: string;
   seed: number;
   budgetMs: number;
+  effectiveBudgetMs?: number;
   jobState: JobState;
   outcome: SolveOutcome | null;
   phase: string;
@@ -252,6 +256,8 @@ export type ReportSummary = {
 };
 
 export type RunView = RunSummary & {
+  queueAhead?: number | null;
+  queueTier?: QueueTier | null;
   inputHash: string;
   normalHash: string | null;
   finalHash: string | null;
@@ -388,4 +394,28 @@ export function formatElapsedMs(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "0 ms";
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(1)} 秒`;
+}
+
+export function parseRetryAfterMs(
+  response: Response,
+  fallbackMs: number,
+  minMs = 2000,
+  maxMs = 60000,
+): number {
+  const clamp = (value: number) => Math.min(maxMs, Math.max(minMs, Math.ceil(value)));
+  const raw = response.headers.get("Retry-After")?.trim();
+  if (!raw) return clamp(fallbackMs);
+  if (/^\d+(\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return clamp(seconds * 1000);
+    }
+  }
+  const parsedDate = Date.parse(raw);
+  if (!Number.isNaN(parsedDate)) {
+    const deltaMs = parsedDate - Date.now();
+    if (deltaMs > 0) return clamp(deltaMs);
+    return minMs;
+  }
+  return clamp(fallbackMs);
 }

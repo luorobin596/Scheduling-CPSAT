@@ -40,6 +40,8 @@ _ACTIVE_RUN_STATES = ("QUEUED", "RUNNING")
 _TERMINAL_RUN_STATES = frozenset({"COMPLETED", "FAILED", "INTERRUPTED"})
 DEFAULT_GUEST_TTL_SECONDS = 1800
 DEFAULT_MAX_GUEST_SESSIONS = 64
+DEFAULT_GUEST_QUEUE_HEARTBEAT_SECONDS = 30.0
+DEFAULT_GUEST_QUEUE_MAX_WAIT_SECONDS = 300.0
 
 
 def _normal_core(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -66,6 +68,8 @@ class _GuestSessionBucket:
     reports: dict[str, dict[str, Any]] = field(default_factory=dict)
     reports_by_result: dict[tuple[str, str], str] = field(default_factory=dict)
     idempotency: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    queue_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    expired_queued_runs: dict[str, float] = field(default_factory=dict)
 
     def has_active_run(self) -> bool:
         return any(r["jobState"] in _ACTIVE_RUN_STATES for r in self.runs.values())
@@ -79,6 +83,8 @@ class EphemeralGuestStore:
         *,
         ttl_seconds: float | None = None,
         max_sessions: int = DEFAULT_MAX_GUEST_SESSIONS,
+        queue_heartbeat_seconds: float = DEFAULT_GUEST_QUEUE_HEARTBEAT_SECONDS,
+        queue_max_wait_seconds: float = DEFAULT_GUEST_QUEUE_MAX_WAIT_SECONDS,
         clock=monotonic,
     ) -> None:
         if ttl_seconds is None:
@@ -86,11 +92,46 @@ class EphemeralGuestStore:
             ttl_seconds = float(raw) if raw and float(raw) > 0 else float(DEFAULT_GUEST_TTL_SECONDS)
         self.ttl_seconds = float(ttl_seconds)
         self.max_sessions = max(1, int(max_sessions))
+        self.queue_heartbeat_seconds = max(0.01, float(queue_heartbeat_seconds))
+        self.queue_max_wait_seconds = max(0.01, float(queue_max_wait_seconds))
         self._clock = clock
         self._lock = threading.RLock()
         self._sessions: dict[str, _GuestSessionBucket] = {}
 
+    def _prune_stale_queued_locked(self) -> list[str]:
+        now = self._clock()
+        evicted: list[str] = []
+        for bucket in self._sessions.values():
+            stale_ids = [
+                run_id
+                for run_id, run in bucket.runs.items()
+                if run["jobState"] == "QUEUED"
+                and (meta := bucket.queue_meta.get(run_id)) is not None
+                and (
+                    (now - float(meta["last_polled_at"])) > self.queue_heartbeat_seconds
+                    or (now - float(meta["enqueued_at"])) > self.queue_max_wait_seconds
+                )
+            ]
+            for run_id in stale_ids:
+                bucket.runs.pop(run_id, None)
+                bucket.queue_meta.pop(run_id, None)
+                bucket.expired_queued_runs[run_id] = now
+                stale_idem_keys = [k for k, (_h, rid) in bucket.idempotency.items() if rid == run_id]
+                for idem_key in stale_idem_keys:
+                    bucket.idempotency.pop(idem_key, None)
+                evicted.append(run_id)
+        return evicted
+
+    def _count_queued_locked(self) -> int:
+        return sum(
+            1
+            for bucket in self._sessions.values()
+            for run in bucket.runs.values()
+            if run["jobState"] == "QUEUED"
+        )
+
     def _prune_locked(self) -> list[str]:
+        self._prune_stale_queued_locked()
         now = self._clock()
         expired_ids = [
             sid
@@ -162,6 +203,56 @@ class EphemeralGuestStore:
             self._prune_locked()
             return len(self._sessions)
 
+    def has_run_idempotency(self, scope: str, operation: str, key: str) -> bool:
+        try:
+            sid = canon_uuid(scope)
+        except ValueError:
+            return False
+        with self._lock:
+            self._prune_locked()
+            bucket = self._sessions.get(sid)
+            if bucket is None:
+                return False
+            return (operation, key) in bucket.idempotency
+
+    def count_queued_runs(self) -> int:
+        with self._lock:
+            self._prune_locked()
+            return self._count_queued_locked()
+
+    def get_queued_position(self, scope: str, run_id: str | UUID) -> int | None:
+        """Return 0-indexed FIFO position among live non-expired QUEUED guest runs, or None if not QUEUED."""
+        try:
+            sid = canon_uuid(scope)
+            rid = canon_uuid(run_id)
+        except ValueError:
+            return None
+        with self._lock:
+            self._prune_locked()
+            candidates: list[tuple[str, str, str]] = []
+            for bucket_sid, bucket in self._sessions.items():
+                for r_id, run in bucket.runs.items():
+                    if run["jobState"] == "QUEUED":
+                        candidates.append((run["createdAt"], r_id, bucket_sid))
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            for idx, (_ts, r_id, bucket_sid) in enumerate(candidates):
+                if bucket_sid == sid and r_id == rid:
+                    return idx
+            return None
+
+    def was_queued_run_expired(self, scope: str, run_id: str | UUID) -> bool:
+        try:
+            sid = canon_uuid(scope)
+            rid = canon_uuid(run_id)
+        except ValueError:
+            return False
+        with self._lock:
+            self._prune_locked()
+            bucket = self._sessions.get(sid)
+            if bucket is None:
+                return False
+            return rid in bucket.expired_queued_runs
+
     # ------------------------------------------------------------------
     # Guest run creation & lifecycle (matching Repository store contract)
     # ------------------------------------------------------------------
@@ -176,6 +267,9 @@ class EphemeralGuestStore:
         budget_ms: int = 60_000,
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
+        client_ip: str | None = None,
+        max_queued: int | None = None,
+        replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(key, str) or not key:
             raise ValueError("Idempotency key must be a non-empty string")
@@ -205,6 +299,7 @@ class EphemeralGuestStore:
                 "confirmedMissingStaffIds": list(confirmed_sorted),
             }
         )
+        normalized_ip = (client_ip or "").strip()
 
         with self._lock:
             bucket = self._get_or_create_bucket_locked(session_id)
@@ -216,10 +311,23 @@ class EphemeralGuestStore:
                 existing_run = bucket.runs.get(prev_run_id)
                 if existing_run is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.append(True)
                 return deepcopy(existing_run)
 
             if bucket.has_active_run():
                 raise Conflict("GUEST_CONCURRENT_RUN_LIMIT")
+
+            if normalized_ip:
+                for other_bucket in self._sessions.values():
+                    for other_rid, other_run in other_bucket.runs.items():
+                        if other_run["jobState"] in _ACTIVE_RUN_STATES:
+                            meta = other_bucket.queue_meta.get(other_rid)
+                            if meta is not None and meta.get("client_ip") == normalized_ip:
+                                raise Conflict("GUEST_CONCURRENT_RUN_LIMIT", details={"scope": "ip"})
+
+            if max_queued is not None and self._count_queued_locked() >= max_queued:
+                raise Conflict("SERVICE_BUSY")
 
             actual_missing = missing_request_staff_ids(configuration)
             if actual_missing:
@@ -247,6 +355,7 @@ class EphemeralGuestStore:
                 missing_staff_ids=actual_missing,
             )
             now = datetime.now(UTC).isoformat()
+            now_mono = self._clock()
             run_id = str(uuid4())
             run_record: dict[str, Any] = {
                 "runId": run_id,
@@ -275,7 +384,14 @@ class EphemeralGuestStore:
                 "validation": None,
             }
             bucket.runs[run_id] = run_record
+            bucket.queue_meta[run_id] = {
+                "enqueued_at": now_mono,
+                "last_polled_at": now_mono,
+                "client_ip": normalized_ip,
+            }
             bucket.idempotency[("guest_run_create", key)] = (request_hash, run_id)
+            if replay_tracker is not None:
+                replay_tracker.append(False)
             return deepcopy(run_record)
 
     def claim_next_queued_run(self) -> tuple[str, dict[str, Any]] | None:
@@ -355,6 +471,8 @@ class EphemeralGuestStore:
             run["startedAt"] = run["startedAt"] or (now if new_state == "RUNNING" else None)
             run["finishedAt"] = now if new_state in _TERMINAL_RUN_STATES else None
             run["error"] = dict(error) if error is not None else None
+            if new_state in _TERMINAL_RUN_STATES:
+                bucket.queue_meta.pop(rid, None)
             return deepcopy(run)
 
     def save_normal_checkpoint(
@@ -467,6 +585,7 @@ class EphemeralGuestStore:
             run["startedAt"] = run["startedAt"] or now
             run["finishedAt"] = now
             run["error"] = None
+            bucket.queue_meta.pop(rid, None)
             merged = dict(run["progress"])
             merged["phase"] = "COMPLETED"
             merged["provenPrefix"] = normal_snapshot.proven_prefix
@@ -487,6 +606,8 @@ class EphemeralGuestStore:
             if bucket is None:
                 return None
             run = bucket.runs.get(rid)
+            if run is not None and run["jobState"] == "QUEUED" and rid in bucket.queue_meta:
+                bucket.queue_meta[rid]["last_polled_at"] = self._clock()
             return deepcopy(run) if run is not None else None
 
     def list_runs(

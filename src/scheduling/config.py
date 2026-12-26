@@ -148,6 +148,32 @@ def parse_session_ttl_seconds(raw: str | None) -> int:
     return value
 
 
+def _parse_positive_int(name: str, raw: str | None, default: int) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return default
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer (got {raw!r})") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer (got {raw!r})")
+    return value
+
+
+def _parse_positive_float(name: str, raw: str | None, default: float) -> float:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return default
+    try:
+        value = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive number (got {raw!r})") from exc
+    if value <= 0 or value != value:
+        raise ValueError(f"{name} must be a positive number (got {raw!r})")
+    return value
+
+
 def _resolve_web_dist_dir(explicit: str | None) -> Path:
     if explicit:
         return Path(explicit)
@@ -178,6 +204,23 @@ class AppConfig:
     database_url: str | None = None
     database_url_direct: str | None = None
     web_dist_dir: Path = ROOT / "web" / "dist"
+    guest_scheduling_enabled: bool = True
+    guest_queue_heartbeat_seconds: float = 30.0
+    guest_queue_max_wait_seconds: float = 300.0
+    max_body_bytes: int = 524_288
+    max_auth_budget_ms: int = 90_000
+    max_guest_budget_ms: int = 60_000
+    max_auth_queue: int = 50
+    max_guest_queue: int = 20
+    ratelimit_max_keys: int = 10_000
+    rl_auth_run_per_min: int = 3
+    rl_auth_run_per_hour: int = 30
+    rl_guest_run_per_10min: int = 3
+    rl_guest_run_per_hour: int = 10
+    rl_oauth_per_min: int = 10
+    rl_write_per_min: int = 60
+    rl_read_auth_per_min: int = 180
+    rl_read_guest_per_min: int = 300
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -244,6 +287,9 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
     email_delivery_enabled = bool(parse_bool_env(env.get("SCHEDULING_EMAIL_DELIVERY_ENABLED")))
     sentry_dsn = (env.get("SENTRY_DSN") or "").strip() or None
 
+    guest_sched_raw = parse_bool_env(env.get("GUEST_SCHEDULING_ENABLED"))
+    guest_scheduling_enabled = True if guest_sched_raw is None else guest_sched_raw
+
     return AppConfig(
         data_dir=data_dir,
         cookie_secure=cookie_secure,
@@ -263,4 +309,57 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         database_url=database_url,
         database_url_direct=database_url_direct,
         web_dist_dir=web_dist_dir,
+        guest_scheduling_enabled=guest_scheduling_enabled,
+        guest_queue_heartbeat_seconds=_parse_positive_float(
+            "SCHEDULING_GUEST_QUEUE_HEARTBEAT_SEC",
+            env.get("SCHEDULING_GUEST_QUEUE_HEARTBEAT_SEC"),
+            30.0,
+        ),
+        guest_queue_max_wait_seconds=_parse_positive_float(
+            "SCHEDULING_GUEST_QUEUE_MAX_WAIT_SEC",
+            env.get("SCHEDULING_GUEST_QUEUE_MAX_WAIT_SEC"),
+            300.0,
+        ),
+        max_body_bytes=_parse_positive_int(
+            "SCHEDULING_MAX_BODY_BYTES", env.get("SCHEDULING_MAX_BODY_BYTES"), 524_288
+        ),
+        max_auth_budget_ms=_parse_positive_int(
+            "SCHEDULING_MAX_AUTH_BUDGET_MS", env.get("SCHEDULING_MAX_AUTH_BUDGET_MS"), 90_000
+        ),
+        max_guest_budget_ms=_parse_positive_int(
+            "SCHEDULING_MAX_GUEST_BUDGET_MS", env.get("SCHEDULING_MAX_GUEST_BUDGET_MS"), 60_000
+        ),
+        max_auth_queue=_parse_positive_int(
+            "SCHEDULING_MAX_AUTH_QUEUE", env.get("SCHEDULING_MAX_AUTH_QUEUE"), 50
+        ),
+        max_guest_queue=_parse_positive_int(
+            "SCHEDULING_MAX_GUEST_QUEUE", env.get("SCHEDULING_MAX_GUEST_QUEUE"), 20
+        ),
+        ratelimit_max_keys=_parse_positive_int(
+            "SCHEDULING_RATELIMIT_MAX_KEYS", env.get("SCHEDULING_RATELIMIT_MAX_KEYS"), 10_000
+        ),
+        rl_auth_run_per_min=_parse_positive_int(
+            "SCHEDULING_RL_AUTH_RUN_PER_MIN", env.get("SCHEDULING_RL_AUTH_RUN_PER_MIN"), 3
+        ),
+        rl_auth_run_per_hour=_parse_positive_int(
+            "SCHEDULING_RL_AUTH_RUN_PER_HOUR", env.get("SCHEDULING_RL_AUTH_RUN_PER_HOUR"), 30
+        ),
+        rl_guest_run_per_10min=_parse_positive_int(
+            "SCHEDULING_RL_GUEST_RUN_PER_10MIN", env.get("SCHEDULING_RL_GUEST_RUN_PER_10MIN"), 3
+        ),
+        rl_guest_run_per_hour=_parse_positive_int(
+            "SCHEDULING_RL_GUEST_RUN_PER_HOUR", env.get("SCHEDULING_RL_GUEST_RUN_PER_HOUR"), 10
+        ),
+        rl_oauth_per_min=_parse_positive_int(
+            "SCHEDULING_RL_OAUTH_PER_MIN", env.get("SCHEDULING_RL_OAUTH_PER_MIN"), 10
+        ),
+        rl_write_per_min=_parse_positive_int(
+            "SCHEDULING_RL_WRITE_PER_MIN", env.get("SCHEDULING_RL_WRITE_PER_MIN"), 60
+        ),
+        rl_read_auth_per_min=_parse_positive_int(
+            "SCHEDULING_RL_READ_AUTH_PER_MIN", env.get("SCHEDULING_RL_READ_AUTH_PER_MIN"), 180
+        ),
+        rl_read_guest_per_min=_parse_positive_int(
+            "SCHEDULING_RL_READ_GUEST_PER_MIN", env.get("SCHEDULING_RL_READ_GUEST_PER_MIN"), 300
+        ),
     )

@@ -268,3 +268,14 @@ dialog.delete-account-dialog::backdrop {background: rgba(15, 23, 42, .52);}
 .site-footer {display: flex; flex-wrap: wrap; justify-content: center; gap: .75rem 1.5rem; padding: 1rem clamp(1rem, 6vw, 6rem); border-top: 1px solid #d5e0da; background: #eef3f0; font-size: .9rem;}
 .site-footer a {color: #164b41; text-decoration: none; font-weight: 600;}
 .site-footer a:hover {text-decoration: underline;}
+.queue-waiting-banner {background: #fffbeb; border: 1px solid #f59e0b; border-radius: .5rem; padding: .85rem 1rem; margin: 0 0 1rem; color: #78350f;}
+.queue-waiting-title {display: flex; align-items: center; gap: .15rem; margin: 0 0 .25rem; font-size: 1.05rem; font-weight: 700;}
+.queue-waiting-meta {margin: 0; font-size: .92rem;}
+.waiting-dots {display: inline-flex; margin-left: .15rem;}
+.waiting-dots span {animation: waiting-dot-pulse 1.4s infinite ease-in-out; opacity: .25;}
+.waiting-dots span:nth-child(2) {animation-delay: .2s;}
+.waiting-dots span:nth-child(3) {animation-delay: .4s;}
+@keyframes waiting-dot-pulse {0%, 80%, 100% {opacity: .25;} 40% {opacity: 1;}}
+@media (prefers-reduced-motion: reduce) {.waiting-dots span {animation: none; opacity: 1;}}
+.guest-disabled-banner {background: #fef2f2; border: 1px solid #ef4444; border-radius: .5rem; padding: .75rem 1rem; margin: .65rem 0 0; color: #991b1b; font-weight: 600;}
+.draft-carryover-banner {background: #eff6ff; border: 1px solid #60a5fa; border-radius: .5rem; padding: .75rem 1rem; margin: .65rem 0 0; color: #1e3a8a; font-weight: 600;}

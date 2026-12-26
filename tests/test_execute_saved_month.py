@@ -151,13 +151,15 @@ def _make_infeasible_month_config(month: str = "2026-11") -> dict:
 def _poll_until_terminal(client: TestClient, run_id: str, *, timeout: float = 30.0) -> dict:
     deadline = time.monotonic() + timeout
     last = None
+    attempts = 0
     while time.monotonic() < deadline:
         resp = client.get(f"/api/runs/{run_id}")
         assert resp.status_code == 200, resp.text
         last = resp.json()["data"]
         if last["jobState"] in ("COMPLETED", "FAILED", "INTERRUPTED"):
             return last
-        time.sleep(0.05)
+        attempts += 1
+        time.sleep(0.1 if attempts <= 5 else 0.5)
     raise AssertionError(f"Run {run_id} did not reach terminal state within {timeout}s; last={last}")
 
 
@@ -496,15 +498,17 @@ def test_real_spawn_solver_optimal_infeasible_feasible_and_timeout_outcomes(tmp_
             headers={"Idempotency-Key": "run-opt"},
             json={"configurationId": legal_saved["configurationId"], "seed": 7, "budgetMs": 30000},
         )
+        assert r1.status_code == 202
+        id1 = r1.json()["data"]["runId"]
+        view1 = _poll_until_terminal(client, id1)
+
         r2 = client.post(
             "/api/runs",
             headers={"Idempotency-Key": "run-inf"},
             json={"configurationId": infeas_saved["configurationId"], "seed": 7, "budgetMs": 15000},
         )
-        assert r1.status_code == 202 and r2.status_code == 202
-        id1, id2 = r1.json()["data"]["runId"], r2.json()["data"]["runId"]
-
-        view1 = _poll_until_terminal(client, id1)
+        assert r2.status_code == 202
+        id2 = r2.json()["data"]["runId"]
         view2 = _poll_until_terminal(client, id2)
 
         assert view1["jobState"] == "COMPLETED"
@@ -581,9 +585,20 @@ def test_restart_recovery_marks_running_interrupted_and_requeues_queued(tmp_path
     saved = repo.save(scope, Configuration.model_validate(cfg), None, "cfg-restart")
     cfg_id = saved["configurationId"]
 
-    # Create two runs: run_running (simulate mid-flight with verified normal checkpoint) and run_queued
+    # Create two runs across distinct workspaces: run_running (mid-flight with normal checkpoint) and run_queued
+    import json as _json
+    from datetime import UTC, datetime
+
     run_running = repo.create_run(scope, configuration_id=cfg_id, key="r-running", seed=1, budget_ms=20000)
-    run_queued = repo.create_run(scope, configuration_id=cfg_id, key="r-queued", seed=2, budget_ms=20000)
+
+    scope_q = str(uuid4())
+    with repo.connect() as db:
+        db.execute("INSERT INTO workspaces VALUES (?, 'ACCOUNT', ?)", (scope_q, datetime.now(UTC).isoformat()))
+    raw_q = _json.dumps(cfg)
+    for person in cfg["staff"]:
+        raw_q = raw_q.replace(person["staffId"], str(uuid4()))
+    saved_q = repo.save(scope_q, Configuration.model_validate(_json.loads(raw_q)), None, "cfg-restart-q")
+    run_queued = repo.create_run(scope_q, configuration_id=saved_q["configurationId"], key="r-queued", seed=2, budget_ms=20000)
 
     claimed = repo.claim_run(scope, run_running["runId"])
     assert claimed is not None and claimed["jobState"] == "RUNNING"
@@ -611,6 +626,9 @@ def test_restart_recovery_marks_running_interrupted_and_requeues_queued(tmp_path
 
     # Boot a fresh FastAPI application instance against the same SQLite DB -> startup recovery triggers!
     app = create_app(db_path)
+    from scheduling.auth import SESSION_COOKIE_NAME
+    from tests.conftest import bind_session_for_workspace
+
     with authenticated_client(app) as client:
         v_interrupted = client.get(f"/api/runs/{run_running['runId']}").json()["data"]
         assert v_interrupted["jobState"] == "INTERRUPTED"
@@ -620,6 +638,9 @@ def test_restart_recovery_marks_running_interrupted_and_requeues_queued(tmp_path
         assert v_interrupted["solution"] is None
         assert v_interrupted["error"]["code"] == "RUN_INTERRUPTED"
 
+        # Switch cookie to scope_q within the same single TestClient lifespan
+        token_q = bind_session_for_workspace(db_path, workspace_id=scope_q, email="queue.admin@clinic.tw")
+        client.cookies.set(SESSION_COOKIE_NAME, token_q)
         # The previously QUEUED run must be picked up and solved cleanly to COMPLETED/SOLVED
         v_queued = _poll_until_terminal(client, run_queued["runId"])
         assert v_queued["jobState"] == "COMPLETED"

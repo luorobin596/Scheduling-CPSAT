@@ -143,7 +143,11 @@ function AppShell() {
               className="header-auth-btn"
               disabled={!oauthConfigured}
               title={oauthConfigured ? "使用 Google 帳號登入並保存診所設定與歷史班表" : "伺服器尚未設定 Google OAuth 憑證"}
-              onClick={() => loginWithGoogle(pathname + search)}
+              onClick={() => {
+                const returnTo =
+                  pathname === "/runs" || pathname.startsWith("/runs/") ? "/settings" : pathname + search;
+                loginWithGoogle(returnTo);
+              }}
             >
               使用 Google 帳號登入
             </button>

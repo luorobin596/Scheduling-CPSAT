@@ -392,8 +392,14 @@ def test_month_queries_separate_all_runs_from_published_schedules(tmp_path):
 
     run_checkpoint_only = repo.create_run(scope, configuration_id=cfg_nov["configurationId"], key="r2", seed=3, budget_ms=8000)
     repo.save_normal_checkpoint(scope, run_checkpoint_only["runId"], solved_nov.month_input, solved_nov.normal_snapshot)
+    repo.transition_run_state(
+        scope, run_checkpoint_only["runId"], expected_states=("QUEUED",), new_state="INTERRUPTED"
+    )
 
     run_queued = repo.create_run(scope, configuration_id=cfg_nov["configurationId"], key="r3", seed=3, budget_ms=8000)
+    repo.transition_run_state(
+        scope, run_queued["runId"], expected_states=("QUEUED",), new_state="INTERRUPTED"
+    )
     run_dec = repo.create_run(scope, configuration_id=cfg_dec["configurationId"], key="r-dec", seed=3, budget_ms=8000)
 
     all_nov = repo.list_runs(scope, "2026-11", page=1, page_size=2)
@@ -1216,6 +1222,7 @@ def test_missing_requests_pt_exclusion_stale_confirmation_and_list_ordering(tmp_
 
     # Valid run succeeds without needing PT confirmation
     r1 = repo.create_run(scope, configuration_id=saved["configurationId"], key="ok-1", seed=1, budget_ms=5000)
+    repo.transition_run_state(scope, r1["runId"], expected_states=("QUEUED",), new_state="INTERRUPTED")
     r2 = repo.create_run(scope, configuration_id=saved["configurationId"], key="ok-2", seed=2, budget_ms=5000)
 
     # Descending order (newest first) & pagination validation

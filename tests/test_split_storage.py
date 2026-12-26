@@ -212,9 +212,10 @@ def test_split_storage_single_clinic_settings_and_monthly_leaves_and_multi_runs(
     assert run1["inputSnapshot"]["configuration"]["staff"][0]["name"] == "改名正職甲"
     assert run1["inputSnapshot"]["configuration"]["period"]["closedDates"] == ["2027-01-01", "2027-01-02"]
 
-    # Idempotency replay returns same run
+    # Idempotency replay returns same run (even while active)
     run1_replay = repo.create_run_from_split_storage(acct_ws, month="2027-01", key="split-run-1")
     assert run1_replay["runId"] == run1["runId"]
+    repo.transition_run_state(acct_ws, run1["runId"], expected_states=("QUEUED",), new_state="INTERRUPTED")
 
     # 5. Overwrite clinic settings & 2027-01 leave, then launch Run #2
     clinic_v3 = deepcopy(saved2["clinicSettings"])
@@ -228,6 +229,7 @@ def test_split_storage_single_clinic_settings_and_monthly_leaves_and_multi_runs(
     assert run2["runId"] != run1["runId"]
     assert run2["inputSnapshot"]["configuration"]["staff"][0]["name"] == "再次改名甲"
     assert run2["inputSnapshot"]["configuration"]["period"]["closedDates"] == []
+    repo.transition_run_state(acct_ws, run2["runId"], expected_states=("QUEUED",), new_state="INTERRUPTED")
 
     # Verify Run #1 frozen snapshot is untouched and configuration_versions stayed at 0
     fetched_run1 = repo.get_run(acct_ws, run1["runId"])

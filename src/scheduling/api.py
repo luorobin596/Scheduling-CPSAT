@@ -31,8 +31,15 @@ from .config import AppConfig, load_config
 from .contracts import ClinicSettingsPayload, Configuration, Month, MonthlyLeavePayload, Payload
 from .delivery_service import DeliveryService
 from .ephemeral import EphemeralGuestStore
-from .ops import SecurityAndObservabilityMiddleware, TrustedProxyMiddleware, init_sentry_if_configured
+from .ops import (
+    RequestBodyTooLarge,
+    SecurityAndObservabilityMiddleware,
+    TrustedProxyMiddleware,
+    body_too_large_response,
+    init_sentry_if_configured,
+)
 from .policy import default_presentation
+from .rate_limit import InMemorySlidingWindowRateLimiter, RateLimitDecision, RateLimitRule, RateLimiter, check_limits
 from .report_service import ReportService
 from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_HEADER_CSP, ReportTemplateVersion
 from .repository import Conflict, NotFound, Repository, create_repository
@@ -75,7 +82,7 @@ class CreateRun(Payload):
     accept_missing_requests: bool = Field(default=False, strict=True)
     confirmed_missing_staff_ids: list[UUID] = Field(default_factory=list)
     seed: int = Field(default=0, strict=True)
-    budget_ms: int = Field(default=60_000, strict=True, gt=0, le=600_000)
+    budget_ms: int | None = Field(default=None, strict=True, gt=0)
     mode: Literal["COMFORT"] | None = None
 
     @model_validator(mode="after")
@@ -92,7 +99,7 @@ class CreateGuestRun(Payload):
     accept_missing_requests: bool = Field(default=False, strict=True)
     confirmed_missing_staff_ids: list[UUID] = Field(default_factory=list)
     seed: int = Field(default=0, strict=True)
-    budget_ms: int = Field(default=60_000, strict=True, gt=0, le=600_000)
+    budget_ms: int | None = Field(default=None, strict=True, gt=0)
     mode: Literal["COMFORT"] | None = None
 
 
@@ -220,6 +227,7 @@ def _format_run_summary(run: dict[str, Any]) -> dict[str, Any]:
         "mode": run["mode"],
         "seed": run["seed"],
         "budgetMs": run["budgetMs"],
+        "effectiveBudgetMs": run["budgetMs"],
         "jobState": run["jobState"],
         "outcome": run["outcome"],
         "phase": progress.get("phase") or run["jobState"],
@@ -239,7 +247,14 @@ def _format_run_summary(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _format_run_view(run: dict[str, Any], *, store: Any, scope: str) -> dict[str, Any]:
+def _format_run_view(
+    run: dict[str, Any],
+    *,
+    store: Any,
+    scope: str,
+    queue_ahead: int | None = None,
+    queue_tier: str | None = None,
+) -> dict[str, Any]:
     progress = run.get("progress") or {}
     summary = _format_run_summary(run)
     input_snapshot = run.get("inputSnapshot") or {}
@@ -263,6 +278,8 @@ def _format_run_view(run: dict[str, Any], *, store: Any, scope: str) -> dict[str
 
     return {
         **summary,
+        "queueAhead": queue_ahead,
+        "queueTier": queue_tier,
         "inputHash": run["inputHash"],
         "normalHash": run["normalHash"],
         "finalHash": run["finalHash"],
@@ -304,10 +321,12 @@ def create_app(
     oauth_client: GoogleOAuthClient | None = None,
     guest_ttl_seconds: float | None = None,
     email_delivery_enabled: bool | None = None,
+    rate_limiter: RateLimiter | None = None,
     config: AppConfig | None = None,
 ):
     cfg = config or load_config()
     email_enabled = cfg.email_delivery_enabled if email_delivery_enabled is None else bool(email_delivery_enabled)
+    limiter: RateLimiter = rate_limiter or InMemorySlidingWindowRateLimiter(max_keys=cfg.ratelimit_max_keys)
     init_sentry_if_configured(cfg.sentry_dsn)
 
     storage: Any = None
@@ -317,6 +336,48 @@ def create_app(
     report_service_ref: ReportService | None = None
     guest_report_service_ref: ReportService | None = None
     delivery_service_ref: DeliveryService | None = None
+
+    def _client_ip(request: Request) -> str:
+        ip = getattr(request.state, "client_ip", None)
+        if isinstance(ip, str) and ip.strip():
+            return ip.strip()
+        if request.client and request.client.host:
+            return request.client.host
+        return "unknown"
+
+    def _rate_limited_response(decision: RateLimitDecision) -> JSONResponse:
+        retry_after = max(1, int(decision.retry_after_seconds))
+        return error(
+            429,
+            "RATE_LIMITED",
+            f"操作過於頻繁，請於 {retry_after} 秒後再試",
+            [{"retryAfterSeconds": retry_after}],
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    def _enforce_rate_limits(rules: list[RateLimitRule], *, consume: bool = True) -> JSONResponse | None:
+        decision = check_limits(limiter, rules, consume=consume)
+        if not decision.allowed:
+            return _rate_limited_response(decision)
+        return None
+
+    def _read_rate_limit(request: Request, user_id: str | None) -> JSONResponse | None:
+        if user_id:
+            return _enforce_rate_limits(
+                [RateLimitRule("read_auth", user_id, cfg.rl_read_auth_per_min, 60.0)]
+            )
+        return _enforce_rate_limits(
+            [RateLimitRule("read_guest", _client_ip(request), cfg.rl_read_guest_per_min, 60.0)]
+        )
+
+    def _write_rate_limit(request: Request, user_id: str | None) -> JSONResponse | None:
+        if user_id:
+            return _enforce_rate_limits(
+                [RateLimitRule("write_auth", user_id, cfg.rl_write_per_min, 60.0)]
+            )
+        return _enforce_rate_limits(
+            [RateLimitRule("write_guest", _client_ip(request), cfg.rl_write_per_min, 60.0)]
+        )
 
     def repository() -> Any:
         nonlocal storage
@@ -353,7 +414,11 @@ def create_app(
     def guest_store() -> EphemeralGuestStore:
         nonlocal guest_store_ref
         if guest_store_ref is None:
-            guest_store_ref = EphemeralGuestStore(ttl_seconds=guest_ttl_seconds)
+            guest_store_ref = EphemeralGuestStore(
+                ttl_seconds=guest_ttl_seconds,
+                queue_heartbeat_seconds=cfg.guest_queue_heartbeat_seconds,
+                queue_max_wait_seconds=cfg.guest_queue_max_wait_seconds,
+            )
             app.state.guest_store = guest_store_ref
         return guest_store_ref
 
@@ -420,16 +485,16 @@ def create_app(
             request.state.workspace_id = session["workspaceId"]
         return session
 
-    def resolve_run_context(request: Request) -> tuple[bool, Any, ReportService, str] | None:
-        """Return (is_authenticated, store, report_service, scope) or None if neither session nor guest header."""
+    def resolve_run_context(request: Request) -> tuple[bool, Any, ReportService, str, str | None] | None:
+        """Return (is_authenticated, store, report_service, scope, user_id) or None if neither session nor guest header."""
         session = resolve_auth_session(request)
         if session is not None:
-            return True, repository(), reports(), session["workspaceId"]
+            return True, repository(), reports(), session["workspaceId"], session["userId"]
         guest_sid = _parse_guest_session_header(request.headers.get(GUEST_SESSION_HEADER))
         if guest_sid is not None:
             request.state.auth_mode = "guest"
             request.state.workspace_id = None
-            return False, guest_store(), guest_reports(), guest_sid
+            return False, guest_store(), guest_reports(), guest_sid, None
         return None
 
     @asynccontextmanager
@@ -443,6 +508,7 @@ def create_app(
         runner = executor()
         _app.state.config = cfg
         _app.state.email_delivery_enabled = email_enabled
+        _app.state.rate_limiter = limiter
         _app.state.repository = repo
         _app.state.auth_service = auth_svc
         _app.state.guest_store = g_store
@@ -473,6 +539,7 @@ def create_app(
     app = FastAPI(title="診所排班", lifespan=lifespan)
     app.state.config = cfg
     app.state.email_delivery_enabled = email_enabled
+    app.state.rate_limiter = limiter
     # Starlette executes middlewares LIFO: Security runs inner, TrustedProxy runs outermost.
     app.add_middleware(SecurityAndObservabilityMiddleware, config=cfg)
     app.add_middleware(
@@ -480,6 +547,10 @@ def create_app(
         trusted_proxies=cfg.trusted_proxies,
         trust_cf_header=cfg.trust_cf_header,
     )
+
+    @app.exception_handler(RequestBodyTooLarge)
+    async def request_body_too_large(_request, exc: RequestBodyTooLarge):
+        return body_too_large_response(exc.max_bytes)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
@@ -504,6 +575,10 @@ def create_app(
     @app.exception_handler(Conflict)
     async def conflict(request, exc):
         details = [exc.details] if isinstance(exc.details, dict) else (list(exc.details) if exc.details else [])
+        if exc.code == "ACTIVE_RUN_EXISTS":
+            return error(409, exc.code, "目前已有排班工作正在排隊或計算中，請等待完成後再送出", details)
+        if exc.code == "GUEST_CONCURRENT_RUN_LIMIT":
+            return error(409, exc.code, "目前已有訪客排班工作正在排隊或計算中，請等待完成後再試", details)
         return error(409, exc.code, "設定版本、識別碼或儲存請求與現有紀錄衝突", details)
 
     @app.exception_handler(sqlite3.OperationalError)
@@ -617,7 +692,13 @@ def create_app(
     def auth_me(request: Request):
         auth = auth_service()
         session = resolve_auth_session(request)
-        features = {"emailDeliveryEnabled": email_enabled}
+        limited = _read_rate_limit(request, session["userId"] if session is not None else None)
+        if limited is not None:
+            return limited
+        features = {
+            "emailDeliveryEnabled": email_enabled,
+            "guestSchedulingEnabled": cfg.guest_scheduling_enabled,
+        }
         if session is None:
             return JSONResponse(
                 {
@@ -652,6 +733,9 @@ def create_app(
 
     @app.get("/api/auth/google/login")
     def google_oauth_login(request: Request, return_to: Annotated[str | None, Query(alias="returnTo")] = None):
+        limited = _enforce_rate_limits([RateLimitRule("oauth", _client_ip(request), cfg.rl_oauth_per_min, 60.0)])
+        if limited is not None:
+            return limited
         auth = auth_service()
         # In production (SCHEDULING_PUBLIC_ORIGIN configured), never trust dynamic Host / X-Forwarded-Host.
         if cfg.public_origin:
@@ -681,6 +765,9 @@ def create_app(
         state: str | None = None,
         oauth_error: Annotated[str | None, Query(alias="error")] = None,
     ):
+        limited = _enforce_rate_limits([RateLimitRule("oauth", _client_ip(request), cfg.rl_oauth_per_min, 60.0)])
+        if limited is not None:
+            return limited
         if oauth_error:
             resp = RedirectResponse(url="/settings?authError=cancelled", status_code=302, headers={"Cache-Control": "no-store"})
             _clear_oauth_txn_cookie(resp, request)
@@ -715,7 +802,10 @@ def create_app(
     @app.post("/api/auth/logout")
     def auth_logout(request: Request):
         raw_token = request.cookies.get(SESSION_COOKIE_NAME)
-        resolve_auth_session(request)
+        session = resolve_auth_session(request)
+        limited = _write_rate_limit(request, session["userId"] if session is not None else None)
+        if limited is not None:
+            return limited
         auth_service().revoke_session(raw_token)
         resp = JSONResponse({"data": {"loggedOut": True}}, headers={"Cache-Control": "no-store"})
         _clear_session_cookie(resp, request)
@@ -725,7 +815,13 @@ def create_app(
     def delete_account(request: Request):
         session = resolve_auth_session(request)
         if session is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _write_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         workspace_id = session["workspaceId"]
         active_run_ids = repository().delete_account_workspace(session["userId"], workspace_id)
         if active_run_ids and executor_ref is not None:
@@ -744,7 +840,13 @@ def create_app(
     def read_clinic_settings(request: Request):
         session = resolve_auth_session(request)
         if session is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _read_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         saved = repo.get_clinic_settings(session["workspaceId"])
         if saved is None:
@@ -768,7 +870,13 @@ def create_app(
     def save_clinic_settings(request: Request, body: SaveClinicSettings):
         session = resolve_auth_session(request)
         if session is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _write_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         saved = repo.upsert_clinic_settings(session["workspaceId"], body.clinic_settings)
         return JSONResponse({"data": saved}, headers={"Cache-Control": "no-store"})
@@ -781,7 +889,13 @@ def create_app(
             return error(422, "INVALID_MONTH", "月份無效")
         session = resolve_auth_session(request)
         if session is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _read_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         return JSONResponse(
             {"data": repo.get_monthly_leave(session["workspaceId"], month)},
@@ -792,7 +906,13 @@ def create_app(
     def save_monthly_leave(request: Request, body: SaveMonthlyLeave):
         session = resolve_auth_session(request)
         if session is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _write_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         try:
             saved = repo.upsert_monthly_leave(session["workspaceId"], body.monthly_leave)
@@ -825,7 +945,13 @@ def create_app(
             return error(422, "INVALID_MONTH", "月份無效")
         session = resolve_auth_session(request)
         if session is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _read_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         result = repo.read(session["workspaceId"], month)
         return {"data": result or {"configurationId": None, "configuration": draft(month), "effectivePolicy": None}}
@@ -836,7 +962,13 @@ def create_app(
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         session = resolve_auth_session(request)
         if session is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _write_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         expand(body.configuration)
         repo = repository()
         base = str(body.base_configuration_id) if body.base_configuration_id else None
@@ -848,6 +980,7 @@ def create_app(
 
     @app.post("/api/guest/runs", status_code=202)
     def create_guest_run(
+        request: Request,
         body: CreateGuestRun,
         idempotency_key: Annotated[str, Header(min_length=1)],
         x_guest_session_id: Annotated[str | None, Header(alias=GUEST_SESSION_HEADER)] = None,
@@ -859,23 +992,61 @@ def create_app(
                 "系統正在更新重啟中，暫停受理新排班，請稍候重試",
                 headers={"Retry-After": "5"},
             )
+        if not cfg.guest_scheduling_enabled:
+            return error(
+                503,
+                "GUEST_SCHEDULING_DISABLED",
+                "目前暫停未登入訪客排班，請登入診所帳號使用或稍後再試",
+                headers={"Retry-After": "60"},
+            )
         if not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         guest_sid = _parse_guest_session_header(x_guest_session_id)
         if guest_sid is None:
             return error(422, "INVALID_GUEST_SESSION", "缺少有效的訪客暫存工作階段識別碼")
+
+        default_guest_budget = min(45_000, cfg.max_guest_budget_ms)
+        effective_budget_ms = default_guest_budget if body.budget_ms is None else body.budget_ms
+        if effective_budget_ms > cfg.max_guest_budget_ms:
+            return error(
+                422,
+                "INVALID_BUDGET",
+                f"訪客排班運算上限為 {cfg.max_guest_budget_ms // 1000} 秒（{cfg.max_guest_budget_ms} ms）",
+                [{"path": "budgetMs", "maxBudgetMs": cfg.max_guest_budget_ms}],
+            )
+
+        client_ip = _client_ip(request)
+        core_rules = [
+            RateLimitRule("guest_run_10m", client_ip, cfg.rl_guest_run_per_10min, 600.0),
+            RateLimitRule("guest_run_1h", client_ip, cfg.rl_guest_run_per_hour, 3600.0),
+        ]
         g_store = guest_store()
+        pre_decision = check_limits(limiter, core_rules, consume=False)
+        if not pre_decision.allowed and not g_store.has_run_idempotency(guest_sid, "guest_run_create", idempotency_key):
+            return _rate_limited_response(pre_decision)
+
+        replay_tracker: list[bool] = []
         try:
             run = g_store.create_guest_run(
                 guest_sid,
                 configuration_model=body.configuration,
                 key=idempotency_key,
                 seed=body.seed,
-                budget_ms=body.budget_ms,
+                budget_ms=effective_budget_ms,
                 accept_missing_requests=body.accept_missing_requests,
                 confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
+                client_ip=client_ip,
+                max_queued=cfg.max_guest_queue,
+                replay_tracker=replay_tracker,
             )
         except Conflict as exc:
+            if exc.code == "SERVICE_BUSY":
+                return error(
+                    503,
+                    "SERVICE_BUSY",
+                    "目前排班佇列已滿，請稍後再試",
+                    headers={"Retry-After": "15"},
+                )
             if exc.code == "MISSING_REQUESTS_CONFIRMATION_REQUIRED":
                 raw_details = exc.details or {}
                 missing_ids = list(raw_details.get("missingStaffIds") or [])
@@ -899,7 +1070,10 @@ def create_app(
                 return error(422, "MODE_NOT_AVAILABLE", "第一版尚未開放時數達標型")
             return error(422, "INVALID_RUN_REQUEST", str(exc))
 
-        if executor_ref is not None:
+        is_replay = bool(replay_tracker and replay_tracker[-1])
+        if not is_replay:
+            check_limits(limiter, core_rules, consume=True)
+        if executor_ref is not None and not is_replay:
             executor_ref.notify()
         return JSONResponse(
             {
@@ -908,6 +1082,7 @@ def create_app(
                     "configurationId": run["configurationId"],
                     "month": run["month"],
                     "jobState": run["jobState"],
+                    "effectiveBudgetMs": run["budgetMs"],
                     "statusUrl": f"/api/runs/{run['runId']}",
                 }
             },
@@ -957,9 +1132,34 @@ def create_app(
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         session = resolve_auth_session(request)
         if session is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
-        repo = repository()
+
+        default_auth_budget = min(60_000, cfg.max_auth_budget_ms)
+        effective_budget_ms = default_auth_budget if body.budget_ms is None else body.budget_ms
+        if effective_budget_ms > cfg.max_auth_budget_ms:
+            return error(
+                422,
+                "INVALID_BUDGET",
+                f"已登入排班運算上限為 {cfg.max_auth_budget_ms // 1000} 秒（{cfg.max_auth_budget_ms} ms）",
+                [{"path": "budgetMs", "maxBudgetMs": cfg.max_auth_budget_ms}],
+            )
+
+        user_id = session["userId"]
         scope = session["workspaceId"]
+        op_name = "run_create" if body.configuration_id is not None else "run_create_split"
+        core_rules = [
+            RateLimitRule("auth_run_1m", user_id, cfg.rl_auth_run_per_min, 60.0),
+            RateLimitRule("auth_run_1h", user_id, cfg.rl_auth_run_per_hour, 3600.0),
+        ]
+        repo = repository()
+        pre_decision = check_limits(limiter, core_rules, consume=False)
+        if not pre_decision.allowed and not repo.has_run_idempotency(scope, op_name, idempotency_key):
+            return _rate_limited_response(pre_decision)
+
+        replay_tracker: list[bool] = []
         try:
             if body.configuration_id is not None:
                 run = repo.create_run(
@@ -967,9 +1167,11 @@ def create_app(
                     configuration_id=body.configuration_id,
                     key=idempotency_key,
                     seed=body.seed,
-                    budget_ms=body.budget_ms,
+                    budget_ms=effective_budget_ms,
                     accept_missing_requests=body.accept_missing_requests,
                     confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
+                    max_queued=cfg.max_auth_queue,
+                    replay_tracker=replay_tracker,
                 )
             else:
                 assert body.month is not None
@@ -978,11 +1180,20 @@ def create_app(
                     month=body.month,
                     key=idempotency_key,
                     seed=body.seed,
-                    budget_ms=body.budget_ms,
+                    budget_ms=effective_budget_ms,
                     accept_missing_requests=body.accept_missing_requests,
                     confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
+                    max_queued=cfg.max_auth_queue,
+                    replay_tracker=replay_tracker,
                 )
         except Conflict as exc:
+            if exc.code == "SERVICE_BUSY":
+                return error(
+                    503,
+                    "SERVICE_BUSY",
+                    "目前排班佇列已滿，請稍後再試",
+                    headers={"Retry-After": "15"},
+                )
             if exc.code == "MISSING_REQUESTS_CONFIRMATION_REQUIRED":
                 raw_details = exc.details or {}
                 missing_ids = list(raw_details.get("missingStaffIds") or [])
@@ -1028,7 +1239,10 @@ def create_app(
                 return error(422, "INVALID_RUN_REQUEST", str(exc))
             raise
 
-        if executor_ref is not None:
+        is_replay = bool(replay_tracker and replay_tracker[-1])
+        if not is_replay:
+            check_limits(limiter, core_rules, consume=True)
+        if executor_ref is not None and not is_replay:
             executor_ref.notify()
         return JSONResponse(
             {
@@ -1037,6 +1251,7 @@ def create_app(
                     "configurationId": run["configurationId"],
                     "month": run["month"],
                     "jobState": run["jobState"],
+                    "effectiveBudgetMs": run["budgetMs"],
                     "statusUrl": f"/api/runs/{run['runId']}",
                 }
             },
@@ -1058,11 +1273,17 @@ def create_app(
             return error(422, "INVALID_MONTH", "月份無效")
         ctx = resolve_run_context(request)
         if ctx is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return JSONResponse(
                 {"data": {"items": [], "page": page, "pageSize": page_size, "total": 0}},
                 headers={"Cache-Control": "no-store"},
             )
-        _is_auth, store, _rep_svc, scope = ctx
+        _is_auth, store, _rep_svc, scope, user_id = ctx
+        limited = _read_rate_limit(request, user_id)
+        if limited is not None:
+            return limited
         result = store.list_runs(
             scope,
             month,
@@ -1086,13 +1307,39 @@ def create_app(
     def get_run(request: Request, run_id: UUID):
         ctx = resolve_run_context(request)
         if ctx is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             raise NotFound("RUN_NOT_FOUND")
-        _is_auth, store, _rep_svc, scope = ctx
+        is_auth, store, _rep_svc, scope, user_id = ctx
+        limited = _read_rate_limit(request, user_id)
+        if limited is not None:
+            return limited
         run = store.get_run(scope, run_id)
         if run is None:
+            if not is_auth and guest_store().was_queued_run_expired(scope, run_id):
+                return error(404, "GUEST_QUEUE_EXPIRED", "排隊等待逾時，請返回設定頁重新開始排班")
             raise NotFound("RUN_NOT_FOUND")
+        queue_tier = "AUTHENTICATED" if is_auth else "GUEST"
+        queue_ahead: int | None = None
+        if run["jobState"] == "QUEUED":
+            if is_auth:
+                pos = repository().get_queued_position(scope, run["runId"])
+                queue_ahead = 0 if pos is None else pos
+            else:
+                auth_waiting = repository().count_queued_runs()
+                guest_pos = guest_store().get_queued_position(scope, run["runId"])
+                queue_ahead = auth_waiting + (0 if guest_pos is None else guest_pos)
         return JSONResponse(
-            {"data": _format_run_view(run, store=store, scope=scope)},
+            {
+                "data": _format_run_view(
+                    run,
+                    store=store,
+                    scope=scope,
+                    queue_ahead=queue_ahead,
+                    queue_tier=queue_tier,
+                )
+            },
             headers={"Cache-Control": "no-store"},
         )
 
@@ -1104,8 +1351,14 @@ def create_app(
     ):
         ctx = resolve_run_context(request)
         if ctx is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             raise NotFound("RUN_NOT_FOUND")
-        _is_auth, _store, rep_svc, scope = ctx
+        _is_auth, _store, rep_svc, scope, user_id = ctx
+        limited = _write_rate_limit(request, user_id)
+        if limited is not None:
+            return limited
         template_version = body.template_version if body is not None else DEFAULT_REPORT_TEMPLATE_VERSION
         try:
             report = rep_svc.ensure_report_for_run(scope, run_id, template_version=template_version)
@@ -1128,8 +1381,14 @@ def create_app(
     ):
         ctx = resolve_run_context(request)
         if ctx is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             raise NotFound("REPORT_NOT_FOUND")
-        _is_auth, _store, rep_svc, scope = ctx
+        _is_auth, _store, rep_svc, scope, user_id = ctx
+        limited = _write_rate_limit(request, user_id)
+        if limited is not None:
+            return limited
         artifacts = tuple(body.artifacts) if body is not None else ("html",)
         try:
             report = rep_svc.retry_report_artifacts(scope, report_id, artifacts=artifacts)
@@ -1148,8 +1407,14 @@ def create_app(
     def get_report_html(request: Request, report_id: UUID):
         ctx = resolve_run_context(request)
         if ctx is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             raise NotFound("REPORT_NOT_FOUND")
-        _is_auth, store, _rep_svc, scope = ctx
+        _is_auth, store, _rep_svc, scope, user_id = ctx
+        limited = _read_rate_limit(request, user_id)
+        if limited is not None:
+            return limited
         report = store.get_report(scope, report_id, include_html=True)
         if report is None:
             raise NotFound("REPORT_NOT_FOUND")
@@ -1191,9 +1456,15 @@ def create_app(
             return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
         session = await run_in_threadpool(auth_service().resolve_session, request.cookies.get(SESSION_COOKIE_NAME))
         if session is None:
+            limited = _write_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入後再寄送報告")
         request.state.auth_mode = "account"
         request.state.workspace_id = session["workspaceId"]
+        limited = _write_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         if not idempotency_key or not idempotency_key.strip():
             return error(422, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 不可為空白")
         try:
@@ -1236,7 +1507,13 @@ def create_app(
             return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
         session = resolve_auth_session(request)
         if session is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _read_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         scope = session["workspaceId"]
         if repo.get_report(scope, report_id) is None:
@@ -1250,7 +1527,13 @@ def create_app(
             return error(403, "FEATURE_DISABLED", "郵件寄送功能目前未開放")
         session = resolve_auth_session(request)
         if session is None:
+            limited = _read_rate_limit(request, None)
+            if limited is not None:
+                return limited
             return error(401, "AUTH_REQUIRED", "請先使用 Google 帳號登入")
+        limited = _read_rate_limit(request, session["userId"])
+        if limited is not None:
+            return limited
         repo = repository()
         scope = session["workspaceId"]
         item = repo.get_delivery(scope, delivery_id)

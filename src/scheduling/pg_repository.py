@@ -619,6 +619,8 @@ class PostgresRepository:
         budget_ms: int = 60_000,
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
+        max_queued: int | None = None,
+        replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         confirmed_sorted = validate_run_creation_args(
             key=key,
@@ -681,6 +683,9 @@ class PostgresRepository:
                 ).fetchone()
                 if run_row is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.clear()
+                    replay_tracker.append(True)
                 return format_run_creation_receipt(run_row)
 
             active_run = conn.execute(
@@ -689,6 +694,10 @@ class PostgresRepository:
             ).fetchone()
             if active_run is not None:
                 raise Conflict("ACTIVE_RUN_EXISTS", details={"activeRunId": active_run["id"]})
+            if max_queued is not None:
+                queued_row = conn.execute("SELECT COUNT(*) AS cnt FROM runs WHERE job_state = 'QUEUED'").fetchone()
+                if queued_row is not None and int(queued_row["cnt"]) >= max_queued:
+                    raise Conflict("SERVICE_BUSY")
 
             combined_model = combine_configuration(
                 clinic_data,
@@ -797,6 +806,9 @@ class PostgresRepository:
                 ).fetchone()
                 if replay_row is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.clear()
+                    replay_tracker.append(True)
                 return format_run_creation_receipt(replay_row)
 
             run_row = conn.execute(
@@ -805,6 +817,9 @@ class PostgresRepository:
                 FROM runs WHERE workspace_id = %s AND id = %s""",
                 (scope, run_id),
             ).fetchone()
+            if replay_tracker is not None:
+                replay_tracker.clear()
+                replay_tracker.append(False)
             return format_run_creation_receipt(run_row)
 
         return self._run_write(_op)
@@ -819,6 +834,8 @@ class PostgresRepository:
         budget_ms: int = 60_000,
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
+        max_queued: int | None = None,
+        replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         confirmed_sorted = validate_run_creation_args(
             key=key,
@@ -861,6 +878,9 @@ class PostgresRepository:
                 ).fetchone()
                 if run_row is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.clear()
+                    replay_tracker.append(True)
                 return format_run_creation_receipt(run_row)
 
             cfg_row = conn.execute(
@@ -878,6 +898,10 @@ class PostgresRepository:
             ).fetchone()
             if active_run is not None:
                 raise Conflict("ACTIVE_RUN_EXISTS", details={"activeRunId": active_run["id"]})
+            if max_queued is not None:
+                queued_row = conn.execute("SELECT COUNT(*) AS cnt FROM runs WHERE job_state = 'QUEUED'").fetchone()
+                if queued_row is not None and int(queued_row["cnt"]) >= max_queued:
+                    raise Conflict("SERVICE_BUSY")
 
             content = json.loads(cfg_row["content_json"])
             configuration = content["configuration"]
@@ -980,6 +1004,9 @@ class PostgresRepository:
                 ).fetchone()
                 if replay_row is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.clear()
+                    replay_tracker.append(True)
                 return format_run_creation_receipt(replay_row)
 
             run_row = conn.execute(
@@ -988,6 +1015,9 @@ class PostgresRepository:
                 FROM runs WHERE workspace_id = %s AND id = %s""",
                 (scope, run_id),
             ).fetchone()
+            if replay_tracker is not None:
+                replay_tracker.clear()
+                replay_tracker.append(False)
             return format_run_creation_receipt(run_row)
 
         return self._run_write(_op)
@@ -1412,6 +1442,43 @@ class PostgresRepository:
             return scope, format_run_row(row, include_snapshots=True)
 
         return self._run_write(_op)
+
+    def has_run_idempotency(self, scope: str, operation: str, key: str) -> bool:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM idempotency_requests WHERE workspace_id = %s AND operation = %s AND request_key = %s",
+                (scope, operation, key),
+            ).fetchone()
+            return row is not None
+
+        return self._run_read(_op)
+
+    def count_queued_runs(self) -> int:
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> int:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM runs WHERE job_state = 'QUEUED'").fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+        return self._run_read(_op)
+
+    def get_queued_position(self, scope: str, run_id: str | UUID) -> int | None:
+        """Return 0-indexed FIFO queue position among persistent QUEUED runs, or None if not QUEUED."""
+        run_id_str = _canon_uuid(run_id)
+
+        def _op(conn: psycopg.Connection[dict[str, Any]]) -> int | None:
+            target = conn.execute(
+                "SELECT created_at, id FROM runs WHERE workspace_id = %s AND id = %s AND job_state = 'QUEUED'",
+                (scope, run_id_str),
+            ).fetchone()
+            if target is None:
+                return None
+            row = conn.execute(
+                """SELECT COUNT(*) AS cnt FROM runs
+                WHERE job_state = 'QUEUED' AND (created_at, id) < (%s, %s)""",
+                (target["created_at"], target["id"]),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+        return self._run_read(_op)
 
     def update_run_progress(
         self,

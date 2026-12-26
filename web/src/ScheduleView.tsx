@@ -5,6 +5,7 @@ import {
   artifactStateLabel,
   jobStateLabel,
   outcomeLabel,
+  parseRetryAfterMs,
   type ReportSummary,
   type RunSummary,
   type RunView,
@@ -296,7 +297,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
     let timer: number | undefined;
     let currentAbort: AbortController | null = null;
 
-    const scheduleNext = () => {
+    const scheduleNext = (delayMs = 1500) => {
       if (!active) return;
       timer = window.setTimeout(() => {
         if (!active) return;
@@ -309,8 +310,12 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
             if (!active) return;
             if (notifyIfUnauthorized(response)) return;
             if (response.status === 404) return;
+            if (response.status === 429 || response.status === 503) {
+              scheduleNext(parseRetryAfterMs(response, 2000));
+              return;
+            }
             if (!response.ok) {
-              scheduleNext();
+              scheduleNext(2000);
               return;
             }
             let body: RunDetailEnvelope | null = null;
@@ -332,10 +337,10 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
           })
           .catch(() => {
             if (active) {
-              scheduleNext();
+              scheduleNext(2000);
             }
           });
-      }, 500);
+      }, delayMs);
     };
 
     scheduleNext();
@@ -365,7 +370,12 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
       if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
       if (!response.ok || !body?.data) {
-        setReportError(body?.error?.message ?? "建立本版報告失敗，請重試");
+        if (response.status === 429 || response.status === 503) {
+          const waitSec = Math.ceil(parseRetryAfterMs(response, 2000) / 1000);
+          setReportError(`${body?.error?.message ?? "操作過於頻繁或服務忙碌"}（建議 ${waitSec} 秒後再試）`);
+        } else {
+          setReportError(body?.error?.message ?? "建立本版報告失敗，請重試");
+        }
         return;
       }
       const report = body.data;
@@ -400,7 +410,12 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       const body = (await response.json().catch(() => null)) as ReportEnvelope | null;
       if (abort.signal.aborted || selectedRunIdRef.current !== targetRunId) return;
       if (!response.ok || !body?.data) {
-        setReportError(body?.error?.message ?? "重試產生本版報告失敗，請稍後再試");
+        if (response.status === 429 || response.status === 503) {
+          const waitSec = Math.ceil(parseRetryAfterMs(response, 2000) / 1000);
+          setReportError(`${body?.error?.message ?? "操作過於頻繁或服務忙碌"}（建議 ${waitSec} 秒後再試）`);
+        } else {
+          setReportError(body?.error?.message ?? "重試產生本版報告失敗，請稍後再試");
+        }
         return;
       }
       const report = body.data;

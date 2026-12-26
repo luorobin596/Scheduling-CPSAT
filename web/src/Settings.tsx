@@ -23,7 +23,7 @@ import {
 import {ModeSettings} from "./ModeSettings";
 import {MonthlyRequests} from "./MonthlyRequests";
 import {RoleSettings} from "./RoleSettings";
-import type {CreateRunAccepted, MissingConfirmationDetail} from "./runs";
+import {parseRetryAfterMs, type CreateRunAccepted, type MissingConfirmationDetail} from "./runs";
 import {StaffSettings} from "./StaffSettings";
 
 type ClinicSettingsApiResponse = {
@@ -100,6 +100,54 @@ function loadGuestDraftFromSession(targetMonth: string): Configuration {
   return createEmptyConfiguration(targetMonth);
 }
 
+function consumeGuestDraftFromSession(): Configuration | null {
+  try {
+    const raw = window.sessionStorage.getItem(GUEST_DRAFT_KEY);
+    if (!raw) return null;
+    window.sessionStorage.removeItem(GUEST_DRAFT_KEY);
+    const parsed = JSON.parse(raw) as Configuration;
+    if (parsed && typeof parsed === "object" && parsed.calendar && parsed.coverage && parsed.comfortPolicy) {
+      return parsed;
+    }
+  } catch {
+    try {
+      window.sessionStorage.removeItem(GUEST_DRAFT_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return null;
+}
+
+function formatActionError(
+  response: Response,
+  code: string | undefined,
+  message: string | undefined,
+  fallback: string,
+): string {
+  if (response.status === 413 || code === "CONTENT_TOO_LARGE") {
+    return message || "請求內容大小超過系統上限（512 KB），請精簡設定後重試";
+  }
+  if (response.status === 429 || code === "RATE_LIMITED") {
+    const waitMs = parseRetryAfterMs(response, 5000, 1000, 3_600_000);
+    const waitSec = Math.ceil(waitMs / 1000);
+    if (message && message.includes("秒")) return message;
+    return `${message ?? "操作過於頻繁"}，建議 ${waitSec} 秒後再試`;
+  }
+  if (response.status === 503 && code === "GUEST_SCHEDULING_DISABLED") {
+    return message || "目前暫停未登入訪客排班，請登入診所帳號使用或稍後再試";
+  }
+  if (response.status === 503) {
+    const waitMs = parseRetryAfterMs(response, 15000, 1000, 600_000);
+    const waitSec = Math.ceil(waitMs / 1000);
+    return `${message ?? "目前排班佇列已滿或服務忙碌"}（建議約 ${waitSec} 秒後再試）`;
+  }
+  if (response.status === 409 && (code === "ACTIVE_RUN_EXISTS" || code === "GUEST_CONCURRENT_RUN_LIMIT")) {
+    return message || "目前已有排班工作正在排隊或計算中，請等待完成後再試";
+  }
+  return message ?? fallback;
+}
+
 function saveGuestDraftToSession(config: Configuration) {
   try {
     window.sessionStorage.setItem(GUEST_DRAFT_KEY, JSON.stringify(config));
@@ -109,7 +157,7 @@ function saveGuestDraftToSession(config: Configuration) {
 }
 
 export function Settings({onNavigate = path => location.assign(path)}: Props) {
-  const {status: authStatus, requestHeaders} = useAuth();
+  const {status: authStatus, guestSchedulingEnabled, requestHeaders} = useAuth();
   const isAuthenticated = authStatus === "authenticated";
 
   const [month, setMonth] = useState<string>(
@@ -124,6 +172,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
   const [savedClinicJson, setSavedClinicJson] = useState("");
   const [savedLeaveJson, setSavedLeaveJson] = useState("");
   const [isEditingClinic, setIsEditingClinic] = useState(true);
+  const [carryoverNotice, setCarryoverNotice] = useState(false);
   const [status, setStatus] = useState("");
   const [statusInRequests, setStatusInRequests] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -137,6 +186,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
   const confirmedRunKey = useRef("");
   const hasLoadedClinicRef = useRef(false);
   const hasAutoJumpedRef = useRef(false);
+  const carryoverLeaveRef = useRef<{month: string; closedDates: string[]; requests: StaffRequest[]} | null>(null);
   const errorSummaryRef = useRef<HTMLDivElement>(null);
   const missingDialogRef = useRef<HTMLDivElement>(null);
 
@@ -160,6 +210,8 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
   useEffect(() => {
     hasLoadedClinicRef.current = false;
     hasAutoJumpedRef.current = false;
+    carryoverLeaveRef.current = null;
+    setCarryoverNotice(false);
     setDraft(null);
     setFixedRows([]);
     setErrors([]);
@@ -232,22 +284,82 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
 
         if (clinicResp?.data) {
           const clinicData = clinicResp.data;
-          const merged: Configuration = {
+          let merged: Configuration = {
             ...clinicData.clinicSettings,
             period: {month: leaveData.month, closedDates: leaveData.closedDates},
             requests: leaveData.requests,
           };
+          let didCarryover = false;
+          if (!clinicData.exists) {
+            const carried = consumeGuestDraftFromSession();
+            if (carried) {
+              didCarryover = true;
+              const carriedMonth =
+                carried.period?.month && /^\d{4}-\d{2}$/.test(carried.period.month)
+                  ? carried.period.month
+                  : null;
+              const hasUrlMonth = Boolean(new URLSearchParams(location.search).get("month"));
+              const carriedClinic = extractClinicSettings(carried);
+              if (carriedMonth && carriedMonth !== leaveData.month && !hasUrlMonth) {
+                const carriedClosed = Array.isArray(carried.period?.closedDates) ? carried.period.closedDates : [];
+                const carriedRequests = Array.isArray(carried.requests) ? carried.requests : [];
+                carryoverLeaveRef.current = {
+                  month: carriedMonth,
+                  closedDates: carriedClosed,
+                  requests: carriedRequests,
+                };
+                merged = {
+                  ...carriedClinic,
+                  period: {month: carriedMonth, closedDates: carriedClosed},
+                  requests: carriedRequests,
+                };
+                history.replaceState(null, "", "/settings?month=" + encodeURIComponent(carriedMonth));
+                setMonth(carriedMonth);
+              } else {
+                const sameMonth = carriedMonth === leaveData.month;
+                merged = {
+                  ...carriedClinic,
+                  period: {
+                    month: leaveData.month,
+                    closedDates:
+                      sameMonth && Array.isArray(carried.period?.closedDates)
+                        ? carried.period.closedDates
+                        : leaveData.closedDates,
+                  },
+                  requests: sameMonth && Array.isArray(carried.requests) ? carried.requests : leaveData.requests,
+                };
+              }
+            }
+          }
           hasLoadedClinicRef.current = true;
           setClinicExists(clinicData.exists);
           setEffectivePolicy(clinicData.effectivePolicy);
           setSavedClinicJson(clinicData.exists ? JSON.stringify(extractClinicSettings(merged)) : "");
           setIsEditingClinic(!clinicData.exists);
+          setCarryoverNotice(didCarryover);
           setLeaveExists(leaveData.exists);
           setSavedLeaveJson(JSON.stringify(leavePayload));
           setDraft(merged);
           setFixedRows(fixedToDraftRows(merged.fixedAssignments));
           setLoadFailed(false);
         } else {
+          const pendingLeave = carryoverLeaveRef.current;
+          if (pendingLeave && pendingLeave.month === leaveData.month) {
+            carryoverLeaveRef.current = null;
+            setLeaveExists(leaveData.exists);
+            setSavedLeaveJson(JSON.stringify(leavePayload));
+            setDraft(prev =>
+              prev
+                ? {
+                    ...prev,
+                    period: {month: pendingLeave.month, closedDates: pendingLeave.closedDates},
+                    requests: pendingLeave.requests,
+                  }
+                : null,
+            );
+            setLoadFailed(false);
+            return;
+          }
           setLeaveExists(leaveData.exists);
           setSavedLeaveJson(JSON.stringify(leavePayload));
           setDraft(prev =>
@@ -336,6 +448,12 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
     const result = (await response.json().catch(() => null)) as ClinicSettingsApiResponse | null;
     if (!response.ok || !result?.data) {
       const fallback = result?.error?.message ?? "儲存診所設定失敗，請重試";
+      if (response.status === 429 || response.status === 503 || response.status === 413) {
+        const msg = formatActionError(response, result?.error?.code, result?.error?.message, fallback);
+        setRunError(msg);
+        setStatus(msg);
+        return null;
+      }
       const details = Array.isArray(result?.error?.details) ? result.error.details : [];
       const formatted = formatApiErrors(target, fallback, details);
       setErrors(formatted);
@@ -354,6 +472,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
     setDraft(merged);
     setFixedRows(fixedToDraftRows(merged.fixedAssignments));
     setIsEditingClinic(false);
+    setCarryoverNotice(false);
     setErrors([]);
     return merged;
   }
@@ -375,6 +494,12 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
     const result = (await response.json().catch(() => null)) as MonthlyLeaveApiResponse | null;
     if (!response.ok || !result?.data) {
       const fallback = result?.error?.message ?? "儲存當月排休失敗，請重試";
+      if (response.status === 429 || response.status === 503 || response.status === 413) {
+        const msg = formatActionError(response, result?.error?.code, result?.error?.message, fallback);
+        setRunError(msg);
+        setStatus(msg);
+        return false;
+      }
       const details = Array.isArray(result?.error?.details) ? result.error.details : [];
       const formatted = formatApiErrors(target, fallback, details);
       setErrors(formatted);
@@ -535,7 +660,14 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       }
 
       if (!response.ok || !result?.data) {
-        if (response.status === 409 && result?.error?.code === "IDEMPOTENCY_CONFLICT") {
+        const errCode = result?.error?.code;
+        if (
+          response.status === 413 ||
+          (response.status === 409 &&
+            (errCode === "IDEMPOTENCY_CONFLICT" ||
+              errCode === "ACTIVE_RUN_EXISTS" ||
+              errCode === "GUEST_CONCURRENT_RUN_LIMIT"))
+        ) {
           keyRef.current = "";
         }
         const fallback = result?.error?.message ?? "發起排班失敗，請重試";
@@ -545,8 +677,9 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
           setErrors(formatted);
           setStatus(formatted.map(e => e.message).join(" · "));
         } else {
-          setRunError(fallback);
-          setStatus(fallback);
+          const msg = formatActionError(response, errCode, result?.error?.message, fallback);
+          setRunError(msg);
+          setStatus(msg);
         }
         return;
       }
@@ -607,9 +740,19 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
           />
         </label>
         {authStatus === "loading" && <p role="status">正在載入帳號與排班設定…</p>}
+        {authStatus === "guest" && !guestSchedulingEnabled && (
+          <p className="guest-disabled-banner" role="alert">
+            目前系統暫停未登入訪客排班；您仍可整理草稿，請點擊右上方「使用 Google 帳號登入」後即可立即排班並保存設定。
+          </p>
+        )}
         {authStatus === "guest" && (
           <p className="guest-mode-banner" role="note">
             目前為未登入訪客模式：系統不會儲存診所參數、當月排休或班表至資料庫；排班完成後仍可檢視完整班表與報告，關閉網頁後將自動清除。
+          </p>
+        )}
+        {isAuthenticated && carryoverNotice && (
+          <p className="draft-carryover-banner" role="status">
+            已自動帶入您剛才填寫的設定草稿，請按「完成編輯」或「開始排班」保存至帳號
           </p>
         )}
         {month && loadFailed && !draft && (

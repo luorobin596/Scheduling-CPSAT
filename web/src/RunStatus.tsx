@@ -5,6 +5,7 @@ import {
   isTerminalJobState,
   jobStateLabel,
   outcomeLabel,
+  parseRetryAfterMs,
   phaseLabel,
   type RunView,
 } from "./runs";
@@ -22,8 +23,9 @@ type Props = {
   onNavigate: (path: string) => void;
 };
 
-const POLL_INTERVAL_MS = 350;
-const RETRY_INTERVAL_MS = 800;
+const QUEUED_POLL_INTERVAL_MS = 2000;
+const RUNNING_POLL_INTERVAL_MS = 1200;
+const RETRY_INTERVAL_MS = 2000;
 
 export function RunStatus({runId, onNavigate}: Props) {
   const {status: authStatus, requestHeaders} = useAuth();
@@ -69,12 +71,25 @@ export function RunStatus({runId, onNavigate}: Props) {
 
         if (notifyIfUnauthorized(response)) return;
         if (response.status === 404 || response.status === 400 || response.status === 422) {
-          setTerminalError(
-            response.status === 404
-              ? `找不到排班工作：${runId}`
-              : `無效的工作編號（${runId}），已停止查詢。`,
-          );
+          if (response.status === 404 && body?.error?.code === "GUEST_QUEUE_EXPIRED") {
+            setTerminalError("排隊等待逾時，請返回設定頁重新開始排班。");
+          } else {
+            setTerminalError(
+              response.status === 404
+                ? `找不到排班工作：${runId}`
+                : `無效的工作編號（${runId}），已停止查詢。`,
+            );
+          }
           setTransientError("");
+          return;
+        }
+        if (response.status === 429 || response.status === 503) {
+          const waitMs = parseRetryAfterMs(response, RETRY_INTERVAL_MS);
+          const waitSeconds = Math.ceil(waitMs / 1000);
+          setTransientError(
+            `${body?.error?.message ?? "伺服器忙碌或查詢過於頻繁"}，將於 ${waitSeconds} 秒後自動重試…`,
+          );
+          timerRef.current = window.setTimeout(pollOnce, waitMs);
           return;
         }
         if (!response.ok || !body?.data) {
@@ -89,7 +104,9 @@ export function RunStatus({runId, onNavigate}: Props) {
         setTerminalError("");
 
         if (!isTerminalJobState(nextRun.jobState)) {
-          timerRef.current = window.setTimeout(pollOnce, POLL_INTERVAL_MS);
+          const nextDelay =
+            nextRun.jobState === "QUEUED" ? QUEUED_POLL_INTERVAL_MS : RUNNING_POLL_INTERVAL_MS;
+          timerRef.current = window.setTimeout(pollOnce, nextDelay);
         }
       } catch {
         if (!active || abort.signal.aborted) return;
@@ -113,6 +130,9 @@ export function RunStatus({runId, onNavigate}: Props) {
 
   const settingsHref = run?.month ? `/settings?month=${encodeURIComponent(run.month)}` : "/settings";
   const terminal = run ? isTerminalJobState(run.jobState) : false;
+  const isQueued = run?.jobState === "QUEUED";
+  const isGuestQueue = run?.queueTier === "GUEST" || (run?.queueTier == null && authStatus === "guest");
+  const queueAhead = typeof run?.queueAhead === "number" && run.queueAhead >= 0 ? run.queueAhead : 0;
 
   return (
     <section className="run-status-page" aria-label="排班工作進度">
@@ -162,11 +182,33 @@ export function RunStatus({runId, onNavigate}: Props) {
 
       {run && (
         <div className="run-card">
+          {isQueued && (
+            <div className="queue-waiting-banner" role="status" aria-live="polite">
+              <p className="queue-waiting-title">
+                <span>伺服器忙線等待中</span>
+                <span className="waiting-dots" aria-hidden="true">
+                  <span>.</span>
+                  <span>.</span>
+                  <span>.</span>
+                </span>
+              </p>
+              <p className="queue-waiting-meta">
+                前方尚有 <strong>{queueAhead}</strong> 筆待排程
+                {isGuestQueue ? " · 已登入診所優先，順位可能調整" : ""}
+              </p>
+            </div>
+          )}
           <p role="status" className="run-headline">
             工作狀態：<strong>{jobStateLabel(run.jobState)}</strong> · 求解結果：
             <strong>{outcomeLabel(run.outcome, run.solverInfo?.status)}</strong>
           </p>
-          <p>{terminal ? "工作已達終態，已停止自動查詢。" : "工作執行中，正在自動更新進度…"}</p>
+          <p>
+            {terminal
+              ? "工作已達終態，已停止自動查詢。"
+              : isQueued
+                ? "已加入排隊，系統將自動為您開始計算…"
+                : "工作執行中，正在自動更新進度…"}
+          </p>
 
           <dl className="run-details">
             <dt>工作編號（runId）</dt>
