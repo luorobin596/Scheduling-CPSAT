@@ -42,6 +42,6 @@
 
 ## Impact
 
-- **後端程式**：新增 `src/scheduling/rate_limit.py`；修改 `src/scheduling/config.py`、`src/scheduling/contracts.py`、`src/scheduling/repository.py`、`src/scheduling/ephemeral.py`、`src/scheduling/runner.py`、`src/scheduling/api.py`。
+- **後端程式**：新增 `src/scheduling/rate_limit.py` 與 `src/scheduling/schema_v6.sql`（`schema_v5.sql` 已由 Change B `deliveries.seq` 佔用）；修改 `src/scheduling/config.py`、`src/scheduling/contracts.py`、`src/scheduling/repository.py`、`src/scheduling/pg_repository.py`、`src/scheduling/storage_shared.py`、`src/scheduling/ephemeral.py`、`src/scheduling/runner.py`、`src/scheduling/api.py`。
 - **前端程式**：修改 `web/src/runs.ts`、`web/src/auth.tsx`、`web/src/App.tsx`、`web/src/RunStatus.tsx`、`web/src/ScheduleView.tsx`、`web/src/Settings.tsx`、`web/src/style.css`。
-- **測試與文件**：新增 `tests/test_priority_queue_and_rate_limit.py` 與 Playwright 瀏覽器測試；更新 `ARCHITECTURE.md` 與 `DESIGN.md`。
+- **測試與文件**：新增 `tests/test_priority_queue_and_rate_limit.py` 與 Playwright 瀏覽器測試；同步調整 4 處同工作空間連建多活躍 run 之既有測試；更新 `ARCHITECTURE.md` 與 `DESIGN.md`。
