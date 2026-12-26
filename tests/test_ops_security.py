@@ -503,3 +503,134 @@ def test_health_probes_avoid_db_queries_and_deep_readyz_reports_503_on_failure(t
         assert r_fail.status_code == 503
         assert r_fail.json()["status"] == "not_ready"
         assert r_fail.json()["checks"]["database"] == "error"
+
+
+def test_config_postgres_url_validation_and_pooler_direct_requirement():
+    # Bad scheme, missing host, invalid port rejected without leaking credentials
+    with pytest.raises(ValueError, match="scheme") as exc_scheme:
+        load_config({"DATABASE_URL": "mysql://secret_user:top_secret_pw@db.example/app"})
+    assert "top_secret_pw" not in str(exc_scheme.value)
+
+    with pytest.raises(ValueError, match="hostname") as exc_host:
+        load_config({"DATABASE_URL": "postgresql://secret_user:top_secret_pw@/neondb"})
+    assert "top_secret_pw" not in str(exc_host.value)
+
+    with pytest.raises(ValueError, match="port") as exc_port:
+        load_config({"DATABASE_URL": "postgresql://secret_user:top_secret_pw@db.example:badport/neondb"})
+    assert "top_secret_pw" not in str(exc_port.value)
+
+    # HTTPS prod with -pooler. requires DATABASE_URL_DIRECT
+    prod_base = {
+        "SCHEDULING_PUBLIC_ORIGIN": "https://schedule.clinic.tw",
+        "SCHEDULING_SESSION_SECRET": "a-very-strong-session-secret-0123456789",
+        "SCHEDULING_SUPPORT_EMAIL": "ops@clinic.tw",
+        "GOOGLE_CLIENT_ID": "cid",
+        "GOOGLE_CLIENT_SECRET": "csecret",
+        "GOOGLE_REDIRECT_URI": "https://schedule.clinic.tw/api/auth/google/callback",
+        "DATABASE_URL": "postgresql://u:p@ep-cool-pooler.ap-southeast-1.aws.neon.tech/neondb",
+    }
+    with pytest.raises(ValueError, match="DATABASE_URL_DIRECT"):
+        load_config(prod_base)
+
+    # With DATABASE_URL_DIRECT set, HTTPS prod config validates cleanly
+    ok_cfg = load_config(
+        {
+            **prod_base,
+            "DATABASE_URL_DIRECT": "postgresql://u:p@ep-cool.ap-southeast-1.aws.neon.tech/neondb",
+        }
+    )
+    assert ok_cfg.database_url_direct is not None
+
+
+def test_init_sentry_warns_when_sdk_missing(caplog, monkeypatch):
+    import builtins
+    from scheduling.ops import init_sentry_if_configured
+
+    orig_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "sentry_sdk":
+            raise ImportError("No module named 'sentry_sdk'")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with caplog.at_level(logging.WARNING):
+        assert init_sentry_if_configured("https://public@example.invalid/1") is False
+    assert any("sentry-sdk" in rec.message for rec in caplog.records)
+
+
+def test_readyz_deep_fail_closed_in_https_without_token(tmp_path):
+    # Case 1: HTTPS public_origin without SCHEDULING_READYZ_DEEP_TOKEN
+    cfg_https = load_config(
+        {
+            "SCHEDULING_PUBLIC_ORIGIN": "https://schedule.clinic.tw",
+            "SCHEDULING_SESSION_SECRET": "a-very-strong-session-secret-0123456789",
+            "SCHEDULING_SUPPORT_EMAIL": "ops@clinic.tw",
+            "GOOGLE_CLIENT_ID": "cid",
+            "GOOGLE_CLIENT_SECRET": "csecret",
+            "GOOGLE_REDIRECT_URI": "https://schedule.clinic.tw/api/auth/google/callback",
+        }
+    )
+    app_https = create_app(tmp_path / "https_deep.sqlite3", start_executor=False, config=cfg_https)
+    with TestClient(app_https) as client:
+        r = client.get("/readyz?deep=1")
+        assert r.status_code == 403
+        assert r.json()["error"]["code"] == "READYZ_FORBIDDEN"
+        assert r.headers.get("cache-control") == "no-store"
+
+    # Case 2: Request scheme itself is https without token (even with localhost config)
+    app_local = create_app(tmp_path / "local_scheme_https.sqlite3", start_executor=False)
+    with TestClient(app_local, base_url="https://testserver") as client_s:
+        r_s = client_s.get("/readyz?deep=1")
+        assert r_s.status_code == 403
+        assert r_s.json()["error"]["code"] == "READYZ_FORBIDDEN"
+
+
+def test_nul_character_rejection_and_utc_iso_normalization(tmp_path):
+    from scheduling.storage_common import encoded as storage_encoded
+    from scheduling.storage_shared import format_iso_utc
+
+    with pytest.raises(ValueError, match="NUL"):
+        storage_encoded({"name": "bad\x00name"})
+    # Literal escaped backslash + u0000 text (not a real NUL char) stays allowed
+    assert storage_encoded({"note": "\\\\u0000"}) == '{"note":"\\\\\\\\u0000"}'
+
+    # API rejects NUL characters cleanly with 422
+    app = create_app(tmp_path / "nul_api.sqlite3", start_executor=False)
+    cfg_raw = _make_schedule_month_config(month="2029-08", staff1_name="正常\x00名字", mon_a_target=2)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/guest/runs",
+            headers={"Idempotency-Key": "nul-test"},
+            json={"configuration": cfg_raw},
+        )
+        assert resp.status_code == 422
+
+    # format_iso_utc normalizes Z and non-UTC offsets to +00:00
+    assert format_iso_utc("2026-12-25T10:00:00Z") == "2026-12-25T10:00:00+00:00"
+    assert format_iso_utc("2026-12-25T18:00:00+08:00") == "2026-12-25T10:00:00+00:00"
+
+
+def test_lazy_api_app_export_does_not_eagerly_create_app(monkeypatch):
+    import sys
+
+    called = False
+    import scheduling.api as api_mod
+
+    orig_create = api_mod.create_app
+
+    def spy_create(*args, **kwargs):
+        nonlocal called
+        called = True
+        return orig_create(*args, **kwargs)
+
+    # Importing scheduling.api must not invoke create_app at module load time
+    monkeypatch.setattr(api_mod, "create_app", spy_create)
+    assert "app" not in api_mod.__dict__
+    assert called is False
+    # Accessing __getattr__('app') creates it lazily on demand
+    lazy_app = api_mod.__getattr__("app")
+    assert called is True
+    assert lazy_app.title
+    assert sys.modules["scheduling.api"] is api_mod
+

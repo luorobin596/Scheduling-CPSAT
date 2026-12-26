@@ -319,6 +319,9 @@ def init_sentry_if_configured(sentry_dsn: str | None) -> bool:
     try:
         import sentry_sdk  # type: ignore[import-not-found]
     except ImportError:
+        logging.getLogger(__name__).warning(
+            "SENTRY_DSN is configured, but optional package 'sentry-sdk' is not installed; Sentry reporting is disabled."
+        )
         return False
     sentry_sdk.init(
         dsn=sentry_dsn,

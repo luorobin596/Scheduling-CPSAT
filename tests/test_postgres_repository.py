@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+import json
 import os
+from pathlib import Path
+import stat
+import subprocess
+import threading
 import time
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import httpx
 import psycopg
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolClosed, PoolTimeout
 import pytest
 from fastapi.testclient import TestClient
 
@@ -19,7 +25,12 @@ from scheduling.api import create_app
 from scheduling.auth import AuthService, FakeGoogleOAuthClient, GoogleUserInfo, hash_session_token
 from scheduling.config import load_config
 from scheduling.contracts import ClinicSettingsPayload, Configuration, MonthlyLeavePayload, split_configuration
-from scheduling.pg_repository import PostgresRepository, _conn_kwargs_for_url
+from scheduling.pg_repository import (
+    PostgresRepository,
+    _conn_kwargs_for_url,
+    is_retryable_pg_connection_error,
+    is_transient_pg_api_error,
+)
 from scheduling.report_service import ReportService
 from scheduling.repository import Conflict, LOCAL_WORKSPACE, NotFound, Repository, create_repository, encoded
 from scheduling.runner import RunExecutor
@@ -60,11 +71,24 @@ def test_create_repository_factory_and_sslmode_defaults(tmp_path, monkeypatch):
     assert isinstance(repo, Repository)
     assert sqlite_path.exists()
 
-    # SSL mode defaults to require unless explicitly specified in URL
-    assert _conn_kwargs_for_url("postgresql://user:pass@ep-cool.neon.tech/neondb")["sslmode"] == "require"
+    # SSL mode defaults to require unless explicitly specified in query (not password/userinfo!)
+    neon_kwargs = _conn_kwargs_for_url("postgresql://user:sslmode=disable@ep-cool.neon.tech/neondb")
+    assert neon_kwargs["sslmode"] == "require"
+    assert neon_kwargs["prepare_threshold"] is None
+    assert neon_kwargs["connect_timeout"] == 10
+    assert neon_kwargs["keepalives"] == 1
+    assert neon_kwargs["keepalives_idle"] == 30
+    assert neon_kwargs["keepalives_interval"] == 10
+    assert neon_kwargs["keepalives_count"] == 3
+    assert neon_kwargs["options"] == "-c timezone=UTC"
+
+    # Case-insensitive query key matching for sslmode & preserving existing options
     assert "sslmode" not in _conn_kwargs_for_url("postgresql://u:p@localhost:5432/db?sslmode=disable")
-    assert _conn_kwargs_for_url("postgresql://user:pass@ep-cool.neon.tech/neondb")["prepare_threshold"] is None
-    assert _conn_kwargs_for_url("postgresql://user:pass@ep-cool.neon.tech/neondb")["connect_timeout"] == 10
+    assert "sslmode" not in _conn_kwargs_for_url("postgresql://u:p@localhost:5432/db?SSLMODE=verify-full")
+    opts_kwargs = _conn_kwargs_for_url(
+        "postgresql://u:p@ep-cool.neon.tech/neondb?options=endpoint%3Dep-1"
+    )
+    assert opts_kwargs["options"] == "endpoint=ep-1 -c timezone=UTC"
 
     # create_repository delegates to PostgresRepository when given postgresql:// URL
     captured: list[tuple[str, str | None]] = []
@@ -82,16 +106,35 @@ def test_create_repository_factory_and_sslmode_defaults(tmp_path, monkeypatch):
     assert captured == [("postgresql://pooled/db", "postgresql://direct/db")]
 
 
+def _make_pg_error(exc_cls, msg: str, sqlstate: str | None = None):
+    err = exc_cls(msg)
+    if sqlstate is not None:
+        err.sqlstate = sqlstate  # type: ignore[attr-defined]
+    return err
+
+
 def test_pg_cold_start_retry_boundary_never_retries_after_commit():
-    """Cold-start retry recovers connection/pre-mutation errors but NEVER retries once write transaction runs."""
+    """Single-loop retry recovers strictly connection-layer errors before mutation; never PoolTimeout/auth/COMMIT."""
+    assert is_retryable_pg_connection_error(_make_pg_error(psycopg.OperationalError, "drop", None)) is True
+    assert is_retryable_pg_connection_error(_make_pg_error(psycopg.OperationalError, "reset", "08006")) is True
+    assert is_retryable_pg_connection_error(_make_pg_error(psycopg.OperationalError, "starting", "57P03")) is True
+    assert is_retryable_pg_connection_error(_make_pg_error(psycopg.OperationalError, "bad pw", "28P01")) is False
+    assert is_retryable_pg_connection_error(PoolTimeout("pool full")) is False
+    assert is_retryable_pg_connection_error(PoolClosed("pool closed")) is False
+
+    assert is_transient_pg_api_error(PoolTimeout("pool full")) is True
+    assert is_transient_pg_api_error(PoolClosed("pool closed")) is True
+    assert is_transient_pg_api_error(_make_pg_error(psycopg.OperationalError, "too many", "53300")) is True
+    assert is_transient_pg_api_error(_make_pg_error(psycopg.OperationalError, "auth", "28P01")) is False
+    assert is_transient_pg_api_error(_make_pg_error(psycopg.ProgrammingError, "syntax", "42601")) is False
+
     repo = object.__new__(PostgresRepository)
     repo._backoff_schedule = (0.0, 0.0)
 
-    # 1. Read recovers after 2 transient OperationalErrors during cold start
-    read_attempts = 0
-    fake_pool = MagicMock()
-
     class _GoodConn:
+        def __init__(self):
+            self.executed: list[str] = []
+
         def transaction(self):
             class _Tx:
                 def __enter__(self_inner):
@@ -103,48 +146,55 @@ def test_pg_cold_start_retry_boundary_never_retries_after_commit():
             return _Tx()
 
         def execute(self, sql, params=None):
+            self.executed.append(str(sql))
             return MagicMock()
 
-        def rollback(self):
-            return None
+    # 1. Read recovers after 08006 and 57P03 during cold start and uses single-RTT set_config
+    good_read_conn = _GoodConn()
+    read_calls = 0
+    read_errors = [
+        _make_pg_error(psycopg.OperationalError, "conn reset", "08006"),
+        _make_pg_error(psycopg.OperationalError, "cannot connect now", "57P03"),
+    ]
+    fake_pool = MagicMock()
 
-    class _FlakyPoolCtx:
-        def __init__(self, fail_times: int):
-            self.fail_times = fail_times
-            self.calls = 0
+    def _flaky_read_ctx():
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls <= len(read_errors):
+            raise read_errors[read_calls - 1]
+        ctx = MagicMock()
+        ctx.__enter__.return_value = good_read_conn
+        ctx.__exit__.return_value = False
+        return ctx
 
-        def __call__(self):
-            self.calls += 1
-            if self.calls <= self.fail_times:
-                raise psycopg.OperationalError("cold start waking up")
-            ctx = MagicMock()
-            ctx.__enter__.return_value = _GoodConn()
-            ctx.__exit__.return_value = False
-            return ctx
-
-    flaky_read = _FlakyPoolCtx(fail_times=2)
-    fake_pool.connection.side_effect = flaky_read
+    fake_pool.connection.side_effect = _flaky_read_ctx
     repo._pool = fake_pool
 
+    read_fn_calls = 0
+
     def _read_fn(conn):
-        nonlocal read_attempts
-        read_attempts += 1
+        nonlocal read_fn_calls
+        read_fn_calls += 1
         return "ok-after-wake"
 
-    assert repo._run_read(_read_fn) == "ok-after-wake"
-    assert flaky_read.calls == 3
-    assert read_attempts == 1
+    assert repo._run_read(_read_fn, repeatable_read=True) == "ok-after-wake"
+    assert read_calls == 3
+    assert read_fn_calls == 1
+    assert any("REPEATABLE READ READ ONLY" in q for q in good_read_conn.executed)
+    assert any("set_config('lock_timeout', '5s', true)" in q for q in good_read_conn.executed)
+    assert all("SELECT 1" not in q for q in good_read_conn.executed)
 
-    # 2. Write retries pre-mutation SELECT 1 wake-up, then runs fn once
-    wake_calls = 0
+    # 2. Write retries pre-mutation set_config connection error (sqlstate=None), then runs fn once
+    set_config_calls = 0
 
     class _WakeOnceConn(_GoodConn):
         def execute(self, sql, params=None):
-            nonlocal wake_calls
-            wake_calls += 1
-            if wake_calls == 1:
-                raise psycopg.OperationalError("stale pooled socket before BEGIN")
-            return MagicMock()
+            nonlocal set_config_calls
+            set_config_calls += 1
+            if set_config_calls == 1:
+                raise _make_pg_error(psycopg.OperationalError, "stale socket before set_config", None)
+            return super().execute(sql, params)
 
     def _make_wake_ctx():
         ctx = MagicMock()
@@ -161,16 +211,51 @@ def test_pg_cold_start_retry_boundary_never_retries_after_commit():
         return "committed"
 
     assert repo._run_write(_write_ok) == "committed"
-    assert wake_calls == 2
+    assert set_config_calls == 2
     assert write_fn_calls == 1
 
-    # 3. Write MUST NOT retry when COMMIT fails with OperationalError (prevents duplicate non-idempotent commit)
+    # 3. Write MUST NOT retry PoolTimeout, PoolClosed, or permanent auth error (28P01)
+    for non_retryable in (
+        PoolTimeout("pool exhausted"),
+        PoolClosed("pool closed"),
+        _make_pg_error(psycopg.OperationalError, "password failed", "28P01"),
+    ):
+        attempts = 0
+
+        def _fail_once(err=non_retryable):
+            nonlocal attempts
+            attempts += 1
+            raise err
+
+        fake_pool.connection.side_effect = _fail_once
+        with pytest.raises(type(non_retryable)):
+            repo._run_write(lambda conn: "never")
+        assert attempts == 1
+
+    # 4. Write MUST NOT retry once entered_mutation=True (fn body fails with 08006)
+    mut_calls = 0
+
+    def _good_ctx():
+        ctx = MagicMock()
+        ctx.__enter__.return_value = _GoodConn()
+        ctx.__exit__.return_value = False
+        return ctx
+
+    fake_pool.connection.side_effect = _good_ctx
+
+    def _fail_inside_fn(conn):
+        nonlocal mut_calls
+        mut_calls += 1
+        raise _make_pg_error(psycopg.OperationalError, "dropped mid-tx", "08006")
+
+    with pytest.raises(psycopg.OperationalError, match="mid-tx"):
+        repo._run_write(_fail_inside_fn)
+    assert mut_calls == 1
+
+    # 5. Write MUST NOT retry when COMMIT fails with OperationalError
     commit_fn_calls = 0
 
     class _FailOnCommitConn(_GoodConn):
-        def execute(self, sql, params=None):
-            return MagicMock()
-
         def transaction(self):
             class _FailCommitTx:
                 def __enter__(self_inner):
@@ -178,7 +263,7 @@ def test_pg_cold_start_retry_boundary_never_retries_after_commit():
 
                 def __exit__(self_inner, exc_type, exc, tb):
                     if exc_type is None:
-                        raise psycopg.OperationalError("connection dropped during COMMIT")
+                        raise _make_pg_error(psycopg.OperationalError, "connection dropped during COMMIT", "08006")
                     return False
 
             return _FailCommitTx()
@@ -210,19 +295,45 @@ def test_api_psycopg_transient_and_pool_timeout_return_503_database_busy(tmp_pat
 
     @app.get("/_test/pg-pool-timeout")
     def _pg_pool_timeout():
-        raise PoolTimeout("couldn't get a connection after 30.00 sec")
+        raise PoolTimeout("couldn't get a connection after 5.00 sec")
 
-    app.router.routes.insert(0, app.router.routes.pop())
-    app.router.routes.insert(0, app.router.routes.pop())
+    @app.get("/_test/pg-pool-closed")
+    def _pg_pool_closed():
+        raise PoolClosed("pool is closed")
+
+    @app.get("/_test/pg-auth-err")
+    def _pg_auth_err():
+        raise _make_pg_error(
+            psycopg.OperationalError,
+            "password authentication failed for postgres://secret:pw@neon.tech",
+            "28P01",
+        )
+
+    @app.get("/_test/pg-prog-err")
+    def _pg_prog_err():
+        raise _make_pg_error(psycopg.ProgrammingError, "column secret_col does not exist", "42703")
+
+    for _ in range(5):
+        app.router.routes.insert(0, app.router.routes.pop())
 
     with TestClient(app, raise_server_exceptions=False) as client:
-        for path in ("/_test/pg-op-err", "/_test/pg-pool-timeout"):
+        for path in ("/_test/pg-op-err", "/_test/pg-pool-timeout", "/_test/pg-pool-closed"):
             r = client.get(path)
             assert r.status_code == 503
             assert r.headers.get("retry-after") == "2"
+            assert r.headers.get("cache-control") == "no-store"
             body = r.json()["error"]
             assert body["code"] == "DATABASE_BUSY"
             assert "secret:pw" not in r.text
+            assert "neon.tech" not in r.text
+
+        for path in ("/_test/pg-auth-err", "/_test/pg-prog-err"):
+            r = client.get(path)
+            assert r.status_code == 500
+            assert r.headers.get("cache-control") == "no-store"
+            assert r.json()["error"]["code"] == "INTERNAL_ERROR"
+            assert "secret:pw" not in r.text
+            assert "secret_col" not in r.text
             assert "neon.tech" not in r.text
 
 
@@ -533,3 +644,433 @@ async def test_postgres_api_restart_persistence_and_zero_sqlite_file(tmp_path):
             rv2 = (await c2.get(f"/api/runs/{run_id}")).json()["data"]
             assert rv2["jobState"] == "COMPLETED"
             assert rv2["report"]["htmlState"] == "READY"
+
+
+# ---------------------------------------------------------------------------
+# Issue #29: Draining 503, Runner backoff/cleanup, Backup script & PG16 concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_api_returns_503_service_draining_when_executor_draining(tmp_path, monkeypatch):
+    fake_oauth = FakeGoogleOAuthClient(
+        {"code-drain": GoogleUserInfo(sub="drain-sub", email="drain@clinic.tw", name="排空測試")},
+        default_code="code-drain",
+    )
+    app = create_app(tmp_path / "draining_auth.sqlite3", start_executor=False, oauth_client=fake_oauth)
+    cfg_raw = _make_schedule_month_config(month="2029-09", staff1_name="排空人員", mon_a_target=2)
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.executor, "is_draining", lambda: True)
+
+        # Guest run endpoint rejects with 503 SERVICE_DRAINING + Retry-After: 5
+        r_guest = client.post(
+            "/api/guest/runs",
+            headers={"Idempotency-Key": "drain-guest"},
+            json={"configuration": cfg_raw},
+        )
+        assert r_guest.status_code == 503
+        assert r_guest.headers.get("retry-after") == "5"
+        assert r_guest.headers.get("cache-control") == "no-store"
+        assert r_guest.json()["error"]["code"] == "SERVICE_DRAINING"
+
+        # Authenticated run endpoint rejects with 503 SERVICE_DRAINING + Retry-After: 5
+        login = client.get("/api/auth/google/login", follow_redirects=False)
+        assert client.get(login.headers["location"], follow_redirects=False).status_code == 302
+        r_auth = client.post(
+            "/api/runs",
+            headers={"Idempotency-Key": "drain-auth", "Origin": "http://testserver"},
+            json={"month": "2029-09"},
+        )
+        assert r_auth.status_code == 503
+        assert r_auth.headers.get("retry-after") == "5"
+        assert r_auth.headers.get("cache-control") == "no-store"
+        assert r_auth.json()["error"]["code"] == "SERVICE_DRAINING"
+
+
+def _emit_progress_then_sleep_worker(payload, event_queue):
+    import time
+
+    event_queue.put({"type": "progress", "progress": {"phase": "NORMAL", "step": 1}})
+    time.sleep(30.0)
+
+
+def _progress_then_solve_worker(payload, event_queue):
+    from scheduling.worker import solve_run_worker
+
+    event_queue.put({"type": "progress", "progress": {"phase": "NORMAL", "step": 1}})
+    solve_run_worker(payload, event_queue)
+
+
+def test_runner_claim_backoff_transient_progress_and_worker_cleanup(tmp_path):
+    # 1. Exponential backoff on _claim_next() failure + immediate stop wakeup
+    repo1 = Repository(tmp_path / "backoff.sqlite3")
+    attempts = 0
+    orig_claim = repo1.claim_next_queued_run
+
+    def _failing_claim():
+        nonlocal attempts
+        attempts += 1
+        raise PoolTimeout("db temporarily unavailable")
+
+    repo1.claim_next_queued_run = _failing_claim  # type: ignore[method-assign]
+    ex_backoff = RunExecutor(
+        repo1,
+        worker_target=_progress_then_solve_worker,
+        claim_failure_backoffs=(0.05, 0.1, 30.0),
+    )
+    ex_backoff.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and attempts < 3:
+            time.sleep(0.01)
+        assert attempts >= 3
+        t_stop = time.monotonic()
+        ex_backoff.stop(drain_timeout=1.0)
+        # Must wake immediately from the 30.0s backoff sleep
+        assert time.monotonic() - t_stop < 1.0
+    finally:
+        repo1.claim_next_queued_run = orig_claim  # type: ignore[method-assign]
+        ex_backoff.stop(drain_timeout=0.5)
+
+    # 2. Transient DB error during progress event does NOT abort solve
+    repo2 = Repository(tmp_path / "transient_prog.sqlite3")
+    scope2 = repo2.workspace()
+    cfg = _make_schedule_month_config(month="2029-10", staff1_name="容錯進度", mon_a_target=2)
+    saved2 = repo2.save(scope2, Configuration.model_validate(cfg), None, "tp-cfg")
+    run2 = repo2.create_run(scope2, configuration_id=saved2["configurationId"], key="tp-run", seed=1, budget_ms=10_000)
+
+    prog_calls = 0
+    orig_prog = repo2.update_run_progress
+
+    def _flaky_progress(sc, rid, *, progress):
+        nonlocal prog_calls
+        prog_calls += 1
+        if prog_calls == 1:
+            raise _make_pg_error(psycopg.OperationalError, "transient blip", "08006")
+        return orig_prog(sc, rid, progress=progress)
+
+    repo2.update_run_progress = _flaky_progress  # type: ignore[method-assign]
+    ex_prog = RunExecutor(repo2, worker_target=_progress_then_solve_worker, poll_interval=0.02)
+    ex_prog.start()
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            cur = repo2.get_run(scope2, run2["runId"])
+            if cur and cur["jobState"] == "COMPLETED":
+                break
+            time.sleep(0.05)
+        cur = repo2.get_run(scope2, run2["runId"])
+        assert cur is not None and cur["jobState"] == "COMPLETED" and cur["hasFinalSolution"] is True
+        assert prog_calls >= 1
+    finally:
+        ex_prog.stop(drain_timeout=1.0)
+
+    # 3. Unexpected exception during _execute_claimed_run terminates live worker process in finally
+    repo3 = Repository(tmp_path / "cleanup.sqlite3")
+    scope3 = repo3.workspace()
+    saved3 = repo3.save(scope3, Configuration.model_validate(cfg), None, "cl-cfg")
+    run3 = repo3.create_run(scope3, configuration_id=saved3["configurationId"], key="cl-run", seed=1, budget_ms=30_000)
+
+    def _fatal_progress(sc, rid, *, progress):
+        raise RuntimeError("boom non-transient")
+
+    repo3.update_run_progress = _fatal_progress  # type: ignore[method-assign]
+    ex_clean = RunExecutor(repo3, worker_target=_emit_progress_then_sleep_worker, poll_interval=0.02)
+    claimed = repo3.claim_next_queued_run()
+    assert claimed is not None
+    with pytest.raises(RuntimeError, match="boom non-transient"):
+        ex_clean._execute_claimed_run(repo3, None, claimed[0], claimed[1])
+    assert ex_clean._active_process is None
+
+
+def test_backup_pg_to_r2_script_validation_pgpass_and_utc_pruning(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "backup_pg_to_r2.sh"
+    bin_dir = tmp_path / "mock_bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "calls.log"
+    webhook_log = tmp_path / "webhook.log"
+    heartbeat_log = tmp_path / "heartbeat.log"
+
+    def _write_exec(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+        p.chmod(0o755)
+
+    # Build 9 backup pairs (18 objects) + 1 non-matching object: oldest 2 pairs (>40 days) must be pruned, latest 7 kept
+    now = datetime.now(UTC)
+    objs = []
+    for i in range(9):
+        # All 9 backup pairs are >30d old so we verify unconditional preservation of the latest 7 pairs.
+        ts = (now - timedelta(days=40 + i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        base = f"pg-daily/scheduling_2026110{9 - i}T000000Z.dump.age"
+        objs.append({"Key": base, "LastModified": ts})
+        objs.append({"Key": base + ".sha256", "LastModified": ts})
+    objs.append({"Key": "pg-daily/manual_keep.txt", "LastModified": "2020-01-01T00:00:00Z"})
+    list_json = json.dumps({"Contents": objs})
+
+    _write_exec(
+        "pg_dump",
+        f"""
+set -euo pipefail
+mode="$(stat -c '%a' "$PGPASSFILE")"
+echo "pg_dump argv=$* pgpass_mode=$mode pguser=${{PGUSER:-}} pgsslmode=${{PGSSLMODE:-}}" >> "{log_file}"
+out=""
+for a in "$@"; do
+  case "$a" in --file=*) out="${{a#--file=}}" ;; esac
+done
+printf 'FAKE_PG_DUMP' > "$out"
+""",
+    )
+    _write_exec("pg_restore", "exit 0\n")
+    _write_exec(
+        "age",
+        """
+set -euo pipefail
+out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -r) shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'ENC_DATA' > "$out"
+""",
+    )
+    _write_exec(
+        "aws",
+        f"""
+set -euo pipefail
+echo "aws $*" >> "{log_file}"
+if [[ "$1 $2" == "s3api list-objects-v2" ]]; then
+  cat <<'JSON'
+{list_json}
+JSON
+fi
+""",
+    )
+    _write_exec(
+        "curl",
+        f"""
+set -euo pipefail
+if [[ "$*" == *"webhook.invalid"* ]]; then
+  echo "webhook $*" >> "{webhook_log}"
+elif [[ "$*" == *"heartbeat.invalid"* ]]; then
+  echo "heartbeat $*" >> "{heartbeat_log}"
+fi
+""",
+    )
+
+    base_env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "DATABASE_URL_DIRECT": "postgresql://bak_user:top_secret_pw@ep-direct.neon.tech:5432/neondb?sslmode=require",
+        "R2_ENDPOINT_URL": "https://acct.r2.cloudflarestorage.com",
+        "R2_BUCKET": "clinic-backups",
+        "R2_PREFIX": "/pg-daily/",
+        "BACKUP_AGE_RECIPIENT": "age1testrecipient",
+        "BACKUP_ALERT_WEBHOOK_URL": "https://webhook.invalid/alert",
+        "BACKUP_HEARTBEAT_URL": "https://heartbeat.invalid/ok",
+    }
+
+    # 1. Reject invalid BACKUP_RETENTION_DAYS ("0", " ", "6") and fire webhook
+    for bad_days in ("0", " ", "6"):
+        webhook_log.unlink(missing_ok=True)
+        res = subprocess.run(["bash", str(script)], env={**base_env, "BACKUP_RETENTION_DAYS": bad_days}, capture_output=True, text=True)
+        assert res.returncode != 0
+        assert webhook_log.exists()
+
+    # 2. Reject -pooler. endpoint
+    webhook_log.unlink(missing_ok=True)
+    res_pooler = subprocess.run(
+        ["bash", str(script)],
+        env={**base_env, "DATABASE_URL_DIRECT": "postgresql://u:pw@ep-cool-pooler.neon.tech/neondb"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_pooler.returncode != 0
+    assert "-pooler." in res_pooler.stderr
+    assert webhook_log.exists()
+
+    # 3. Happy path: 0600 .pgpass, zero credentials in argv, heartbeat pinged, only oldest 2 pairs deleted (7 latest & non-matching kept)
+    webhook_log.unlink(missing_ok=True)
+    log_file.unlink(missing_ok=True)
+    res_ok = subprocess.run(["bash", str(script)], env={**base_env, "BACKUP_RETENTION_DAYS": "30"}, capture_output=True, text=True)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert not webhook_log.exists()
+    assert heartbeat_log.exists()
+
+    calls = log_file.read_text(encoding="utf-8")
+    assert "pgpass_mode=600" in calls
+    assert "top_secret_pw" not in calls
+    assert "bak_user:" not in calls
+    assert "pguser=bak_user" in calls
+
+    deleted_lines = [line for line in calls.splitlines() if "s3api delete-object" in line]
+    assert len(deleted_lines) == 4  # oldest 2 pairs (i=7,8 => 20261102 and 20261101)
+    assert all("20261102" in l or "20261101" in l for l in deleted_lines)
+    assert all("manual_keep.txt" not in l for l in deleted_lines)
+    assert all(f"2026110{d}" not in l for d in range(3, 10) for l in deleted_lines)
+
+
+def _fresh_staff_config(cfg: dict) -> dict:
+    raw_text = json.dumps(cfg)
+    for person in cfg["staff"]:
+        raw_text = raw_text.replace(person["staffId"], str(uuid4()))
+    return json.loads(raw_text)
+
+
+def test_postgres_concurrency_and_lock_order():
+    url = _require_pg_url()
+    _reset_pg_tables(url)
+    pg_repo = PostgresRepository(url, direct_url=url, max_size=10)
+    try:
+        auth_pg = AuthService(pg_repo, oauth_client=FakeGoogleOAuthClient(), session_secret="conc-secret-0123456789")
+        u_a, _ = auth_pg._upsert_user_and_create_session(GoogleUserInfo(sub="conc-a", email="ca@clinic.tw", name="A"))
+        ws_a = u_a["workspaceId"]
+
+        base_cfg = _make_schedule_month_config(month="2029-11", staff1_name="併發測試", mon_a_target=2)
+        clinic_raw, leave_raw = split_configuration(base_cfg)
+        pg_repo.upsert_clinic_settings(ws_a, ClinicSettingsPayload.model_validate(clinic_raw))
+        pg_repo.upsert_monthly_leave(ws_a, MonthlyLeavePayload.model_validate(leave_raw))
+
+        # 1a. Same-key concurrent create_run_from_split_storage returns identical runId
+        def _create_same_key(_i):
+            return pg_repo.create_run_from_split_storage(ws_a, month="2029-11", key="same-key-race", seed=1)["runId"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ids = list(pool.map(_create_same_key, range(2)))
+        assert ids[0] == ids[1]
+
+        # Complete/fail the first run so we can test distinct-key race cleanly
+        pg_repo.transition_run_state(
+            ws_a, ids[0], expected_states=("QUEUED",), new_state="FAILED", outcome="INTERNAL_ERROR"
+        )
+
+        # 1b. Distinct-key concurrent create_run_from_split_storage: 1 succeeds, 1 raises ACTIVE_RUN_EXISTS w/ activeRunId
+        def _create_distinct(idx):
+            try:
+                return ("ok", pg_repo.create_run_from_split_storage(ws_a, month="2029-11", key=f"dist-{idx}", seed=idx)["runId"])
+            except Conflict as exc:
+                return ("conflict", exc.code, (exc.details or {}).get("activeRunId"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_create_distinct, range(2)))
+        oks = [r for r in results if r[0] == "ok"]
+        conflicts = [r for r in results if r[0] == "conflict"]
+        assert len(oks) == 1 and len(conflicts) == 1
+        assert conflicts[0][1] == "ACTIVE_RUN_EXISTS"
+        assert conflicts[0][2] == oks[0][1]
+
+        # 2. Cross-workspace reverse-order _allocate_staff (0 40P01 deadlocks)
+        u_b, _ = auth_pg._upsert_user_and_create_session(GoogleUserInfo(sub="conc-b", email="cb@clinic.tw", name="B"))
+        u_c, _ = auth_pg._upsert_user_and_create_session(GoogleUserInfo(sub="conc-c", email="cc@clinic.tw", name="C"))
+        ws_b, ws_c = u_b["workspaceId"], u_c["workspaceId"]
+        shared_cfg = _fresh_staff_config(base_cfg)
+        rev_cfg = deepcopy(shared_cfg)
+        rev_cfg["staff"] = list(reversed(rev_cfg["staff"]))
+
+        def _save_staff(pair):
+            ws, cfg_dict, key = pair
+            try:
+                pg_repo.save(ws, Configuration.model_validate(cfg_dict), None, key)
+                return "ok"
+            except Conflict as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            staff_outcomes = list(pool.map(_save_staff, [(ws_b, shared_cfg, "s-fwd"), (ws_c, rev_cfg, "s-rev")]))
+        assert sorted(staff_outcomes) == ["STAFF_IDENTITY_CONFLICT", "ok"]
+
+        # 3. Concurrent delete_account_workspace vs save / clinic_settings / monthly_leave / session / create_report (0 deadlocks)
+        for rnd in range(3):
+            u_d, _ = auth_pg._upsert_user_and_create_session(
+                GoogleUserInfo(sub=f"conc-del-{rnd}", email=f"del{rnd}@clinic.tw", name=f"D{rnd}")
+            )
+            ws_d, uid_d = u_d["workspaceId"], u_d["userId"]
+            d_cfg = _fresh_staff_config(base_cfg)
+            d_clinic, d_leave = split_configuration(d_cfg)
+            _, pub_d = _publish_solved_run(pg_repo, ws_d, deepcopy(d_cfg), seed=1)
+            barrier = threading.Barrier(6)
+
+            def _run_op(op_name):
+                barrier.wait(timeout=5.0)
+                try:
+                    if op_name == "delete":
+                        pg_repo.delete_account_workspace(uid_d, ws_d)
+                    elif op_name == "save":
+                        pg_repo.save(ws_d, Configuration.model_validate(_fresh_staff_config(d_cfg)), None, f"del-s-{rnd}")
+                    elif op_name == "clinic":
+                        pg_repo.upsert_clinic_settings(ws_d, ClinicSettingsPayload.model_validate(d_clinic))
+                    elif op_name == "leave":
+                        pg_repo.upsert_monthly_leave(ws_d, MonthlyLeavePayload.model_validate(d_leave))
+                    elif op_name == "session":
+                        auth_pg._upsert_user_and_create_session(
+                            GoogleUserInfo(sub=f"conc-del-{rnd}", email=f"del{rnd}@clinic.tw", name=f"D{rnd}-new")
+                        )
+                    elif op_name == "report":
+                        pg_repo.create_report(ws_d, result_id=pub_d["resultId"], data={"round": rnd})
+                    return "ok"
+                except (Conflict, NotFound):
+                    return "handled"
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                outcomes = list(pool.map(_run_op, ["delete", "save", "clinic", "leave", "session", "report"]))
+            assert all(o in ("ok", "handled") for o in outcomes)
+    finally:
+        pg_repo.close()
+
+
+def test_postgres_same_timestamp_deliveries_seq_and_startup_recovery_scoping():
+    url = _require_pg_url()
+    _reset_pg_tables(url)
+    pg_repo = PostgresRepository(url, direct_url=url)
+    try:
+        ws = pg_repo.workspace()
+        cfg = _fresh_staff_config(_make_schedule_month_config(month="2029-12", staff1_name="排序復原", mon_a_target=2))
+        _, pub = _publish_solved_run(pg_repo, ws, deepcopy(cfg), seed=3)
+        rep_target = pg_repo.create_report(ws, result_id=pub["resultId"], data={"r": 1}, template_version="report-1")
+        rep_ready = pg_repo.create_report(ws, result_id=pub["resultId"], data={"r": 2}, template_version="report-2")
+        pg_repo.update_report_artifact(ws, rep_target["reportId"], artifact="html", state="BUILDING")
+        pg_repo.update_report_artifact(ws, rep_ready["reportId"], artifact="html", state="READY", content="<html/>")
+
+        rec_rep = pg_repo.recover_reports_on_startup()
+        assert rec_rep["resetHtmlReportIds"] == [rep_target["reportId"]]
+        assert rec_rep["resetPdfReportIds"] == []
+        assert pg_repo.get_report(ws, rep_target["reportId"])["htmlState"] == "PENDING"
+        assert pg_repo.get_report(ws, rep_ready["reportId"])["htmlState"] == "READY"
+
+        # Same created_at strict seq ordering on PostgreSQL 16
+        d1 = pg_repo.create_delivery(ws, report_id=rep_ready["reportId"], recipient="a@clinic.tw", key="seq-1")
+        d2 = pg_repo.create_delivery(ws, report_id=rep_ready["reportId"], recipient="b@clinic.tw", key="seq-2")
+        d3 = pg_repo.create_delivery(ws, report_id=rep_ready["reportId"], recipient="c@clinic.tw", key="seq-3")
+        d_sent = pg_repo.create_delivery(ws, report_id=rep_ready["reportId"], recipient="d@clinic.tw", key="seq-4")
+        same_ts = datetime(2026, 12, 25, 10, 0, 0, tzinfo=UTC)
+        with psycopg.connect(url, autocommit=True, **_conn_kwargs_for_url(url)) as conn:
+            conn.execute(
+                "UPDATE deliveries SET created_at = %s WHERE id = ANY(%s)",
+                (same_ts, [d1["deliveryId"], d2["deliveryId"], d3["deliveryId"], d_sent["deliveryId"]]),
+            )
+
+        listed = pg_repo.list_deliveries(ws, rep_ready["reportId"])
+        assert [item["deliveryId"] for item in listed] == [
+            d1["deliveryId"],
+            d2["deliveryId"],
+            d3["deliveryId"],
+            d_sent["deliveryId"],
+        ]
+
+        # Recovery only mutates SENDING/QUEUED rows; already SENT/FAILED rows stay untouched
+        pg_repo.transition_delivery_state(ws, d1["deliveryId"], expected_states=("QUEUED",), new_state="SENDING")
+        pg_repo.transition_delivery_state(ws, d_sent["deliveryId"], expected_states=("QUEUED",), new_state="SENDING")
+        pg_repo.transition_delivery_state(ws, d_sent["deliveryId"], expected_states=("SENDING",), new_state="SENT")
+        pg_repo.transition_delivery_state(ws, d3["deliveryId"], expected_states=("QUEUED",), new_state="FAILED")
+
+        rec_deliv = pg_repo.recover_deliveries_on_startup()
+        assert rec_deliv["unknownDeliveryIds"] == [d1["deliveryId"]]
+        assert rec_deliv["failedDeliveryIds"] == [d2["deliveryId"]]
+        assert pg_repo.get_delivery(ws, d_sent["deliveryId"])["state"] == "SENT"
+        assert pg_repo.get_delivery(ws, d3["deliveryId"])["state"] == "FAILED"
+    finally:
+        pg_repo.close()
+

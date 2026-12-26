@@ -2,7 +2,7 @@
 
 ## Context
 
-承接 Change A（`config.py`、`ops.py` 單一 ASGI `TrustedProxyMiddleware` 取得真實 `client_ip`、帳號刪除與安全標頭），Change B 針對初期 5～20 間診所之單容器 2 vCPU 環境設計資源保護與排隊體驗。依 Issue #21 審查裁決：
+承接 Change A（`config.py`、`ops.py` 單一 ASGI `TrustedProxyMiddleware` 取得真實 `client_ip`、帳號刪除與安全標頭）與 Change B（託管 PostgreSQL `pg_repository.py`、共用 `storage_shared.py`、SQLite `schema_v5.sql` `deliveries.seq`），Change C 針對初期 5～20 間診所之單容器 2 vCPU 環境設計資源保護與排隊體驗。依 Issue #21 審查裁決：
 - 移除在 2 vCPU 實務（`W=1`）屬死碼的多槽位保留池與失真的移動平均 ETA 秒數，改採簡潔透明的 **0-indexed `queueAhead`**（前方尚有幾筆）與動態 `...` 動畫。
 - 補齊實務中真正致命的四項防線：資料庫原子單工作空間活躍鎖、輸入規模上限＋父行程硬超時看門狗＋純 ASGI 512 KB 限制、訪客幽靈 `QUEUED` 心跳逾時清理，以及前端輪詢頻率與限流的對齊。
 
@@ -24,7 +24,7 @@
 ### D1. 單工作空間活躍原子約束與單核保護不變量
 
 - **資料庫原子約束**：
-  - 在 SQLite 與 PostgreSQL（Change C 同步映射）對 `runs` 表加入部分唯一索引：`CREATE UNIQUE INDEX IF NOT EXISTS runs_one_active_per_workspace ON runs(workspace_id) WHERE job_state IN ('QUEUED', 'RUNNING')`（搭配交易內檢查，衝突轉為 `409 ACTIVE_RUN_EXISTS`）。
+  - PostgreSQL 已於 Change B（`src/scheduling/pg_migrations/0001_initial_v4.sql`）建立部分唯一索引 `runs_one_active_per_workspace`；Change C 透過新增 **`src/scheduling/schema_v6.sql`**（勿覆寫已發布之 `schema_v5.sql`）於 SQLite 補齊等價索引：`CREATE UNIQUE INDEX IF NOT EXISTS runs_one_active_per_workspace ON runs(workspace_id) WHERE job_state IN ('QUEUED', 'RUNNING')`（搭配交易內檢查，衝突轉為 `409 ACTIVE_RUN_EXISTS`）。
   - 既有同一 `Idempotency-Key` 重播在查詢冪等表時優先回放既有 `runId`，不誤觸活躍唯一衝突。
 - **求解器與看門狗不變量**：
   - 維持 CP-SAT `solver.parameters.num_search_workers = 1` 為規格不變量（避免在 2 vCPU 容器內開多執行緒造成上下文切換劣化與搶走 Web 事件迴圈）。
@@ -85,6 +85,6 @@
 
 ## Risks / Trade-offs
 
-- **[單工作空間活躍鎖與既有測試並行建立多筆未執行工作]** → 確認既有單元測試中是否有故意同時建 2 筆 `QUEUED` 之案例（如測試排隊順序）；多工作空間測試改用兩個獨立 `workspace_id` 建立工作，單工作空間測試新增明確驗證第 2 筆回 `409 ACTIVE_RUN_EXISTS`。
+- **[單工作空間活躍鎖與既有測試並行建立多筆未執行工作]** → 確認既有單元測試中是否有故意同時建 2 筆 `QUEUED` 之案例（如測試排隊順序）；多工作空間測試改用兩個獨立 `workspace_id` 建立工作，單工作空間測試新增明確驗證第 2 筆回 `409 ACTIVE_RUN_EXISTS`。已知待調整案例（於 Change C 實作 `schema_v6.sql` 時同步更新）：`tests/test_postgres_repository.py:281-282`、`tests/test_run_versions.py:383-397, 1218-1219`、`tests/test_execute_saved_month.py:585-586`。
 - **[30 秒心跳逾時在瀏覽器背景分頁遭節流時可能偏短]** → 現代瀏覽器背景分頁 `setTimeout` 最小約 1 秒～10 秒，30 秒（可由 `SCHEDULING_GUEST_QUEUE_HEARTBEAT_SEC` 調整）已涵蓋正常切分頁情境；若確實遭逾時清除，輪詢切回時顯示友善提示「排隊等待逾時，請返回設定頁重新開始排班」。
 - **[`contracts.py` 新增 `staff <= 30` 等規模上限]** → 本專案認證最高規模為 `N=6` / `10` 名全職（遠低於 30 人），上限既不影響任何真實診所與既有測試，又能有效擋住惡意百人矩陣 DoS。

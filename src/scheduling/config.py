@@ -8,7 +8,7 @@ import ipaddress
 import os
 from pathlib import Path
 import secrets
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
@@ -17,6 +17,23 @@ MAX_SESSION_TTL_SECONDS = 60 * 60 * 24 * 90
 DEFAULT_SUPPORT_EMAIL = "support@clinic-scheduling.example"
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _validate_postgres_url(name: str, raw: str | None) -> str | None:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("postgres", "postgresql"):
+        raise ValueError(f"{name} must use postgres:// or postgresql:// scheme")
+    host = parsed.hostname
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError(f"{name} must include a valid hostname")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{name} contains an invalid port") from exc
+    return cleaned
 
 
 def parse_bool_env(raw: str | None) -> bool | None:
@@ -170,8 +187,8 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
     data_dir = Path(data_dir_raw) if data_dir_raw else ROOT / "data"
     web_dist_dir = _resolve_web_dist_dir((env.get("SCHEDULING_WEB_DIST_DIR") or "").strip() or None)
 
-    database_url = (env.get("DATABASE_URL") or "").strip() or None
-    database_url_direct = (env.get("DATABASE_URL_DIRECT") or "").strip() or None
+    database_url = _validate_postgres_url("DATABASE_URL", env.get("DATABASE_URL"))
+    database_url_direct = _validate_postgres_url("DATABASE_URL_DIRECT", env.get("DATABASE_URL_DIRECT"))
 
     # Prefer SCHEDULING_COOKIE_SECURE, fall back to legacy COOKIE_SECURE.
     cookie_secure = parse_bool_env(env.get("SCHEDULING_COOKIE_SECURE"))
@@ -215,6 +232,10 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         if "@" not in support_email or support_email.lower().endswith(".example"):
             raise ValueError(
                 "SCHEDULING_SUPPORT_EMAIL must be a valid non-.example address when SCHEDULING_PUBLIC_ORIGIN uses https://"
+            )
+        if database_url and "-pooler." in (urlsplit(database_url).hostname or "").lower() and not database_url_direct:
+            raise ValueError(
+                "DATABASE_URL_DIRECT must be set when SCHEDULING_PUBLIC_ORIGIN uses https:// and DATABASE_URL uses a Neon pooler endpoint (-pooler.)"
             )
 
     session_secret = session_secret_raw or secrets.token_urlsafe(32)

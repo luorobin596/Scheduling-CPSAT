@@ -1,15 +1,17 @@
 """Managed PostgreSQL repository (Neon Free / PgBouncer compatible) with 100% SQLite contract parity.
 
 Design guarantees (API-REQ-018):
-- Pooled runtime URL (DATABASE_URL): prepare_threshold=None, connect_timeout=10,
-  ConnectionPool(min_size=0, max_size=5, max_idle=180, check=ConnectionPool.check_connection).
-- Direct migration URL (DATABASE_URL_DIRECT, falling back to DATABASE_URL): numbered migrations under
-  pg_migrations/ protected by SET LOCAL lock_timeout='10s' + pg_advisory_xact_lock.
+- Pooled runtime URL (DATABASE_URL): prepare_threshold=None, connect_timeout=10, TCP keepalives,
+  UTC timezone option, ConnectionPool(min_size=0, max_size=5, max_idle=180, timeout=5.0,
+  reconnect_timeout=30.0, check=ConnectionPool.check_connection).
+- Direct migration URL (DATABASE_URL_DIRECT, falling back to DATABASE_URL in non-HTTPS dev):
+  numbered migrations under pg_migrations/ protected by SET LOCAL lock_timeout='10s',
+  SET LOCAL statement_timeout='60s', and pg_advisory_xact_lock with bounded 55P03 retry.
 - Snapshot/settings JSON columns stored in TEXT (not JSONB) to guarantee bit-for-bit Canonical SHA-256 parity.
 - Timestamps stored in TIMESTAMPTZ and normalized back to UTC ISO-8601 strings on read.
-- All Check-Then-Write paths guarded by FOR UPDATE / ON CONFLICT DO NOTHING RETURNING.
-- Cold-start retry strictly limited to connection acquisition and read-only / pre-mutation queries
-  (NEVER retries an in-flight or failed non-idempotent COMMIT).
+- Unified lock ordering: workspaces -> users -> auth_sessions -> clinic_settings -> ... -> deliveries.
+- Single-loop cold-start retry strictly limited to connection-layer SQLSTATEs before any mutation
+  (NEVER retries PoolTimeout, PoolClosed, or in-flight/failed non-idempotent COMMIT).
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 
 from .calendar import expand
 from .contracts import (
@@ -90,9 +92,46 @@ PG_MIGRATIONS_DIR = Path(__file__).with_name("pg_migrations")
 _MIGRATION_FILE_RE = re.compile(r"^(\d+)_.*\.sql$")
 _ADVISORY_LOCK_KEY = 732_910_451_234_567_890
 _COLD_START_BACKOFFS = (0.5, 1.5)
-_RETRYABLE_CONN_ERRORS = (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout)
+_TRANSIENT_CONN_SQLSTATES = frozenset({"57P01", "57P02", "57P03"})
+_API_TRANSIENT_SQLSTATES = frozenset({"57P01", "57P02", "57P03", "53300", "55P03", "57014", "40001", "40P01"})
 
 _T = TypeVar("_T")
+
+
+class _IdempotencyReplay(Exception):
+    """Internal control-flow signal to roll back a savepoint and replay an existing idempotent receipt."""
+
+    def __init__(self, response_json: str) -> None:
+        super().__init__("idempotency_replay")
+        self.response_json = response_json
+
+
+def is_retryable_pg_connection_error(exc: BaseException) -> bool:
+    """Return True strictly for connection-layer errors safe to retry before any mutation begins."""
+    # PoolTimeout and PoolClosed subclass psycopg.OperationalError with sqlstate=None.
+    if isinstance(exc, (PoolTimeout, PoolClosed)):
+        return False
+    if not isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+        return False
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate is None:
+        return True
+    return sqlstate.startswith("08") or sqlstate in _TRANSIENT_CONN_SQLSTATES
+
+
+def is_transient_pg_api_error(exc: BaseException) -> bool:
+    """Return True for transient PostgreSQL/pool failures that should map to 503 DATABASE_BUSY."""
+    if isinstance(exc, (PoolTimeout, PoolClosed)):
+        return True
+    if not isinstance(exc, psycopg.Error):
+        return False
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)) and sqlstate is None:
+        return True
+    if not sqlstate:
+        return False
+    return sqlstate.startswith("08") or sqlstate in _API_TRANSIENT_SQLSTATES
+
 
 _REPORT_META_SELECT = """SELECT
     rep.id, rep.workspace_id, rep.result_id, rep.template_version,
@@ -117,15 +156,25 @@ JOIN runs r ON (r.workspace_id, r.id) = (rr.workspace_id, rr.run_id)"""
 
 
 def _conn_kwargs_for_url(url: str) -> dict[str, Any]:
-    """Build Neon/PgBouncer-safe psycopg connection kwargs, defaulting sslmode=require unless set in URL."""
+    """Build Neon/PgBouncer-safe psycopg connection kwargs, defaulting sslmode=require unless set in query."""
+    parsed = urlsplit(url)
+    qs_lower = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
+    existing_options = " ".join(part.strip() for part in qs_lower.get("options", []) if part.strip())
+    if existing_options:
+        options = existing_options if "timezone" in existing_options.lower() else f"{existing_options} -c timezone=UTC"
+    else:
+        options = "-c timezone=UTC"
     kwargs: dict[str, Any] = {
         "prepare_threshold": None,
         "connect_timeout": 10,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+        "options": options,
         "row_factory": dict_row,
     }
-    parsed = urlsplit(url)
-    qs = parse_qs(parsed.query)
-    if "sslmode" not in qs and "sslmode=" not in url:
+    if "sslmode" not in qs_lower:
         kwargs["sslmode"] = "require"
     return kwargs
 
@@ -155,6 +204,8 @@ class PostgresRepository:
         min_size: int = 0,
         max_size: int = 5,
         max_idle: float = 180.0,
+        pool_timeout: float = 5.0,
+        reconnect_timeout: float = 30.0,
         backoff_schedule: tuple[float, ...] = _COLD_START_BACKOFFS,
         run_migrations: bool = True,
     ) -> None:
@@ -172,6 +223,8 @@ class PostgresRepository:
             min_size=min_size,
             max_size=max_size,
             max_idle=max_idle,
+            timeout=pool_timeout,
+            reconnect_timeout=reconnect_timeout,
             kwargs=_conn_kwargs_for_url(self.database_url),
             check=ConnectionPool.check_connection,
             open=True,
@@ -181,120 +234,98 @@ class PostgresRepository:
         """Apply numbered migrations via direct URL under transaction-scoped advisory lock."""
         migrations = _discover_pg_migrations()
         direct_kwargs = _conn_kwargs_for_url(self.direct_url)
-        conn: psycopg.Connection[dict[str, Any]] | None = None
-        last_exc: Exception | None = None
         for attempt in range(len(self._backoff_schedule) + 1):
+            conn: psycopg.Connection[dict[str, Any]] | None = None
             try:
                 conn = psycopg.connect(self.direct_url, autocommit=False, **direct_kwargs)
-                break
-            except _RETRYABLE_CONN_ERRORS as exc:
-                last_exc = exc
-                if attempt < len(self._backoff_schedule):
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SET LOCAL lock_timeout = '10s'")
+                        cur.execute("SET LOCAL statement_timeout = '60s'")
+                        cur.execute("SELECT pg_advisory_xact_lock(%s)", (_ADVISORY_LOCK_KEY,))
+                        cur.execute(
+                            """CREATE TABLE IF NOT EXISTS schema_migrations (
+                                version INTEGER PRIMARY KEY,
+                                applied_at TIMESTAMPTZ NOT NULL
+                            )"""
+                        )
+                        cur.execute("SELECT version FROM schema_migrations")
+                        applied = {int(row["version"]) for row in cur.fetchall()}
+                        now = datetime.now(UTC)
+                        for version, script in migrations:
+                            if version not in applied:
+                                cur.execute(script.read_text(encoding="utf-8"))
+                                cur.execute(
+                                    """INSERT INTO schema_migrations(version, applied_at)
+                                    VALUES (%s, %s) ON CONFLICT (version) DO NOTHING""",
+                                    (version, now),
+                                )
+                        cur.execute(
+                            """INSERT INTO workspaces(id, kind, created_at)
+                            VALUES (%s, 'LOCAL', %s) ON CONFLICT (id) DO NOTHING""",
+                            (LOCAL_WORKSPACE, now),
+                        )
+                return
+            except Exception as exc:
+                retryable = is_retryable_pg_connection_error(exc) or isinstance(exc, pg_errors.LockNotAvailable)
+                if retryable and attempt < len(self._backoff_schedule):
                     time.sleep(self._backoff_schedule[attempt])
-                else:
-                    raise
-        assert conn is not None
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute("SET LOCAL lock_timeout = '10s'")
-                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (_ADVISORY_LOCK_KEY,))
-                    cur.execute(
-                        """CREATE TABLE IF NOT EXISTS schema_migrations (
-                            version INTEGER PRIMARY KEY,
-                            applied_at TIMESTAMPTZ NOT NULL
-                        )"""
-                    )
-                    cur.execute("SELECT version FROM schema_migrations")
-                    applied = {int(row["version"]) for row in cur.fetchall()}
-                    now = datetime.now(UTC)
-                    for version, script in migrations:
-                        if version not in applied:
-                            cur.execute(script.read_text(encoding="utf-8"))
-                            cur.execute(
-                                """INSERT INTO schema_migrations(version, applied_at)
-                                VALUES (%s, %s) ON CONFLICT (version) DO NOTHING""",
-                                (version, now),
-                            )
-                    cur.execute(
-                        """INSERT INTO workspaces(id, kind, created_at)
-                        VALUES (%s, 'LOCAL', %s) ON CONFLICT (id) DO NOTHING""",
-                        (LOCAL_WORKSPACE, now),
-                    )
-        finally:
-            conn.close()
+                    continue
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
 
     def close(self) -> None:
         """Close the PostgreSQL connection pool gracefully."""
         if getattr(self, "_pool", None) is not None:
             self._pool.close()
 
-    def _acquire_connection_with_retry(self):
-        """Acquire a live connection from the pool with bounded cold-start retry (never touches COMMIT)."""
+    def _run_read(
+        self,
+        fn: Callable[[psycopg.Connection[dict[str, Any]]], _T],
+        *,
+        repeatable_read: bool = False,
+    ) -> _T:
+        """Execute a read-only operation with a single bounded connection-layer retry loop."""
         for attempt in range(len(self._backoff_schedule) + 1):
             try:
-                ctx = self._pool.connection()
-                conn = ctx.__enter__()
-                return ctx, conn
-            except _RETRYABLE_CONN_ERRORS:
-                if attempt < len(self._backoff_schedule):
+                with self._pool.connection() as conn:
+                    with conn.transaction():
+                        if repeatable_read:
+                            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                        conn.execute(
+                            "SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '15s', true)"
+                        )
+                        return fn(conn)
+            except Exception as exc:
+                if is_retryable_pg_connection_error(exc) and attempt < len(self._backoff_schedule):
                     time.sleep(self._backoff_schedule[attempt])
-                else:
-                    raise
-        raise RuntimeError("Unreachable connection retry state")
-
-    def _run_read(self, fn: Callable[[psycopg.Connection[dict[str, Any]]], _T]) -> _T:
-        """Execute a read-only operation with bounded cold-start retry."""
-        for attempt in range(len(self._backoff_schedule) + 1):
-            ctx, conn = self._acquire_connection_with_retry()
-            try:
-                with conn.transaction():
-                    result = fn(conn)
-                ctx.__exit__(None, None, None)
-                return result
-            except _RETRYABLE_CONN_ERRORS as exc:
-                ctx.__exit__(type(exc), exc, exc.__traceback__)
-                if attempt < len(self._backoff_schedule):
-                    time.sleep(self._backoff_schedule[attempt])
-                else:
-                    raise
-            except BaseException as exc:
-                ctx.__exit__(type(exc), exc, exc.__traceback__)
+                    continue
                 raise
         raise RuntimeError("Unreachable read retry state")
 
     def _run_write(self, fn: Callable[[psycopg.Connection[dict[str, Any]]], _T]) -> _T:
-        """Execute a mutating transaction: retry ONLY connection acquisition / pre-mutation start, NEVER COMMIT."""
+        """Execute a mutating transaction: retry ONLY connection-layer failure before fn() runs, NEVER COMMIT."""
         for attempt in range(len(self._backoff_schedule) + 1):
-            ctx, conn = self._acquire_connection_with_retry()
-            mutated = False
+            entered_mutation = False
             try:
-                # Verify connection is awake before opening the write transaction,
-                # then end the implicit read transaction so `conn.transaction()` is top-level.
-                conn.execute("SELECT 1")
-                conn.rollback()
-            except _RETRYABLE_CONN_ERRORS as exc:
-                ctx.__exit__(type(exc), exc, exc.__traceback__)
-                if attempt < len(self._backoff_schedule):
+                with self._pool.connection() as conn:
+                    with conn.transaction():
+                        conn.execute(
+                            "SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '15s', true)"
+                        )
+                        entered_mutation = True
+                        return fn(conn)
+            except Exception as exc:
+                if (
+                    not entered_mutation
+                    and is_retryable_pg_connection_error(exc)
+                    and attempt < len(self._backoff_schedule)
+                ):
                     time.sleep(self._backoff_schedule[attempt])
                     continue
                 raise
-            except BaseException as exc:
-                ctx.__exit__(type(exc), exc, exc.__traceback__)
-                raise
-
-            # Once we enter the write transaction, NEVER retry on operational/commit error!
-            try:
-                mutated = True
-                with conn.transaction():
-                    result = fn(conn)
-                ctx.__exit__(None, None, None)
-                return result
-            except BaseException as exc:
-                ctx.__exit__(type(exc), exc, exc.__traceback__)
-                raise
-            finally:
-                _ = mutated
         raise RuntimeError("Unreachable write retry state")
 
     def workspace(self) -> str:
@@ -343,36 +374,56 @@ class PostgresRepository:
 
     @staticmethod
     def _allocate_staff(conn: psycopg.Connection[dict[str, Any]], scope: str, staff: list[dict[str, Any]], now: datetime) -> None:
+        # Phase 1: Lock existing staff_registry rows in deterministic sorted staffId order to avoid 40P01 deadlocks.
+        existing_by_id: dict[str, Any] = {}
+        for sid in sorted({str(person["staffId"]) for person in staff}):
+            row = conn.execute(
+                "SELECT workspace_id, employee_number FROM staff_registry WHERE staff_id = %s FOR UPDATE",
+                (sid,),
+            ).fetchone()
+            if row is not None:
+                existing_by_id[sid] = row
+
         next_number = int(
             conn.execute(
                 "SELECT coalesce(max(employee_number), 0) + 1 AS next_num FROM staff_registry WHERE workspace_id = %s",
                 (scope,),
             ).fetchone()["next_num"]
         )
+
+        # Phase 2: Preserve original staff list order for employeeNumber allocation (SHA-256 parity with SQLite).
+        to_insert: list[tuple[str, int]] = []
+        seen_new: dict[str, int] = {}
         for person in staff:
-            staff_id = person["staffId"]
-            row = conn.execute(
-                "SELECT workspace_id, employee_number FROM staff_registry WHERE staff_id = %s FOR UPDATE",
-                (staff_id,),
-            ).fetchone()
-            if row:
+            staff_id = str(person["staffId"])
+            row = existing_by_id.get(staff_id)
+            if row is not None:
                 if row["workspace_id"] != scope or person["employeeNumber"] not in (None, row["employee_number"]):
                     raise Conflict("STAFF_IDENTITY_CONFLICT")
                 person["employeeNumber"] = row["employee_number"]
             else:
                 if person["employeeNumber"] is not None:
                     raise Conflict("STAFF_IDENTITY_CONFLICT")
-                inserted = conn.execute(
-                    """INSERT INTO staff_registry(staff_id, workspace_id, employee_number, created_at)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (staff_id) DO NOTHING
-                    RETURNING employee_number""",
-                    (staff_id, scope, next_number, now),
-                ).fetchone()
-                if inserted is None:
-                    raise Conflict("STAFF_IDENTITY_CONFLICT")
-                person["employeeNumber"] = next_number
-                next_number += 1
+                if staff_id in seen_new:
+                    person["employeeNumber"] = seen_new[staff_id]
+                else:
+                    assigned = next_number
+                    next_number += 1
+                    seen_new[staff_id] = assigned
+                    person["employeeNumber"] = assigned
+                    to_insert.append((staff_id, assigned))
+
+        # Phase 3: Insert new staff_registry rows in deterministic sorted staffId order.
+        for staff_id, emp_no in sorted(to_insert, key=lambda item: item[0]):
+            inserted = conn.execute(
+                """INSERT INTO staff_registry(staff_id, workspace_id, employee_number, created_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (staff_id) DO NOTHING
+                RETURNING employee_number""",
+                (staff_id, scope, emp_no, now),
+            ).fetchone()
+            if inserted is None:
+                raise Conflict("STAFF_IDENTITY_CONFLICT")
 
     def save(self, scope: str, model: Configuration, base: str | None, key: str) -> dict[str, Any]:
         config = model.model_dump(mode="json", by_alias=True)
@@ -381,7 +432,7 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
-            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (scope,)).fetchone()
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (scope,)).fetchone()
             if ws is None:
                 raise NotFound("WORKSPACE_NOT_FOUND")
             replay = conn.execute(
@@ -402,35 +453,45 @@ class PostgresRepository:
             if (head["configuration_id"] if head else None) != base:
                 raise Conflict("CONFIGURATION_CONFLICT")
             try:
-                self._allocate_staff(conn, scope, config["staff"], now)
-                version = str(uuid4())
-                snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
-                conn.execute(
-                    """INSERT INTO configuration_versions(
-                        id, workspace_id, month, schema_version, policy_version,
-                        content_json, content_hash, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now),
-                )
-                conn.execute(
-                    """INSERT INTO configuration_heads(workspace_id, month, configuration_id)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (workspace_id, month) DO UPDATE SET configuration_id = EXCLUDED.configuration_id""",
-                    (scope, month, version),
-                )
-                response = {"configurationId": version, **snapshot}
-                inserted_idem = conn.execute(
-                    """INSERT INTO idempotency_requests(
-                        workspace_id, operation, request_key, request_hash,
-                        response_status, response_json, created_at
-                    ) VALUES (%s, 'configuration', %s, %s, 200, %s, %s)
-                    ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
-                    RETURNING request_key""",
-                    (scope, key, request_hash, encoded(response), now),
-                ).fetchone()
-                if inserted_idem is None:
-                    raise Conflict("IDEMPOTENCY_CONFLICT")
-                return response
+                with conn.transaction():
+                    self._allocate_staff(conn, scope, config["staff"], now)
+                    version = str(uuid4())
+                    snapshot = {"configuration": config, "effectivePolicy": effective_policy(config)}
+                    conn.execute(
+                        """INSERT INTO configuration_versions(
+                            id, workspace_id, month, schema_version, policy_version,
+                            content_json, content_hash, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                        (version, scope, month, 1, POLICY_VERSION, encoded(snapshot), digest(snapshot), now),
+                    )
+                    conn.execute(
+                        """INSERT INTO configuration_heads(workspace_id, month, configuration_id)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (workspace_id, month) DO UPDATE SET configuration_id = EXCLUDED.configuration_id""",
+                        (scope, month, version),
+                    )
+                    response = {"configurationId": version, **snapshot}
+                    inserted_idem = conn.execute(
+                        """INSERT INTO idempotency_requests(
+                            workspace_id, operation, request_key, request_hash,
+                            response_status, response_json, created_at
+                        ) VALUES (%s, 'configuration', %s, %s, 200, %s, %s)
+                        ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
+                        RETURNING request_key""",
+                        (scope, key, request_hash, encoded(response), now),
+                    ).fetchone()
+                    if inserted_idem is None:
+                        existing_idem = conn.execute(
+                            """SELECT request_hash, response_json FROM idempotency_requests
+                            WHERE workspace_id = %s AND operation = 'configuration' AND request_key = %s""",
+                            (scope, key),
+                        ).fetchone()
+                        if existing_idem is None or existing_idem["request_hash"] != request_hash:
+                            raise Conflict("IDEMPOTENCY_CONFLICT")
+                        raise _IdempotencyReplay(existing_idem["response_json"])
+                    return response
+            except _IdempotencyReplay as rep:
+                return json.loads(rep.response_json)
             except pg_errors.ForeignKeyViolation as exc:
                 raise NotFound("WORKSPACE_NOT_FOUND") from exc
 
@@ -456,7 +517,7 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
-            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (scope,)).fetchone()
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (scope,)).fetchone()
             if ws is None:
                 raise NotFound("WORKSPACE_NOT_FOUND")
             self._allocate_staff(conn, scope, clinic_data["staff"], now)
@@ -505,8 +566,11 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR SHARE", (scope,)).fetchone()
+            if ws is None:
+                raise NotFound("CLINIC_SETTINGS_NOT_FOUND")
             clinic_row = conn.execute(
-                "SELECT content_json FROM clinic_settings WHERE workspace_id = %s FOR UPDATE",
+                "SELECT content_json FROM clinic_settings WHERE workspace_id = %s FOR SHARE",
                 (scope,),
             ).fetchone()
             if clinic_row is None:
@@ -566,7 +630,7 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
-            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (scope,)).fetchone()
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (scope,)).fetchone()
             if ws is None:
                 raise NotFound("CLINIC_SETTINGS_NOT_FOUND")
             clinic_row = conn.execute(
@@ -665,46 +729,76 @@ class PostgresRepository:
             run_id = str(uuid4())
 
             try:
-                conn.execute(
-                    """INSERT INTO runs(
-                        id, workspace_id, configuration_id, month, mode,
-                        input_json, input_hash, seed, budget_ms,
-                        job_state, outcome, progress_json,
-                        created_at, started_at, finished_at, error_json
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (
-                        run_id,
-                        scope,
-                        None,
-                        month,
-                        mode,
-                        input_json,
-                        input_hash,
-                        seed,
-                        budget_ms,
-                        "QUEUED",
-                        None,
-                        encoded(progress),
-                        now,
-                        None,
-                        None,
-                        None,
-                    ),
-                )
-            except pg_errors.UniqueViolation as exc:
-                raise Conflict("ACTIVE_RUN_EXISTS") from exc
+                with conn.transaction():
+                    try:
+                        with conn.transaction():
+                            conn.execute(
+                                """INSERT INTO runs(
+                                    id, workspace_id, configuration_id, month, mode,
+                                    input_json, input_hash, seed, budget_ms,
+                                    job_state, outcome, progress_json,
+                                    created_at, started_at, finished_at, error_json
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                (
+                                    run_id,
+                                    scope,
+                                    None,
+                                    month,
+                                    mode,
+                                    input_json,
+                                    input_hash,
+                                    seed,
+                                    budget_ms,
+                                    "QUEUED",
+                                    None,
+                                    encoded(progress),
+                                    now,
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                            )
+                    except pg_errors.UniqueViolation as exc:
+                        constraint = getattr(getattr(exc, "diag", None), "constraint_name", None)
+                        if constraint == "runs_one_active_per_workspace":
+                            conflict_row = conn.execute(
+                                "SELECT id FROM runs WHERE workspace_id = %s AND job_state IN ('QUEUED', 'RUNNING') LIMIT 1",
+                                (scope,),
+                            ).fetchone()
+                            details = {"activeRunId": conflict_row["id"]} if conflict_row is not None else None
+                            raise Conflict("ACTIVE_RUN_EXISTS", details=details) from exc
+                        raise
 
-            inserted_idem = conn.execute(
-                """INSERT INTO idempotency_requests(
-                    workspace_id, operation, request_key, request_hash,
-                    response_status, response_json, created_at
-                ) VALUES (%s, 'run_create_split', %s, %s, 202, %s, %s)
-                ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
-                RETURNING request_key""",
-                (scope, key, request_hash, encoded({"runId": run_id}), now),
-            ).fetchone()
-            if inserted_idem is None:
-                raise Conflict("IDEMPOTENCY_CONFLICT")
+                    inserted_idem = conn.execute(
+                        """INSERT INTO idempotency_requests(
+                            workspace_id, operation, request_key, request_hash,
+                            response_status, response_json, created_at
+                        ) VALUES (%s, 'run_create_split', %s, %s, 202, %s, %s)
+                        ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
+                        RETURNING request_key""",
+                        (scope, key, request_hash, encoded({"runId": run_id}), now),
+                    ).fetchone()
+                    if inserted_idem is None:
+                        existing_idem = conn.execute(
+                            """SELECT request_hash, response_json FROM idempotency_requests
+                            WHERE workspace_id = %s AND operation = 'run_create_split' AND request_key = %s""",
+                            (scope, key),
+                        ).fetchone()
+                        if existing_idem is None or existing_idem["request_hash"] != request_hash:
+                            raise Conflict("IDEMPOTENCY_CONFLICT")
+                        raise _IdempotencyReplay(existing_idem["response_json"])
+            except _IdempotencyReplay as rep:
+                receipt = json.loads(rep.response_json)
+                replay_row = conn.execute(
+                    """SELECT id, configuration_id, month, mode, seed, budget_ms,
+                              input_json, input_hash, created_at
+                    FROM runs WHERE workspace_id = %s AND id = %s""",
+                    (scope, receipt["runId"]),
+                ).fetchone()
+                if replay_row is None:
+                    raise NotFound("RUN_NOT_FOUND")
+                return format_run_creation_receipt(replay_row)
+
             run_row = conn.execute(
                 """SELECT id, configuration_id, month, mode, seed, budget_ms,
                           input_json, input_hash, created_at
@@ -746,7 +840,7 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
-            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (scope,)).fetchone()
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (scope,)).fetchone()
             if ws is None:
                 raise NotFound("CONFIGURATION_NOT_FOUND")
             replay = conn.execute(
@@ -818,46 +912,76 @@ class PostgresRepository:
             run_id = str(uuid4())
 
             try:
-                conn.execute(
-                    """INSERT INTO runs(
-                        id, workspace_id, configuration_id, month, mode,
-                        input_json, input_hash, seed, budget_ms,
-                        job_state, outcome, progress_json,
-                        created_at, started_at, finished_at, error_json
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (
-                        run_id,
-                        scope,
-                        config_id_str,
-                        month,
-                        mode,
-                        input_json,
-                        input_hash,
-                        seed,
-                        budget_ms,
-                        "QUEUED",
-                        None,
-                        encoded(progress),
-                        now,
-                        None,
-                        None,
-                        None,
-                    ),
-                )
-            except pg_errors.UniqueViolation as exc:
-                raise Conflict("ACTIVE_RUN_EXISTS") from exc
+                with conn.transaction():
+                    try:
+                        with conn.transaction():
+                            conn.execute(
+                                """INSERT INTO runs(
+                                    id, workspace_id, configuration_id, month, mode,
+                                    input_json, input_hash, seed, budget_ms,
+                                    job_state, outcome, progress_json,
+                                    created_at, started_at, finished_at, error_json
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                (
+                                    run_id,
+                                    scope,
+                                    config_id_str,
+                                    month,
+                                    mode,
+                                    input_json,
+                                    input_hash,
+                                    seed,
+                                    budget_ms,
+                                    "QUEUED",
+                                    None,
+                                    encoded(progress),
+                                    now,
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                            )
+                    except pg_errors.UniqueViolation as exc:
+                        constraint = getattr(getattr(exc, "diag", None), "constraint_name", None)
+                        if constraint == "runs_one_active_per_workspace":
+                            conflict_row = conn.execute(
+                                "SELECT id FROM runs WHERE workspace_id = %s AND job_state IN ('QUEUED', 'RUNNING') LIMIT 1",
+                                (scope,),
+                            ).fetchone()
+                            details = {"activeRunId": conflict_row["id"]} if conflict_row is not None else None
+                            raise Conflict("ACTIVE_RUN_EXISTS", details=details) from exc
+                        raise
 
-            inserted_idem = conn.execute(
-                """INSERT INTO idempotency_requests(
-                    workspace_id, operation, request_key, request_hash,
-                    response_status, response_json, created_at
-                ) VALUES (%s, 'run_create', %s, %s, 202, %s, %s)
-                ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
-                RETURNING request_key""",
-                (scope, key, request_hash, encoded({"runId": run_id}), now),
-            ).fetchone()
-            if inserted_idem is None:
-                raise Conflict("IDEMPOTENCY_CONFLICT")
+                    inserted_idem = conn.execute(
+                        """INSERT INTO idempotency_requests(
+                            workspace_id, operation, request_key, request_hash,
+                            response_status, response_json, created_at
+                        ) VALUES (%s, 'run_create', %s, %s, 202, %s, %s)
+                        ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
+                        RETURNING request_key""",
+                        (scope, key, request_hash, encoded({"runId": run_id}), now),
+                    ).fetchone()
+                    if inserted_idem is None:
+                        existing_idem = conn.execute(
+                            """SELECT request_hash, response_json FROM idempotency_requests
+                            WHERE workspace_id = %s AND operation = 'run_create' AND request_key = %s""",
+                            (scope, key),
+                        ).fetchone()
+                        if existing_idem is None or existing_idem["request_hash"] != request_hash:
+                            raise Conflict("IDEMPOTENCY_CONFLICT")
+                        raise _IdempotencyReplay(existing_idem["response_json"])
+            except _IdempotencyReplay as rep:
+                receipt = json.loads(rep.response_json)
+                replay_row = conn.execute(
+                    """SELECT id, configuration_id, month, mode, seed, budget_ms,
+                              input_json, input_hash, created_at
+                    FROM runs WHERE workspace_id = %s AND id = %s""",
+                    (scope, receipt["runId"]),
+                ).fetchone()
+                if replay_row is None:
+                    raise NotFound("RUN_NOT_FOUND")
+                return format_run_creation_receipt(replay_row)
+
             run_row = conn.execute(
                 """SELECT id, configuration_id, month, mode, seed, budget_ms,
                           input_json, input_hash, created_at
@@ -952,6 +1076,9 @@ class PostgresRepository:
         input_config_dump: Mapping[str, Any],
         policy: Mapping[str, Any],
     ) -> dict[str, Any]:
+        ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR SHARE", (scope,)).fetchone()
+        if ws is None:
+            raise NotFound("RUN_NOT_FOUND")
         run_row = conn.execute(
             "SELECT job_state, input_json, progress_json FROM runs WHERE workspace_id = %s AND id = %s FOR UPDATE",
             (scope, run_id_str),
@@ -1214,7 +1341,7 @@ class PostgresRepository:
                 "total": total,
             }
 
-        return self._run_read(_op)
+        return self._run_read(_op, repeatable_read=True)
 
     def list_published_runs(
         self,
@@ -1325,7 +1452,7 @@ class PostgresRepository:
                 """SELECT workspace_id, id, progress_json FROM runs
                 WHERE job_state = 'RUNNING'
                 ORDER BY created_at ASC, id ASC
-                FOR UPDATE"""
+                FOR UPDATE SKIP LOCKED"""
             ).fetchall()
             for row in stale_rows:
                 merged = json.loads(row["progress_json"])
@@ -1418,6 +1545,9 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR SHARE", (scope,)).fetchone()
+            if ws is None:
+                raise NotFound("RESULT_NOT_FOUND")
             res_row = conn.execute(
                 """SELECT rr.id, rr.final_json, rr.finalized_at, r.job_state, r.outcome
                 FROM run_results rr
@@ -1637,19 +1767,27 @@ class PostgresRepository:
             html_ids = [
                 row["id"]
                 for row in conn.execute(
-                    "SELECT id FROM reports WHERE html_state = 'BUILDING' ORDER BY created_at ASC, id ASC FOR UPDATE"
+                    """SELECT id FROM reports WHERE html_state = 'BUILDING'
+                    ORDER BY created_at ASC, id ASC FOR UPDATE SKIP LOCKED"""
                 ).fetchall()
             ]
             if html_ids:
-                conn.execute("UPDATE reports SET html_state = 'PENDING' WHERE html_state = 'BUILDING'")
+                conn.execute(
+                    "UPDATE reports SET html_state = 'PENDING' WHERE id = ANY(%s) AND html_state = 'BUILDING'",
+                    (html_ids,),
+                )
             pdf_ids = [
                 row["id"]
                 for row in conn.execute(
-                    "SELECT id FROM reports WHERE pdf_state = 'BUILDING' ORDER BY created_at ASC, id ASC FOR UPDATE"
+                    """SELECT id FROM reports WHERE pdf_state = 'BUILDING'
+                    ORDER BY created_at ASC, id ASC FOR UPDATE SKIP LOCKED"""
                 ).fetchall()
             ]
             if pdf_ids:
-                conn.execute("UPDATE reports SET pdf_state = 'PENDING' WHERE pdf_state = 'BUILDING'")
+                conn.execute(
+                    "UPDATE reports SET pdf_state = 'PENDING' WHERE id = ANY(%s) AND pdf_state = 'BUILDING'",
+                    (pdf_ids,),
+                )
             return {"resetHtmlReportIds": html_ids, "resetPdfReportIds": pdf_ids}
 
         return self._run_write(_op)
@@ -1702,7 +1840,7 @@ class PostgresRepository:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
-            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR UPDATE", (scope,)).fetchone()
+            ws = conn.execute("SELECT id FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (scope,)).fetchone()
             if ws is None:
                 raise NotFound("REPORT_NOT_FOUND")
             replay = conn.execute(
@@ -1728,24 +1866,40 @@ class PostgresRepository:
                 raise NotFound("REPORT_NOT_FOUND")
 
             delivery_id = str(uuid4())
-            conn.execute(
-                """INSERT INTO deliveries(
-                    id, workspace_id, report_id, recipient,
-                    state, error_json, created_at, sent_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                (delivery_id, scope, report_id_str, recipient_clean, "QUEUED", None, now, None),
-            )
-            inserted_idem = conn.execute(
-                """INSERT INTO idempotency_requests(
-                    workspace_id, operation, request_key, request_hash,
-                    response_status, response_json, created_at
-                ) VALUES (%s, 'delivery_create', %s, %s, 202, %s, %s)
-                ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
-                RETURNING request_key""",
-                (scope, key, request_hash, encoded({"deliveryId": delivery_id}), now),
-            ).fetchone()
-            if inserted_idem is None:
-                raise Conflict("IDEMPOTENCY_CONFLICT")
+            try:
+                with conn.transaction():
+                    conn.execute(
+                        """INSERT INTO deliveries(
+                            id, workspace_id, report_id, recipient,
+                            state, error_json, created_at, sent_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                        (delivery_id, scope, report_id_str, recipient_clean, "QUEUED", None, now, None),
+                    )
+                    inserted_idem = conn.execute(
+                        """INSERT INTO idempotency_requests(
+                            workspace_id, operation, request_key, request_hash,
+                            response_status, response_json, created_at
+                        ) VALUES (%s, 'delivery_create', %s, %s, 202, %s, %s)
+                        ON CONFLICT (workspace_id, operation, request_key) DO NOTHING
+                        RETURNING request_key""",
+                        (scope, key, request_hash, encoded({"deliveryId": delivery_id}), now),
+                    ).fetchone()
+                    if inserted_idem is None:
+                        existing_idem = conn.execute(
+                            """SELECT request_hash, response_json FROM idempotency_requests
+                            WHERE workspace_id = %s AND operation = 'delivery_create' AND request_key = %s""",
+                            (scope, key),
+                        ).fetchone()
+                        if existing_idem is None or existing_idem["request_hash"] != request_hash:
+                            raise Conflict("IDEMPOTENCY_CONFLICT")
+                        raise _IdempotencyReplay(existing_idem["response_json"])
+            except _IdempotencyReplay as rep:
+                receipt = json.loads(rep.response_json)
+                replay_row = self._fetch_delivery_joined(conn, scope, receipt["deliveryId"])
+                if replay_row is None:
+                    raise NotFound("DELIVERY_NOT_FOUND")
+                return format_delivery_creation_receipt(replay_row)
+
             row = self._fetch_delivery_joined(conn, scope, delivery_id)
             assert row is not None
             return format_delivery_creation_receipt(row)
@@ -1833,24 +1987,26 @@ class PostgresRepository:
             unknown_ids = [
                 row["id"]
                 for row in conn.execute(
-                    "SELECT id FROM deliveries WHERE state = 'SENDING' ORDER BY created_at ASC, seq ASC, id ASC FOR UPDATE"
+                    """SELECT id FROM deliveries WHERE state = 'SENDING'
+                    ORDER BY created_at ASC, seq ASC, id ASC FOR UPDATE SKIP LOCKED"""
                 ).fetchall()
             ]
             if unknown_ids:
                 conn.execute(
-                    "UPDATE deliveries SET state = 'UNKNOWN', error_json = %s WHERE state = 'SENDING'",
-                    (unknown_err,),
+                    "UPDATE deliveries SET state = 'UNKNOWN', error_json = %s WHERE id = ANY(%s) AND state = 'SENDING'",
+                    (unknown_err, unknown_ids),
                 )
             failed_ids = [
                 row["id"]
                 for row in conn.execute(
-                    "SELECT id FROM deliveries WHERE state = 'QUEUED' ORDER BY created_at ASC, seq ASC, id ASC FOR UPDATE"
+                    """SELECT id FROM deliveries WHERE state = 'QUEUED'
+                    ORDER BY created_at ASC, seq ASC, id ASC FOR UPDATE SKIP LOCKED"""
                 ).fetchall()
             ]
             if failed_ids:
                 conn.execute(
-                    "UPDATE deliveries SET state = 'FAILED', error_json = %s WHERE state = 'QUEUED'",
-                    (failed_err,),
+                    "UPDATE deliveries SET state = 'FAILED', error_json = %s WHERE id = ANY(%s) AND state = 'QUEUED'",
+                    (failed_err, failed_ids),
                 )
             return {"unknownDeliveryIds": unknown_ids, "failedDeliveryIds": failed_ids}
 
@@ -1883,19 +2039,16 @@ class PostgresRepository:
 
             conn.execute("DELETE FROM auth_sessions WHERE user_id = %s OR workspace_id = %s", (uid, wid))
 
-            active_run_ids = [
-                str(r["id"])
-                for r in conn.execute(
-                    "SELECT id FROM runs WHERE workspace_id = %s AND job_state = 'RUNNING'",
-                    (wid,),
-                ).fetchall()
-            ]
+            for table in ("deliveries", "reports", "run_results"):
+                conn.execute(f"DELETE FROM {table} WHERE workspace_id = %s", (wid,))
+
+            deleted_runs = conn.execute(
+                "DELETE FROM runs WHERE workspace_id = %s RETURNING id, job_state",
+                (wid,),
+            ).fetchall()
+            active_run_ids = [str(r["id"]) for r in deleted_runs if r["job_state"] == "RUNNING"]
 
             for table in (
-                "deliveries",
-                "reports",
-                "run_results",
-                "runs",
                 "monthly_leaves",
                 "clinic_settings",
                 "configuration_heads",
@@ -1927,49 +2080,63 @@ class PostgresRepository:
         session_id = str(uuid4())
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> dict[str, Any]:
-            if revoke_token_hash:
-                conn.execute(
-                    "UPDATE auth_sessions SET revoked_at = %s WHERE token_hash = %s AND revoked_at IS NULL",
-                    (now, revoke_token_hash),
-                )
-            existing = conn.execute(
-                "SELECT id, workspace_id FROM users WHERE google_sub = %s FOR UPDATE",
-                (google_sub,),
-            ).fetchone()
-            if existing is None:
-                user_id = str(uuid4())
-                workspace_id = str(uuid4())
+            user_id: str | None = None
+            workspace_id: str | None = None
+            for _ in range(3):
+                # Strict lock order: peek workspace_id -> lock workspaces FOR SHARE -> lock users FOR UPDATE.
+                peek = conn.execute(
+                    "SELECT workspace_id FROM users WHERE google_sub = %s",
+                    (google_sub,),
+                ).fetchone()
+                if peek is not None:
+                    candidate_ws = peek["workspace_id"]
+                    ws_locked = conn.execute(
+                        "SELECT id FROM workspaces WHERE id = %s FOR SHARE",
+                        (candidate_ws,),
+                    ).fetchone()
+                    if ws_locked is not None:
+                        existing = conn.execute(
+                            "SELECT id, workspace_id FROM users WHERE google_sub = %s AND workspace_id = %s FOR UPDATE",
+                            (google_sub, candidate_ws),
+                        ).fetchone()
+                        if existing is not None:
+                            user_id = existing["id"]
+                            workspace_id = existing["workspace_id"]
+                            conn.execute(
+                                "UPDATE users SET email = %s, name = %s, picture_url = %s, updated_at = %s WHERE id = %s",
+                                (email, name, picture_url, now, user_id),
+                            )
+                            break
+                    continue
+
+                new_user_id = str(uuid4())
+                new_workspace_id = str(uuid4())
                 conn.execute(
                     "INSERT INTO workspaces(id, kind, created_at) VALUES (%s, 'ACCOUNT', %s)",
-                    (workspace_id, now),
+                    (new_workspace_id, now),
                 )
                 inserted_user = conn.execute(
                     """INSERT INTO users(id, google_sub, email, name, picture_url, workspace_id, created_at, updated_at)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (google_sub) DO NOTHING
                     RETURNING id, workspace_id""",
-                    (user_id, google_sub, email, name, picture_url, workspace_id, now, now),
+                    (new_user_id, google_sub, email, name, picture_url, new_workspace_id, now, now),
                 ).fetchone()
-                if inserted_user is None:
-                    # Lost concurrent race on first login: clean up orphan workspace & load winner.
-                    conn.execute("DELETE FROM workspaces WHERE id = %s AND kind = 'ACCOUNT'", (workspace_id,))
-                    winner = conn.execute(
-                        "SELECT id, workspace_id FROM users WHERE google_sub = %s FOR UPDATE",
-                        (google_sub,),
-                    ).fetchone()
-                    assert winner is not None
-                    user_id = winner["id"]
-                    workspace_id = winner["workspace_id"]
-                    conn.execute(
-                        "UPDATE users SET email = %s, name = %s, picture_url = %s, updated_at = %s WHERE id = %s",
-                        (email, name, picture_url, now, user_id),
-                    )
-            else:
-                user_id = existing["id"]
-                workspace_id = existing["workspace_id"]
+                if inserted_user is not None:
+                    user_id = inserted_user["id"]
+                    workspace_id = inserted_user["workspace_id"]
+                    break
+                # Lost concurrent race on first login: remove orphan workspace and retry in strict lock order.
+                conn.execute("DELETE FROM workspaces WHERE id = %s AND kind = 'ACCOUNT'", (new_workspace_id,))
+
+            if user_id is None or workspace_id is None:
+                raise Conflict("ACCOUNT_STATE_CONFLICT")
+
+            # Only touch auth_sessions AFTER workspaces and users locks are held.
+            if revoke_token_hash:
                 conn.execute(
-                    "UPDATE users SET email = %s, name = %s, picture_url = %s, updated_at = %s WHERE id = %s",
-                    (email, name, picture_url, now, user_id),
+                    "UPDATE auth_sessions SET revoked_at = %s WHERE token_hash = %s AND revoked_at IS NULL",
+                    (now, revoke_token_hash),
                 )
             conn.execute(
                 """INSERT INTO auth_sessions(id, token_hash, user_id, workspace_id, created_at, expires_at, revoked_at)

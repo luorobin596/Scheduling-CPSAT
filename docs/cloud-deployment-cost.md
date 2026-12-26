@@ -37,11 +37,11 @@
 
 | 服務 | 免費額度 | 優點 | 限制與注意 | 建議使用階段 |
 |---|---|---|---|---|
-| **Neon Free** | 0.5 GB 儲存、190 compute-hours／月 | 自動休眠但有連線時**毫秒～1 秒自動喚醒**，免人工喚醒，適合低頻試營運 | **PITR ≤ 24 小時不可當主備份**；應用層必須事件驅動無空轉輪詢、`min_size=0`，且不得由高頻健康檢查打 `SELECT 1`，否則 8～16 天即耗盡額度 | **5～20 間試營運首選** |
+| **Neon Free** | 0.5 GB 儲存、**100 CU-hours／月** | 自動休眠但有連線時**毫秒～1 秒自動喚醒**，免人工喚醒，適合低頻試營運 | **歷史保留預設 6 小時（需手動調高至 24 小時），不可當主備份**；應用層必須事件驅動無空轉輪詢、`min_size=0`，且不得由高頻健康檢查打 `SELECT 1`，否則數日即耗盡額度 | **5～20 間試營運首選** |
 | **Supabase Free** | 500 MB 儲存 | 整合儀表板，開發快 | **連續 7 天無流量會自動暫停**，需手動喚醒 | 僅適合內部測試 |
 | **同機自架 PostgreSQL** | 視主機硬碟（NT$ 0） | 零額外月費、同機低延遲 | 需自行維護資料庫升級與高可用 | 僅限極端預算考量 |
 
-> **備份紅線**：Neon Free 的時間點還原（PITR）保留期短（≤ 24 小時），**絕不可當作唯一備份**；上線前必須完成「每日排程執行加密 `pg_dump` 上傳 Cloudflare R2」並實測一次 `pg_restore` 還原演練。一旦診所數超過 20 間或 Neon compute-hours 達月額度 80%，即升級至 **Neon Launch**。
+> **備份紅線**：Neon Free 的時間點還原（PITR）保留期短（預設 6 小時，手動可調至 24 小時），**絕不可當作唯一備份**；上線前必須完成「每日排程執行加密 `pg_dump` 上傳 Cloudflare R2」並實測一次 `pg_restore` 還原演練。一旦診所數超過 20 間或 Neon CU-hours 達月額度 80%，即升級至 **Neon Launch**。
 
 ---
 
@@ -51,6 +51,6 @@
 
 1. **6.1（已完成並封存）**：移除後端 Chromium PDF，改為瀏覽器列印／另存 PDF（`FUT-010`）。
 2. **6.2（已完成並封存）**：Google OAuth 2.0 登入、三層分離儲存與訪客零持久化模式（`FUT-007`）。
-3. **6.3（Change A + B）**：帳號選單與硬刪除、OAuth Login CSRF 修補、`/privacy` `/terms`、預設關閉郵件、安全標頭／同源防護／探針、登入優先佇列、忙線等待動畫與速率限制。
-4. **6.4（Change C）**：託管 PostgreSQL（初期 Neon Free＋每日 R2 加密備份）、輕量化 Multi-stage `Dockerfile`、單一同源 Caddy HTTPS 代理與發布／回滾手冊（`FUT-008`、`FUT-005`）。
+3. **6.3（Change A 已封存 + Change C 規劃中）**：帳號選單與硬刪除、OAuth Login CSRF 修補、`/privacy` `/terms`、預設關閉郵件、安全標頭／同源防護／探針（Change A）；登入優先佇列、`queueAhead` 忙線等待動畫與分層速率限制（Change C）。
+4. **6.4（Change B 已封存）**：託管 PostgreSQL（初期 Neon Free＋每日 R2 加密備份）、輕量化 Multi-stage `Dockerfile`、單一同源 Caddy HTTPS 代理與發布／回滾手冊（`FUT-008`、`FUT-005`）。
 5. **6.5（100+ 間規模化）**：導入 Redis 佇列／訪客暫存與獨立 CP-SAT Worker（`SCHEDULING_ROLE=web|worker`、`FOR UPDATE SKIP LOCKED`）水平擴充。

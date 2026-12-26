@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 from uuid import UUID
+
+_UNESCAPED_NUL_RE = re.compile(r"(?<!\\)(?:\\\\)*\\u0000")
 
 
 class Conflict(ValueError):
@@ -22,7 +25,10 @@ class NotFound(LookupError):
 
 
 def encoded(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if "\x00" in raw or _UNESCAPED_NUL_RE.search(raw):
+        raise ValueError("JSON payload must not contain NUL (\\x00) characters")
+    return raw
 
 
 def digest(value: Any) -> str:
