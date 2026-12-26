@@ -390,7 +390,12 @@ def test_runner_idle_zero_db_queries_and_graceful_drain_stop(tmp_path):
     cfg = _make_schedule_month_config(month="2029-03", staff1_name="優雅停機測試", mon_a_target=2)
     saved = repo.save(scope, Configuration.model_validate(cfg), None, "drain-cfg-1")
     run1 = repo.create_run(scope, configuration_id=saved["configurationId"], key="drain-run-1", seed=1, budget_ms=10_000)
-    run2 = repo.create_run(scope, configuration_id=saved["configurationId"], key="drain-run-2", seed=2, budget_ms=10_000)
+
+    scope_b = str(uuid4())
+    with repo.connect() as db:
+        db.execute("INSERT INTO workspaces VALUES (?, 'ACCOUNT', ?)", (scope_b, datetime.now(UTC).isoformat()))
+    saved_b = repo.save(scope_b, Configuration.model_validate(_fresh_staff_config(cfg)), None, "drain-cfg-2")
+    run2 = repo.create_run(scope_b, configuration_id=saved_b["configurationId"], key="drain-run-2", seed=2, budget_ms=10_000)
 
     executor_drain = RunExecutor(repo, worker_target=_short_publish_worker, poll_interval=0.02)
     executor_drain.start()
@@ -409,7 +414,7 @@ def test_runner_idle_zero_db_queries_and_graceful_drain_stop(tmp_path):
         executor_drain.stop(drain_timeout=1.0)
 
     after1 = repo.get_run(scope, run1["runId"])
-    after2 = repo.get_run(scope, run2["runId"])
+    after2 = repo.get_run(scope_b, run2["runId"])
     assert after1 is not None and after1["jobState"] == "COMPLETED" and after1["hasFinalSolution"] is True
     assert after2 is not None and after2["jobState"] == "QUEUED"
 

@@ -117,8 +117,31 @@ class TrustedProxyMiddleware:
         await self.app(scope, receive, send)
 
 
+class RequestBodyTooLarge(Exception):
+    """Raised by the ASGI receive wrapper when incoming request bytes exceed max_body_bytes."""
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__(f"Request body exceeds {max_bytes} bytes")
+        self.max_bytes = max_bytes
+
+
+def body_too_large_response(max_bytes: int) -> JSONResponse:
+    kb = max(1, max_bytes // 1024)
+    return JSONResponse(
+        {
+            "error": {
+                "code": "CONTENT_TOO_LARGE",
+                "message": f"請求內容大小超過系統上限（{kb} KB），請精簡設定後重試",
+                "details": [{"maxBytes": max_bytes}],
+            }
+        },
+        status_code=413,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 class SecurityAndObservabilityMiddleware:
-    """Applies fail-closed same-origin protection, security headers, static caching, request IDs, and de-identified JSON logs."""
+    """Applies fail-closed same-origin protection, body-size cap, security headers, static caching, request IDs, and de-identified JSON logs."""
 
     def __init__(self, app: ASGIApp, *, config: AppConfig) -> None:
         self.app = app
@@ -179,8 +202,14 @@ class SecurityAndObservabilityMiddleware:
         status_code = 500
         response_started = False
 
+        max_body_bytes = self.config.max_body_bytes
+        bytes_received = 0
+        body_too_large = False
+
         async def send_wrapper(message: Message) -> None:
             nonlocal status_code, response_started
+            if body_too_large:
+                return
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = int(message["status"])
@@ -197,7 +226,46 @@ class SecurityAndObservabilityMiddleware:
                     resp_headers["Cache-Control"] = "public, max-age=31536000, immutable"
             await send(message)
 
+        async def send_error_wrapper(message: Message) -> None:
+            nonlocal status_code, response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = int(message["status"])
+                resp_headers = MutableHeaders(scope=message)
+                resp_headers["X-Request-Id"] = request_id
+                resp_headers.setdefault("X-Content-Type-Options", "nosniff")
+                resp_headers.setdefault("X-Frame-Options", "DENY")
+                resp_headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                resp_headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+                resp_headers.setdefault("Content-Security-Policy", MAIN_SITE_CSP)
+                if is_https:
+                    resp_headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+            await send(message)
+
+        async def limited_receive() -> Message:
+            nonlocal bytes_received, body_too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                if chunk:
+                    bytes_received += len(chunk)
+                    if bytes_received > max_body_bytes:
+                        body_too_large = True
+                        raise RequestBodyTooLarge(max_body_bytes)
+            return message
+
         try:
+            content_length_raw = headers.get("content-length")
+            if content_length_raw is not None:
+                try:
+                    content_length = int(content_length_raw.strip())
+                except ValueError:
+                    content_length = -1
+                if content_length > max_body_bytes:
+                    resp = body_too_large_response(max_body_bytes)
+                    await resp(scope, receive, send_error_wrapper)
+                    return
+
             if method in _STATE_CHANGING_METHODS and path.startswith("/api/"):
                 if not self._is_origin_allowed(scope, headers):
                     resp = JSONResponse(
@@ -211,10 +279,19 @@ class SecurityAndObservabilityMiddleware:
                         status_code=403,
                         headers={"Cache-Control": "no-store"},
                     )
-                    await resp(scope, receive, send_wrapper)
+                    await resp(scope, receive, send_error_wrapper)
                     return
 
-            await self.app(scope, receive, send_wrapper)
+            await self.app(scope, limited_receive, send_wrapper)
+            if body_too_large and not response_started:
+                resp = body_too_large_response(max_body_bytes)
+                await resp(scope, receive, send_error_wrapper)
+        except RequestBodyTooLarge as exc:
+            if not response_started:
+                resp = body_too_large_response(exc.max_bytes)
+                await resp(scope, receive, send_error_wrapper)
+            else:
+                raise
         except Exception as exc:
             logging.getLogger(__name__).error(
                 "Unhandled exception (%s) for request_id=%s",
@@ -233,7 +310,7 @@ class SecurityAndObservabilityMiddleware:
                     status_code=500,
                     headers={"Cache-Control": "no-store"},
                 )
-                await resp(scope, receive, send_wrapper)
+                await resp(scope, receive, send_error_wrapper)
             else:
                 raise
         finally:

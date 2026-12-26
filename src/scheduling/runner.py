@@ -79,6 +79,7 @@ class RunExecutor:
         ephemeral_store: Any = None,
         worker_target: Callable[[Mapping[str, Any], Any], None] | None = None,
         poll_interval: float = 0.05,
+        hard_timeout_grace_seconds: float = 15.0,
         claim_failure_backoffs: tuple[float, ...] = _CLAIM_FAILURE_BACKOFFS,
         on_run_published: Callable[[str, str], None] | None = None,
         on_ephemeral_run_published: Callable[[str, str], None] | None = None,
@@ -87,6 +88,7 @@ class RunExecutor:
         self.ephemeral_store = ephemeral_store
         self.worker_target = worker_target or _default_worker_entry
         self.poll_interval = poll_interval
+        self.hard_timeout_grace_seconds = max(0.0, float(hard_timeout_grace_seconds))
         self._claim_failure_backoffs = claim_failure_backoffs or _CLAIM_FAILURE_BACKOFFS
         self.on_run_published = on_run_published
         self.on_ephemeral_run_published = on_ephemeral_run_published
@@ -272,6 +274,9 @@ class RunExecutor:
         proc = ctx.Process(target=self.worker_target, args=(payload, event_queue), daemon=True)
 
         started = monotonic()
+        budget_ms = int(run["budgetMs"])
+        hard_deadline = started + (budget_ms / 1000.0) + self.hard_timeout_grace_seconds
+        hard_timed_out = False
         terminal_recorded = False
 
         def _handle_event(event: Mapping[str, Any]) -> bool:
@@ -515,12 +520,21 @@ class RunExecutor:
                 proc.start()
 
             while not self._stop_event.is_set():
+                remaining = hard_deadline - monotonic()
+                if remaining <= 0.0:
+                    hard_timed_out = True
+                    _terminate_process(proc, term_timeout=1.0, kill_timeout=1.0)
+                    break
                 try:
-                    event = event_queue.get(timeout=self.poll_interval)
+                    event = event_queue.get(timeout=min(self.poll_interval, remaining))
                 except Empty:
                     with self._active_lock:
                         if run_id in self._cancelled_run_ids:
                             break
+                    if monotonic() >= hard_deadline:
+                        hard_timed_out = True
+                        _terminate_process(proc, term_timeout=1.0, kill_timeout=1.0)
+                        break
                     if not proc.is_alive():
                         break
                     continue
@@ -538,8 +552,8 @@ class RunExecutor:
             with self._active_lock:
                 was_cancelled = run_id in self._cancelled_run_ids
 
-            # Drain any events enqueued immediately before process exit (unless stopping/cancelled).
-            if not self._stop_event.is_set() and not was_cancelled and not terminal_recorded:
+            # Drain any events enqueued immediately before process exit (unless stopping/cancelled/hard-timed-out).
+            if not hard_timed_out and not self._stop_event.is_set() and not was_cancelled and not terminal_recorded:
                 while True:
                     try:
                         event = event_queue.get_nowait()
@@ -552,6 +566,32 @@ class RunExecutor:
                 _terminate_process(proc, term_timeout=0.5, kill_timeout=0.5)
                 with self._active_lock:
                     self._cancelled_run_ids.pop(run_id, None)
+                return
+
+            if hard_timed_out and not terminal_recorded:
+                try:
+                    store.transition_run_state(
+                        scope,
+                        run_id,
+                        expected_states=("RUNNING",),
+                        new_state="FAILED",
+                        outcome="INTERNAL_ERROR",
+                        progress={
+                            "phase": "FAILED",
+                            "elapsedMs": int((monotonic() - started) * 1000),
+                            "stopReason": "WORKER_HARD_TIMEOUT",
+                        },
+                        error={
+                            "code": "WORKER_HARD_TIMEOUT",
+                            "message": "求解子行程逾時未回應，已強制終止並釋放運算資源",
+                            "details": [
+                                {"budgetMs": budget_ms, "graceSeconds": self.hard_timeout_grace_seconds}
+                            ],
+                        },
+                    )
+                except (Conflict, NotFound):
+                    pass
+                terminal_recorded = True
                 return
 
             proc.join(timeout=2.0)

@@ -232,6 +232,12 @@ class Presentation(Payload):
     source_colors: dict[str, Color]
 
 
+MAX_STAFF_COUNT = 30
+MAX_ROLE_COUNT = 10
+MAX_SHIFT_COUNT = 8
+MAX_FIXED_ASSIGNMENTS_COUNT = 100
+
+
 class ClinicSettingsPayload(Payload):
     schema_version: Literal[1]
     calendar: Calendar
@@ -246,6 +252,18 @@ class ClinicSettingsPayload(Payload):
     presentation: Presentation
 
     def _validate_clinic_references(self):
+        if len(self.staff) > MAX_STAFF_COUNT:
+            domain_error("configuration.staff", f"員工人數不得超過 {MAX_STAFF_COUNT} 人", rule_id="API-REQ-017")
+        if len(self.roles) > MAX_ROLE_COUNT:
+            domain_error("configuration.roles", f"職務數量不得超過 {MAX_ROLE_COUNT} 個", rule_id="API-REQ-017")
+        if len(self.shifts) > MAX_SHIFT_COUNT:
+            domain_error("configuration.shifts", f"班別數量不得超過 {MAX_SHIFT_COUNT} 個", rule_id="API-REQ-017")
+        if len(self.fixed_assignments) > MAX_FIXED_ASSIGNMENTS_COUNT:
+            domain_error(
+                "configuration.fixedAssignments",
+                f"每週固定班設定不得超過 {MAX_FIXED_ASSIGNMENTS_COUNT} 筆",
+                rule_id="API-REQ-017",
+            )
         shift_ids = unique((s.shift_id for s in self.shifts), "shiftId")
         by_shift = {s.shift_id: s for s in self.shifts}
         role_ids = unique((r.role_id for r in self.roles), "roleId")

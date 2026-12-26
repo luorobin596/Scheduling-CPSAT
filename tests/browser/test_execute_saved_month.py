@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import re
+from time import monotonic
 from uuid import uuid4
 
 from playwright.sync_api import expect
@@ -416,3 +417,109 @@ def test_browser_distinguishes_infeasible_feasible_timeout_and_interrupted(page,
     count_at_error = len(invalid_polls)
     page.wait_for_timeout(1200)
     assert len(invalid_polls) == count_at_error, f"Expected polling to stop on 422, saw {invalid_polls}"
+
+
+def test_browser_guest_queued_waiting_animation_and_429_backoff(page, live_url):
+    """UI-REQ-025: guest QUEUED banner, 0-indexed queueAhead, waiting-dots, and Retry-After backoff on 429."""
+    run_id = str(uuid4())
+    base_run = {
+        "runId": run_id,
+        "configurationId": None,
+        "month": "2032-08",
+        "mode": "COMFORT",
+        "seed": 1,
+        "budgetMs": 45000,
+        "effectiveBudgetMs": 45000,
+        "outcome": None,
+        "elapsedMs": 0,
+        "attemptNumber": 0,
+        "objectiveStage": None,
+        "provenPrefixLength": 0,
+        "stopReason": None,
+        "solverInfo": None,
+        "hasNormalCheckpoint": False,
+        "hasFinalSolution": False,
+        "resultId": None,
+        "createdAt": "2032-08-01T00:00:00+00:00",
+        "startedAt": None,
+        "finishedAt": None,
+        "statusUrl": f"/api/runs/{run_id}",
+        "inputHash": "h",
+        "normalHash": None,
+        "finalHash": None,
+        "finalizedAt": None,
+        "error": None,
+        "diagnostics": [],
+        "missingRequestsConfirmation": None,
+        "inputSnapshot": None,
+        "solution": None,
+        "report": None,
+    }
+    state = {"count": 0, "t_429": None, "t_running": None}
+
+    def handle_poll(route):
+        state["count"] += 1
+        step = state["count"]
+        if step == 1:
+            payload = {
+                **base_run,
+                "jobState": "QUEUED",
+                "phase": "QUEUED",
+                "queueAhead": 2,
+                "queueTier": "GUEST",
+            }
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"data": payload}))
+        elif step == 2:
+            state["t_429"] = monotonic()
+            route.fulfill(
+                status=429,
+                content_type="application/json",
+                headers={"Retry-After": "5"},
+                body=json.dumps({"error": {"code": "RATE_LIMITED", "message": "操作過於頻繁"}}),
+            )
+        elif step == 3:
+            state["t_running"] = monotonic()
+            payload = {
+                **base_run,
+                "jobState": "RUNNING",
+                "phase": "NORMAL",
+                "queueAhead": None,
+                "queueTier": "GUEST",
+                "startedAt": "2032-08-01T00:00:07+00:00",
+            }
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"data": payload}))
+        else:
+            payload = {
+                **base_run,
+                "jobState": "COMPLETED",
+                "outcome": "SOLVED",
+                "phase": "COMPLETED",
+                "queueAhead": None,
+                "queueTier": "GUEST",
+                "elapsedMs": 1200,
+                "provenPrefixLength": 19,
+                "solverInfo": {"status": "OPTIMAL"},
+                "startedAt": "2032-08-01T00:00:07+00:00",
+                "finishedAt": "2032-08-01T00:00:08+00:00",
+            }
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"data": payload}))
+
+    page.route(f"**/api/runs/{run_id}", handle_poll)
+    page.goto(f"{live_url}/runs/{run_id}")
+
+    banner = page.locator(".queue-waiting-banner")
+    expect(banner).to_be_visible()
+    expect(banner).to_contain_text("伺服器忙線等待中")
+    expect(banner.locator(".waiting-dots span")).to_have_count(3)
+    expect(banner).to_contain_text("前方尚有 2 筆待排程")
+    expect(banner).to_contain_text("已登入診所優先，順位可能調整")
+
+    expect(page.locator(".warning-banner")).to_contain_text("5 秒", timeout=5000)
+
+    expect(page.locator(".run-headline")).to_contain_text("計算中（RUNNING）", timeout=10_000)
+    expect(page.locator(".queue-waiting-banner")).to_have_count(0)
+    assert state["t_429"] is not None and state["t_running"] is not None
+    elapsed_after_429 = state["t_running"] - state["t_429"]
+    assert elapsed_after_429 >= 4.5, f"Expected >= 4.5s backoff after Retry-After: 5, got {elapsed_after_429:.2f}s"
+
+    expect(page.locator(".run-headline")).to_contain_text("已完成（COMPLETED）", timeout=10_000)

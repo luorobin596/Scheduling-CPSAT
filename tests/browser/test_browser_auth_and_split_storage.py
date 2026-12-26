@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import sqlite3
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect
@@ -380,3 +382,166 @@ def test_legal_pages_footer_and_error_boundary_non_reload_recovery(page, live_ur
     assert "/settings" in page.url
     assert page.evaluate("() => window.__spaAlive") == 1
     assert clear_calls == []
+
+
+def test_browser_guest_on_run_page_login_redirects_to_settings_and_carries_over_draft(page, live_url):
+    """UI-REQ-025 / UI-REQ-027: login from /runs/* redirects to /settings and carries over guest draft to blank account."""
+    target_month = "2032-08"
+    cfg = _make_legal_month_config(month=target_month)
+    cfg["staff"][0]["name"] = "承接測試員"
+
+    page.goto(f"{live_url}/settings?month={target_month}")
+    expect(page.get_by_role("button", name="使用 Google 帳號登入")).to_be_visible()
+    page.evaluate(
+        "(draft) => window.sessionStorage.setItem('clinic_guest_draft_v1', JSON.stringify(draft))",
+        cfg,
+    )
+
+    fake_run_id = str(uuid4())
+    queued_payload = {
+        "data": {
+            "runId": fake_run_id,
+            "configurationId": None,
+            "month": target_month,
+            "mode": "COMFORT",
+            "seed": 1,
+            "budgetMs": 45000,
+            "effectiveBudgetMs": 45000,
+            "jobState": "QUEUED",
+            "outcome": None,
+            "phase": "QUEUED",
+            "elapsedMs": 0,
+            "attemptNumber": 0,
+            "objectiveStage": None,
+            "provenPrefixLength": 0,
+            "stopReason": None,
+            "solverInfo": None,
+            "hasNormalCheckpoint": False,
+            "hasFinalSolution": False,
+            "resultId": None,
+            "createdAt": "2032-08-01T00:00:00+00:00",
+            "startedAt": None,
+            "finishedAt": None,
+            "statusUrl": f"/api/runs/{fake_run_id}",
+            "queueAhead": 1,
+            "queueTier": "GUEST",
+            "inputHash": "h",
+            "normalHash": None,
+            "finalHash": None,
+            "finalizedAt": None,
+            "error": None,
+            "diagnostics": [],
+            "missingRequestsConfirmation": None,
+            "inputSnapshot": None,
+            "solution": None,
+            "report": None,
+        }
+    }
+    page.route(
+        f"**/api/runs/{fake_run_id}",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(queued_payload),
+        ),
+    )
+
+    page.goto(f"{live_url}/runs/{fake_run_id}")
+    expect(page.locator(".queue-waiting-banner")).to_be_visible()
+
+    page.get_by_role("button", name="使用 Google 帳號登入").click()
+
+    expect(page.locator("button[aria-haspopup='menu']")).to_be_visible(timeout=5000)
+    assert f"/runs/{fake_run_id}" not in page.url
+    assert "/settings" in page.url
+    expect(page.locator(".draft-carryover-banner")).to_contain_text(
+        "已自動帶入您剛才填寫的設定草稿，請按「完成編輯」或「開始排班」保存至帳號"
+    )
+    expect(page.locator("#section-staff")).to_contain_text("承接測試員")
+    assert page.evaluate("() => window.sessionStorage.getItem('clinic_guest_draft_v1')") is None
+
+    page.get_by_role("button", name="完成編輯").click()
+    expect(page.locator(".draft-carryover-banner")).to_have_count(0)
+    expect(page.get_by_role("status")).to_contain_text("已完成編輯並覆寫儲存診所設定參數")
+    saved = page.request.get(f"{live_url}/api/clinic-settings").json()["data"]
+    assert saved["exists"] is True
+    assert any(p["name"] == "承接測試員" for p in saved["clinicSettings"]["staff"])
+
+
+def test_browser_settings_guest_disabled_banner_and_429_503_413_preserve_draft(page, live_url):
+    """UI-REQ-027: guest-disabled banner renders early; 429/503/413 alerts show Chinese copy and keep draft."""
+    target_month = "2032-08"
+    cfg = _make_legal_month_config(month=target_month)
+    cfg["staff"][0]["name"] = "限流保留員工"
+
+    page.route(
+        "**/api/auth/me",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "data": {
+                        "authenticated": False,
+                        "oauthConfigured": True,
+                        "features": {"emailDeliveryEnabled": False, "guestSchedulingEnabled": False},
+                        "supportEmail": "support@clinic.test",
+                        "user": None,
+                    }
+                }
+            ),
+        ),
+    )
+
+    page.goto(f"{live_url}/settings?month={target_month}")
+    expect(page.locator(".guest-disabled-banner")).to_be_visible()
+    expect(page.locator(".guest-disabled-banner")).to_contain_text("暫停未登入訪客排班")
+
+    page.evaluate(
+        "(draft) => window.sessionStorage.setItem('clinic_guest_draft_v1', JSON.stringify(draft))",
+        cfg,
+    )
+    page.reload()
+    expect(page.locator(".guest-disabled-banner")).to_be_visible()
+    expect(page.locator("#section-staff")).to_contain_text("限流保留員工")
+
+    responses = [
+        (
+            429,
+            {"Retry-After": "12"},
+            {"error": {"code": "RATE_LIMITED", "message": "操作過於頻繁"}},
+            "12 秒",
+        ),
+        (
+            503,
+            {"Retry-After": "30"},
+            {"error": {"code": "SERVICE_BUSY", "message": "目前排班佇列已滿，請稍後再試"}},
+            "30 秒",
+        ),
+        (
+            413,
+            {},
+            {"error": {"code": "CONTENT_TOO_LARGE", "message": "請求內容大小超過系統上限（512 KB），請精簡設定後重試"}},
+            "512 KB",
+        ),
+    ]
+    call_idx = {"i": 0}
+
+    def handle_guest_runs(route):
+        status_code, hdrs, body, _expected = responses[call_idx["i"]]
+        call_idx["i"] += 1
+        route.fulfill(
+            status=status_code,
+            content_type="application/json",
+            headers=hdrs,
+            body=json.dumps(body),
+        )
+
+    page.route("**/api/guest/runs", handle_guest_runs)
+
+    for _status_code, _hdrs, _body, expected_snippet in responses:
+        page.get_by_role("button", name="開始排班").click()
+        alert_el = page.locator("p.error-summary[role='alert']")
+        expect(alert_el).to_be_visible()
+        expect(alert_el).to_contain_text(expected_snippet)
+        expect(page.locator("#section-staff")).to_contain_text("限流保留員工")

@@ -43,6 +43,14 @@ def live_server_info(tmp_path_factory):
         **os.environ,
         "SCHEDULING_DATA_DIR": str(data_dir),
         "PYTHONPATH": os.pathsep.join(pp_parts),
+        "SCHEDULING_RL_AUTH_RUN_PER_MIN": "100",
+        "SCHEDULING_RL_AUTH_RUN_PER_HOUR": "1000",
+        "SCHEDULING_RL_GUEST_RUN_PER_10MIN": "100",
+        "SCHEDULING_RL_GUEST_RUN_PER_HOUR": "1000",
+        "SCHEDULING_RL_OAUTH_PER_MIN": "100",
+        "SCHEDULING_RL_WRITE_PER_MIN": "1000",
+        "SCHEDULING_RL_READ_AUTH_PER_MIN": "1000",
+        "SCHEDULING_RL_READ_GUEST_PER_MIN": "1000",
     }
     proc = subprocess.Popen(
         [

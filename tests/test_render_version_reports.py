@@ -621,6 +621,13 @@ def test_task_1_2_report_routes_states_recovery_and_stale_alpha_retry(tmp_path):
         r_unpub = client.post(f"/api/runs/{queued_run['runId']}/report")
         assert r_unpub.status_code == 409
         assert r_unpub.json()["error"]["code"] == "RESULT_NOT_FINALIZED"
+        repo.transition_run_state(
+            scope,
+            queued_run["runId"],
+            expected_states=("QUEUED",),
+            new_state="INTERRUPTED",
+            progress={"phase": "INTERRUPTED", "stopReason": "TEST_RELEASED"},
+        )
 
         # 2. Missing run / report -> 404; /pdf endpoint -> 410 SERVER_PDF_REMOVED
         assert client.post(f"/api/runs/{uuid4()}/report").status_code == 404

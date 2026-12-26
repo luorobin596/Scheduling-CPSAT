@@ -155,7 +155,7 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://sched:sched_ci_password@127.0.0.1:5432/scheduling?sslmode=disable
         run: |
-          uv run --locked pytest tests/test_postgres_repository.py -q
+          uv run --locked pytest tests/test_postgres_repository.py tests/test_priority_queue_and_rate_limit.py -q
 
   docker-smoke:
     name: Docker Build, Size, Trivy & Postgres Smoke

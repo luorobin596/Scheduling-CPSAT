@@ -60,6 +60,7 @@ MIGRATIONS = (
     (3, Path(__file__).with_name("schema_v3.sql")),
     (4, Path(__file__).with_name("schema_v4.sql")),
     (5, Path(__file__).with_name("schema_v5.sql")),
+    (6, Path(__file__).with_name("schema_v6.sql")),
 )
 
 __all__ = [
@@ -314,6 +315,8 @@ class Repository(ReportDeliveryMixin):
         budget_ms: int = 60_000,
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
+        max_queued: int | None = None,
+        replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(key, str) or not key:
             raise ValueError("Idempotency key must be a non-empty string")
@@ -376,7 +379,20 @@ class Repository(ReportDeliveryMixin):
                 ).fetchone()
                 if run_row is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.append(True)
                 return _format_creation_receipt(run_row)
+
+            active_run = db.execute(
+                "SELECT id FROM runs WHERE workspace_id=? AND job_state IN ('QUEUED', 'RUNNING') LIMIT 1",
+                (scope,),
+            ).fetchone()
+            if active_run is not None:
+                raise Conflict("ACTIVE_RUN_EXISTS", details={"activeRunId": active_run["id"]})
+            if max_queued is not None:
+                queued_count = db.execute("SELECT COUNT(*) FROM runs WHERE job_state='QUEUED'").fetchone()[0]
+                if queued_count >= max_queued:
+                    raise Conflict("SERVICE_BUSY")
 
             combined_model = combine_configuration(
                 clinic_data,
@@ -416,32 +432,43 @@ class Repository(ReportDeliveryMixin):
             progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
             run_id = str(uuid4())
 
-            db.execute(
-                """INSERT INTO runs(
-                    id, workspace_id, configuration_id, month, mode,
-                    input_json, input_hash, seed, budget_ms,
-                    job_state, outcome, progress_json,
-                    created_at, started_at, finished_at, error_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    run_id,
-                    scope,
-                    None,
-                    month,
-                    mode,
-                    input_json,
-                    input_hash,
-                    seed,
-                    budget_ms,
-                    "QUEUED",
-                    None,
-                    encoded(progress),
-                    now,
-                    None,
-                    None,
-                    None,
-                ),
-            )
+            try:
+                db.execute(
+                    """INSERT INTO runs(
+                        id, workspace_id, configuration_id, month, mode,
+                        input_json, input_hash, seed, budget_ms,
+                        job_state, outcome, progress_json,
+                        created_at, started_at, finished_at, error_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        run_id,
+                        scope,
+                        None,
+                        month,
+                        mode,
+                        input_json,
+                        input_hash,
+                        seed,
+                        budget_ms,
+                        "QUEUED",
+                        None,
+                        encoded(progress),
+                        now,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                msg = str(exc)
+                if "runs_one_active_per_workspace" in msg or "runs.workspace_id" in msg:
+                    conflict_row = db.execute(
+                        "SELECT id FROM runs WHERE workspace_id=? AND job_state IN ('QUEUED', 'RUNNING') LIMIT 1",
+                        (scope,),
+                    ).fetchone()
+                    details = {"activeRunId": conflict_row["id"]} if conflict_row is not None else None
+                    raise Conflict("ACTIVE_RUN_EXISTS", details=details) from exc
+                raise
             db.execute(
                 "INSERT INTO idempotency_requests VALUES (?,'run_create_split',?,?,202,?,?)",
                 (scope, key, request_hash, encoded({"runId": run_id}), now),
@@ -452,6 +479,8 @@ class Repository(ReportDeliveryMixin):
                 FROM runs WHERE workspace_id=? AND id=?""",
                 (scope, run_id),
             ).fetchone()
+            if replay_tracker is not None:
+                replay_tracker.append(False)
             return _format_creation_receipt(run_row)
 
     # ------------------------------------------------------------------
@@ -468,6 +497,8 @@ class Repository(ReportDeliveryMixin):
         budget_ms: int = 60_000,
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
+        max_queued: int | None = None,
+        replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         confirmed_sorted = validate_run_creation_args(
             key=key,
@@ -507,6 +538,8 @@ class Repository(ReportDeliveryMixin):
                 ).fetchone()
                 if run_row is None:
                     raise NotFound("RUN_NOT_FOUND")
+                if replay_tracker is not None:
+                    replay_tracker.append(True)
                 return _format_creation_receipt(run_row)
 
             cfg_row = db.execute(
@@ -517,6 +550,17 @@ class Repository(ReportDeliveryMixin):
             ).fetchone()
             if cfg_row is None:
                 raise NotFound("CONFIGURATION_NOT_FOUND")
+
+            active_run = db.execute(
+                "SELECT id FROM runs WHERE workspace_id=? AND job_state IN ('QUEUED', 'RUNNING') LIMIT 1",
+                (scope,),
+            ).fetchone()
+            if active_run is not None:
+                raise Conflict("ACTIVE_RUN_EXISTS", details={"activeRunId": active_run["id"]})
+            if max_queued is not None:
+                queued_count = db.execute("SELECT COUNT(*) FROM runs WHERE job_state='QUEUED'").fetchone()[0]
+                if queued_count >= max_queued:
+                    raise Conflict("SERVICE_BUSY")
 
             content = json.loads(cfg_row["content_json"])
             configuration = content["configuration"]
@@ -550,32 +594,43 @@ class Repository(ReportDeliveryMixin):
             progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
             run_id = str(uuid4())
 
-            db.execute(
-                """INSERT INTO runs(
-                    id, workspace_id, configuration_id, month, mode,
-                    input_json, input_hash, seed, budget_ms,
-                    job_state, outcome, progress_json,
-                    created_at, started_at, finished_at, error_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    run_id,
-                    scope,
-                    config_id_str,
-                    month,
-                    mode,
-                    input_json,
-                    input_hash,
-                    seed,
-                    budget_ms,
-                    "QUEUED",
-                    None,
-                    encoded(progress),
-                    now,
-                    None,
-                    None,
-                    None,
-                ),
-            )
+            try:
+                db.execute(
+                    """INSERT INTO runs(
+                        id, workspace_id, configuration_id, month, mode,
+                        input_json, input_hash, seed, budget_ms,
+                        job_state, outcome, progress_json,
+                        created_at, started_at, finished_at, error_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        run_id,
+                        scope,
+                        config_id_str,
+                        month,
+                        mode,
+                        input_json,
+                        input_hash,
+                        seed,
+                        budget_ms,
+                        "QUEUED",
+                        None,
+                        encoded(progress),
+                        now,
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                msg = str(exc)
+                if "runs_one_active_per_workspace" in msg or "runs.workspace_id" in msg:
+                    conflict_row = db.execute(
+                        "SELECT id FROM runs WHERE workspace_id=? AND job_state IN ('QUEUED', 'RUNNING') LIMIT 1",
+                        (scope,),
+                    ).fetchone()
+                    details = {"activeRunId": conflict_row["id"]} if conflict_row is not None else None
+                    raise Conflict("ACTIVE_RUN_EXISTS", details=details) from exc
+                raise
             db.execute(
                 "INSERT INTO idempotency_requests VALUES (?,'run_create',?,?,202,?,?)",
                 (scope, key, request_hash, encoded({"runId": run_id}), now),
@@ -586,6 +641,8 @@ class Repository(ReportDeliveryMixin):
                 FROM runs WHERE workspace_id=? AND id=?""",
                 (scope, run_id),
             ).fetchone()
+            if replay_tracker is not None:
+                replay_tracker.append(False)
             return _format_creation_receipt(run_row)
 
     def transition_run_state(
@@ -990,6 +1047,35 @@ class Repository(ReportDeliveryMixin):
                 return None
             row = self._fetch_run_joined(db, scope, run_id_str)
             return scope, _format_run_row(row, include_snapshots=True)
+
+    def has_run_idempotency(self, scope: str, operation: str, key: str) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM idempotency_requests WHERE workspace_id=? AND operation=? AND request_key=?",
+                (scope, operation, key),
+            ).fetchone()
+            return row is not None
+
+    def count_queued_runs(self) -> int:
+        with self.connect() as db:
+            return int(db.execute("SELECT COUNT(*) FROM runs WHERE job_state='QUEUED'").fetchone()[0])
+
+    def get_queued_position(self, scope: str, run_id: str | UUID) -> int | None:
+        """Return 0-indexed FIFO queue position among persistent QUEUED runs, or None if not QUEUED."""
+        run_id_str = _canon_uuid(run_id)
+        with self.connect() as db:
+            target = db.execute(
+                "SELECT created_at, id FROM runs WHERE workspace_id=? AND id=? AND job_state='QUEUED'",
+                (scope, run_id_str),
+            ).fetchone()
+            if target is None:
+                return None
+            ahead = db.execute(
+                """SELECT COUNT(*) FROM runs
+                WHERE job_state='QUEUED' AND (created_at < ? OR (created_at = ? AND id < ?))""",
+                (target["created_at"], target["created_at"], target["id"]),
+            ).fetchone()[0]
+            return int(ahead)
 
     def update_run_progress(
         self,

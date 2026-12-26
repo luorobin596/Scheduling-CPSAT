@@ -14,6 +14,7 @@ export type AuthContextValue = {
   status: AuthStatus;
   oauthConfigured: boolean;
   emailDeliveryEnabled: boolean;
+  guestSchedulingEnabled: boolean;
   supportEmail: string;
   user: AuthUser | null;
   guestSessionId: string;
@@ -111,6 +112,7 @@ type AuthMeResponse = {
     oauthConfigured: boolean;
     features?: {
       emailDeliveryEnabled?: boolean;
+      guestSchedulingEnabled?: boolean;
     };
     supportEmail?: string;
     user: AuthUser | null;
@@ -128,6 +130,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [emailDeliveryEnabled, setEmailDeliveryEnabled] = useState(false);
+  const [guestSchedulingEnabled, setGuestSchedulingEnabled] = useState(true);
   const [supportEmail, setSupportEmail] = useState(DEFAULT_SUPPORT_EMAIL);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [guestSessionId, setGuestSessionId] = useState<string>(() => getOrCreateGuestSessionId());
@@ -174,6 +177,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
       if (response.ok && body?.data) {
         setOauthConfigured(Boolean(body.data.oauthConfigured));
         setEmailDeliveryEnabled(Boolean(body.data.features?.emailDeliveryEnabled));
+        setGuestSchedulingEnabled(body.data.features?.guestSchedulingEnabled !== false);
         if (typeof body.data.supportEmail === "string" && body.data.supportEmail.trim()) {
           setSupportEmail(body.data.supportEmail.trim());
         }
@@ -298,6 +302,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
       status,
       oauthConfigured,
       emailDeliveryEnabled,
+      guestSchedulingEnabled,
       supportEmail,
       user,
       guestSessionId,
@@ -316,6 +321,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
       status,
       oauthConfigured,
       emailDeliveryEnabled,
+      guestSchedulingEnabled,
       supportEmail,
       user,
       guestSessionId,
