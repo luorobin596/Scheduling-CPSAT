@@ -63,6 +63,7 @@ MIGRATIONS = (
     (5, Path(__file__).with_name("schema_v5.sql")),
     (6, Path(__file__).with_name("schema_v6.sql")),
     (7, Path(__file__).with_name("schema_v7.sql")),
+    (8, Path(__file__).with_name("schema_v8.sql")),
 )
 
 __all__ = [

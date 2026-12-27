@@ -12,7 +12,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError as PydanticValidationError, model_validator
 from starlette.concurrency import run_in_threadpool
@@ -45,7 +45,9 @@ from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_HEADER_CSP, 
 from .repository import Conflict, NotFound, Repository, create_repository
 from .runner import RunExecutor
 from .run_views import CreateGuestRun, _format_run_view, _format_run_summary, _format_report_summary
-from .cloud_run import CloudRunJobDispatcher, JobDispatcher, forward_guest
+from .cloud_run import CloudRunJobDispatcher, JobDispatcher, dispatch_pending, forward_guest
+from .guest_replay import GuestReplay
+from .storage_common import digest
 from .turnstile import HttpTurnstileVerifier, TurnstileVerifier
 
 try:
@@ -198,6 +200,7 @@ def create_app(
     guest_forwarder=forward_guest,
 ):
     cfg = config or load_config()
+    replays = GuestReplay()
     cloud = cfg.executor_mode == "cloud_run_job"
     start_executor = start_executor and not cloud
     jobs = dispatcher or CloudRunJobDispatcher(cfg)
@@ -206,14 +209,7 @@ def create_app(
     def dispatch(repo, *, repair=False):
         # Admission has committed. A transient dispatch failure must not lose the receipt.
         try:
-            if not repo.reserve_dispatch(cfg.cloud_run_max_concurrent_jobs, repair):
-                return
-            try:
-                if jobs.dispatch_solver_job():
-                    return
-            except Exception:
-                logger.warning("Cloud Run dispatch failed")
-            repo.release_dispatch()
+            dispatch_pending(repo, jobs, cfg.cloud_run_max_concurrent_jobs, repair=repair)
         except Exception:
             logger.warning("Dispatch coordination unavailable")
 
@@ -928,6 +924,14 @@ def create_app(
             RateLimitRule("guest_run_10m", client_ip, cfg.rl_guest_run_per_10min, 600.0),
             RateLimitRule("guest_run_1h", client_ip, cfg.rl_guest_run_per_hour, 3600.0),
         ]
+        if cfg.guest_worker_url:
+            request_key = digest([guest_sid, idempotency_key])
+            payload = body.model_dump(mode="json", by_alias=True, exclude={"turnstile_token"})
+            payload["budgetMs"] = effective_budget_ms
+            fingerprint = digest({**payload, "confirmedMissingStaffIds": sorted(set(payload["confirmedMissingStaffIds"]))})
+            cached = replays.lookup(request_key, fingerprint)
+            if cached is not None:
+                return Response(cached, media_type="application/json", headers={"Cache-Control": "no-store"})
         g_store = EphemeralGuestStore() if cfg.guest_worker_url else guest_store()
         pre_decision = check_limits(limiter, core_rules, consume=False)
         if not pre_decision.allowed and not g_store.has_run_idempotency(guest_sid, "guest_run_create", idempotency_key):
@@ -988,19 +992,27 @@ def create_app(
             if not decision.allowed:
                 return _rate_limited_response(decision)
             repo = repository()
-            day = repo.reserve_guest_quota(cfg.global_max_guest_runs_per_day)
+            try:
+                day = repo.reserve_guest_quota(cfg.global_max_guest_runs_per_day, request_key)
+            except Conflict as exc:
+                if exc.code != "GUEST_REQUEST_ALREADY_SUBMITTED":
+                    raise
+                return error(409, exc.code, "此請求已送出，未重複排班或扣額。請查看原分頁，重新開始將建立新工作。")
             if not day:
                 return daily_limit()
             try:
-                payload = body.model_dump(mode="json", by_alias=True, exclude={"turnstile_token"})
-                payload["budgetMs"] = effective_budget_ms
-                result = guest_forwarder(cfg.guest_worker_url, payload)
-                return JSONResponse({"data": {"sync": True, "runView": result["runView"],
-                                              "reportHtml": result["reportHtml"]}})
+                result = guest_forwarder(cfg.guest_worker_url, payload, request_key)
+                response = JSONResponse({"data": {"sync": True, "runView": result["runView"],
+                                                  "reportHtml": result["reportHtml"]}},
+                                        headers={"Cache-Control": "no-store"})
             except Exception:
+                # The remote solver may still be running after a timeout. Refund
+                # the quota but keep the anonymous claim until it expires.
                 repo.release_guest_quota(day)
                 return error(503, "SERVICE_BUSY", "訪客服務忙碌，請登入排班或稍後再試",
                              headers={"Retry-After": "30"})
+            replays.remember(request_key, guest_sid, fingerprint, response.body)
+            return response
 
         is_replay = bool(replay_tracker and replay_tracker[-1])
         if not is_replay:
@@ -1038,6 +1050,7 @@ def create_app(
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     guest_sid = None
         if guest_sid is not None:
+            replays.clear(guest_sid)
             active_run_ids = guest_store().clear_session(guest_sid)
             if active_run_ids and executor_ref is not None:
                 executor_ref.cancel_runs(active_run_ids)

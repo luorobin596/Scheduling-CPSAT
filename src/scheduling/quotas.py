@@ -50,14 +50,22 @@ class QuotaMixin:
         if total >= cfg.global_max_auth_runs_per_day:
             raise Conflict("SYSTEM_DAILY_QUOTA_REACHED")
 
-    def reserve_guest_quota(self, limit):
+    def reserve_guest_quota(self, limit, request_digest=None):
         now = datetime.now(UTC)
         day = now.astimezone(TAIPEI).date().isoformat()
 
         def reserve(db):
+            if request_digest:
+                self._sql(db, "DELETE FROM guest_request_claims WHERE expires_at<=?", now)
+                claimed = self._sql(db, """INSERT INTO guest_request_claims VALUES (?,?)
+                    ON CONFLICT(request_digest) DO NOTHING""", request_digest, now + timedelta(days=1))
+                if not claimed.rowcount:
+                    raise Conflict("GUEST_REQUEST_ALREADY_SUBMITTED")
             result = self._sql(db, """INSERT INTO daily_usage_counters VALUES (?,1,?)
                 ON CONFLICT(day_taipei) DO UPDATE SET guest_runs=daily_usage_counters.guest_runs+1,
                 updated_at=excluded.updated_at WHERE daily_usage_counters.guest_runs<?""", day, now, limit)
+            if not result.rowcount and request_digest:
+                self._sql(db, "DELETE FROM guest_request_claims WHERE request_digest=?", request_digest)
             return day if result.rowcount else None
         return self._write_quota(reserve)
 

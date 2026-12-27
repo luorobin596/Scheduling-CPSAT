@@ -238,6 +238,10 @@ class AppConfig:
     turnstile_site_key: str = ''
     turnstile_secret_key: str = ''
 
+    def __post_init__(self):
+        if bool(self.turnstile_site_key.strip()) != bool(self.turnstile_secret_key.strip()):
+            raise ValueError("Configure both CLOUDFLARE_TURNSTILE_SITE_KEY and CLOUDFLARE_TURNSTILE_SECRET_KEY")
+
 
 def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
     env = os.environ if environ is None else environ

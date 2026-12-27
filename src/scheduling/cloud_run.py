@@ -1,4 +1,5 @@
 """Cloud Run REST clients. No service account key files or cloud SDK."""
+import logging
 from typing import Protocol
 import httpx
 
@@ -37,9 +38,22 @@ class CloudRunJobDispatcher:
                           json={}, timeout=5).is_success
 
 
-def forward_guest(url, payload):
+def dispatch_pending(repo, jobs: JobDispatcher, limit, *, repair=False):
+    """Reserve in a short transaction. Never hold the database lock during HTTP."""
+    if not repo.reserve_dispatch(limit, repair):
+        return
+    try:
+        if jobs.dispatch_solver_job():
+            return
+    except Exception:
+        logging.getLogger(__name__).warning("Cloud Run dispatch failed")
+    repo.release_dispatch()
+    raise RuntimeError("Cloud Run dispatch failed")
+
+
+def forward_guest(url, payload, request_key):
     token = metadata("identity", audience=url).text
     response = httpx.post(url + "/_internal/guest-solve", json=payload, timeout=75,
-                          headers={"Authorization": f"Bearer {token}"})
+                          headers={"Authorization": f"Bearer {token}", "Idempotency-Key": request_key})
     response.raise_for_status()
     return response.json()

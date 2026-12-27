@@ -1,6 +1,7 @@
 """Private IAM-only service. Each request owns its complete in-memory store."""
 from uuid import uuid4
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 
 from .ephemeral import EphemeralGuestStore
 from .report_service import ReportService
@@ -16,13 +17,13 @@ def health():
 
 
 @app.post("/_internal/guest-solve")
-def solve(body: CreateGuestRun):
+def solve(body: CreateGuestRun, idempotency_key: str = Header(min_length=1)):
     budget = body.budget_ms or 45000
     if budget > 45000:
         raise HTTPException(422, "budgetMs exceeds 45000")
     store = EphemeralGuestStore()
     scope = str(uuid4())
-    store.create_guest_run(scope, configuration_model=body.configuration, key=str(uuid4()),
+    store.create_guest_run(scope, configuration_model=body.configuration, key=idempotency_key,
                            budget_ms=budget, seed=body.seed,
                            accept_missing_requests=body.accept_missing_requests,
                            confirmed_missing_staff_ids=body.confirmed_missing_staff_ids)
@@ -41,4 +42,5 @@ def solve(body: CreateGuestRun):
         if not report or not report["html"]:
             raise HTTPException(503)
         html = report["html"]
-    return {"runView": _format_run_view(final, store=store, scope=scope), "reportHtml": html}
+    return JSONResponse({"runView": _format_run_view(final, store=store, scope=scope), "reportHtml": html},
+                        headers={"Cache-Control": "no-store"})

@@ -17,12 +17,14 @@ DB='DATABASE_URL=db-pooled:latest,DATABASE_URL_DIRECT=db-direct:latest'
 gcloud run jobs deploy clinic-solver --region "$REGION" --image "$IMAGE" \
   --service-account "$SOLVER" --cpu 1 --memory 2Gi --tasks 1 --parallelism 1 \
   --max-retries 0 --task-timeout 300s --set-secrets "$DB" \
-  --set-env-vars SCHEDULING_ROLE=solver_job,SCHEDULING_CLOUD_RUN_MAX_CONCURRENT_JOBS=2
+  --set-env-vars "SCHEDULING_ROLE=solver_job,SCHEDULING_CLOUD_RUN_PROJECT=$PROJECT,SCHEDULING_CLOUD_RUN_REGION=$REGION,SCHEDULING_CLOUD_RUN_MAX_CONCURRENT_JOBS=2"
 gcloud run deploy clinic-guest --region "$REGION" --image "$IMAGE" --no-allow-unauthenticated \
   --service-account "$GUEST" --min-instances 0 --max-instances 2 --concurrency 1 \
   --cpu 1 --memory 2Gi --timeout 75s --set-env-vars SCHEDULING_ROLE=guest_worker
 gcloud run jobs add-iam-policy-binding clinic-solver --region "$REGION" \
   --member "serviceAccount:$WEB" --role roles/run.invoker
+gcloud run jobs add-iam-policy-binding clinic-solver --region "$REGION" \
+  --member "serviceAccount:$SOLVER" --role roles/run.invoker
 gcloud run services add-iam-policy-binding clinic-guest --region "$REGION" \
   --member "serviceAccount:$WEB" --role roles/run.invoker
 URL=$(gcloud run services describe clinic-guest --region "$REGION" --format='value(status.url)')
@@ -34,6 +36,13 @@ gcloud run deploy clinic-api --region "$REGION" --image "$IMAGE" --allow-unauthe
 ```
 
 Cloud Run 自動注入 PORT。訪客端點只允許 Web 服務帳號以目標網址為 audience 呼叫。設定 Google 重新導向 URI 與 Turnstile 網域，限制來源站直接存取，避免繞過邊緣防護。不要讓多個 inline 執行器和 Job 共用進行中的佇列。
+
+### 更新既有部署
+
+- 先讓求解 Job 的服務帳號具備對 `clinic-solver` 的 Invoker 權限，並設定與 Web 一致的專案、區域、Job 名稱及並行上限。每批達到時間或筆數上限時，Job 會檢查佇列並預約下一批。續派 API 失敗會釋放預約並讓該次執行報錯。請監控失敗執行，必要時以 `gcloud run jobs execute clinic-solver --region "$REGION"` 補派。
+- 兩把 Turnstile 金鑰必須同時填寫或同時留空。僅設定一把會導致啟動失敗。上方指令假設已啟用 Turnstile。
+- SQLite v8 和 PostgreSQL 0003 會建立匿名去重表。切換舊版與新版時先暫停訪客送單，待舊請求完成後更新訪客服務和 Web，再恢復送單。新版私有端點要求 `Idempotency-Key`。
+- 同一訪客分頁重送時應沿用原 key。原 Web 實例在記憶體保有回應時可重播。若收到 409 `GUEST_REQUEST_ALREADY_SUBMITTED`，請先檢查原分頁。明確重新開始會使用新 key 並另計額度。
 
 ## 四層成本控制
 

@@ -555,7 +555,7 @@ def test_sync_guest_quota_draft_blob_and_cleanup(page, live_url):
 
     cfg = _make_legal_month_config(month="2032-03")
     with TestClient(app) as worker:
-        solved = worker.post("/_internal/guest-solve", json={"configuration": cfg, "budgetMs": 10000})
+        solved = worker.post("/_internal/guest-solve", headers={"Idempotency-Key": "ui-test"}, json={"configuration": cfg, "budgetMs": 10000})
         assert solved.status_code == 200
 
     page.add_init_script("""window.turnstile = {

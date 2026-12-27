@@ -674,6 +674,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
           response.status === 413 ||
           (response.status === 409 &&
             (errCode === "IDEMPOTENCY_CONFLICT" ||
+              errCode === "GUEST_REQUEST_ALREADY_SUBMITTED" ||
               errCode === "ACTIVE_RUN_EXISTS" ||
               errCode === "GUEST_CONCURRENT_RUN_LIMIT"))
         ) {

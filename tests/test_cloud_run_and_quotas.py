@@ -69,6 +69,14 @@ def test_quota_and_lease_contract(postgres, tmp_path):
         day = next(d for d in days if d)
         repo.release_guest_quota(day)
         assert repo.reserve_guest_quota(2) == day
+        def claim(_):
+            try:
+                return repo.reserve_guest_quota(4, "same-request")
+            except Conflict as exc:
+                assert exc.code == "GUEST_REQUEST_ALREADY_SUBMITTED"
+                return None
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(claim, range(4))).count(day) == 1
     finally:
         if postgres:
             repo.close()
@@ -131,13 +139,15 @@ def test_guest_turnstile_refund_and_sync(tmp_path):
                   turnstile_secret_key="secret", global_max_guest_runs_per_day=1)
     verifier = FakeTurnstileVerifier(False)
     calls = []
-    def forward(url, body):
+    def forward(url, body, request_key):
         assert "turnstileToken" not in body
         calls.append(url)
         if len(calls) == 1:
             raise TimeoutError()
         with TestClient(guest_app) as worker:
-            return worker.post("/_internal/guest-solve", json=body).json()
+            response = worker.post("/_internal/guest-solve", headers={"Idempotency-Key": request_key}, json=body)
+            assert response.headers["cache-control"] == "no-store"
+            return response.json()
 
     app = create_app(tmp_path / "guest.db", config=cfg, guest_forwarder=forward, turnstile_verifier=verifier)
     with TestClient(app) as client:
@@ -208,14 +218,79 @@ def test_dispatch_metadata_and_guest_identity(monkeypatch):
         return httpx.Response(200, request=request, json={"access_token": "oauth"})
 
     def post(url, **kwargs):
+        if url.endswith("guest-solve"):
+            assert kwargs["headers"]["Idempotency-Key"] == "key"
         requests.append((url, kwargs["headers"]["Authorization"]))
         return httpx.Response(200, request=httpx.Request("POST", url), json={"ok": True})
 
     monkeypatch.setattr(httpx, "get", get)
     monkeypatch.setattr(httpx, "post", post)
     assert CloudRunJobDispatcher(load_config({"SCHEDULING_CLOUD_RUN_PROJECT": "clinic"})).dispatch_solver_job()
-    assert forward_guest("https://guest.test", {}) == {"ok": True}
+    assert forward_guest("https://guest.test", {}, "key") == {"ok": True}
     assert requests == [
         ("https://run.googleapis.com/v2/projects/clinic/locations/asia-east1/jobs/clinic-solver:run", "Bearer oauth"),
         ("https://guest.test/_internal/guest-solve", "Bearer id"),
     ]
+
+
+@pytest.mark.parametrize("key", ["SITE", "SECRET"])
+def test_partial_turnstile_fails_closed(key):
+    with pytest.raises(ValueError, match="TURNSTILE"):
+        load_config({"SCHEDULING_GUEST_WORKER_URL": "https://guest.test",
+                     f"CLOUDFLARE_TURNSTILE_{key}_KEY": "configured"})
+
+
+def test_sync_guest_retry_across_instances_and_timeout(tmp_path):
+    cfg = replace(load_config({}), guest_worker_url="https://guest.test", rl_guest_run_per_10min=20)
+    path = tmp_path / "retry.db"
+    calls = []
+
+    def forward(url, payload, key):
+        calls.append(key)
+        if len(calls) == 2:
+            raise TimeoutError()
+        return {"runView": {"runId": "result"}, "reportHtml": "private"}
+
+    headers = {"Idempotency-Key": "original", "X-Guest-Session-Id": str(uuid4())}
+    body = {"configuration": _make_legal_month_config()}
+    app = create_app(path, config=cfg, guest_forwarder=forward)
+    with TestClient(app) as client:
+        def post(**extra):
+            return client.post("/api/guest/runs", headers=headers, json={**body, **extra})
+
+        first = post()
+        assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
+        replay = post(turnstileToken="changed")
+        assert replay.content == first.content and replay.headers["cache-control"] == "no-store"
+        assert post(seed=1).json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+        with TestClient(create_app(path, config=cfg, guest_forwarder=forward)) as other:
+            res = other.post("/api/guest/runs", headers=headers, json=body)
+            assert res.status_code == 409 and res.json()["error"]["code"] == "GUEST_REQUEST_ALREADY_SUBMITTED"
+        client.post("/api/guest/session/clear", headers=headers)
+        assert post().status_code == 409
+        headers["Idempotency-Key"] = "timeout"
+        assert post().status_code == 503
+        assert post().status_code == 409
+        assert len(set(calls)) == len(calls) == 2
+        with app.state.repository.connect() as db:
+            assert db.execute("SELECT guest_runs FROM daily_usage_counters").fetchone()[0] == 1
+            assert {r[0] for r in db.execute("SELECT request_digest FROM guest_request_claims")} == set(calls)
+
+
+@pytest.mark.parametrize("bound", ["count", "time"])
+def test_job_worker_dispatches_successor_without_browser(tmp_path, bound, monkeypatch):
+    repo = Repository(tmp_path / "successor.db")
+    jobs = FakeJobDispatcher()
+    second = str(uuid4())
+    with repo.connect() as db:
+        db.execute("INSERT INTO workspaces VALUES (?, 'ACCOUNT', ?)", (second, datetime.now(UTC).isoformat()))
+    for scope in (repo.workspace(), second):
+        repo.create_run(scope, configuration_id=save(repo, scope), key="job", seed=0, budget_ms=10000)
+    if bound == "time":
+        ticks = iter([0, 1, 181])
+        monkeypatch.setattr("scheduling.job_worker.monotonic", lambda: next(ticks, 182))
+    limits = {"max_runs_per_job": 1} if bound == "count" else {"soft_budget_sec": 180}
+    assert drain(repo, dispatcher=jobs, worker_target=_exit_without_result, **limits) == 1
+    assert jobs.calls == 1 and repo.count_queued_runs() == 1
+    assert drain(repo, dispatcher=jobs, worker_target=_exit_without_result, max_runs_per_job=1) == 1
+    assert jobs.calls == 1 and repo.count_queued_runs() == 0
