@@ -292,7 +292,7 @@ def test_runs_and_run_results_enforce_scope_fk_uniqueness_and_checks(tmp_path, a
         # Cross-workspace configuration FK rejected
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope_b, cfg_a["configurationId"], "2026-11", "COMFORT",
                     "{}", "h", 1, 1000, "QUEUED", None, "{}", now, None, None, None,
@@ -302,7 +302,7 @@ def test_runs_and_run_results_enforce_scope_fk_uniqueness_and_checks(tmp_path, a
         # Cross-month configuration FK rejected
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope_a, cfg_a["configurationId"], "2026-12", "COMFORT",
                     "{}", "h", 1, 1000, "QUEUED", None, "{}", now, None, None, None,
@@ -312,7 +312,7 @@ def test_runs_and_run_results_enforce_scope_fk_uniqueness_and_checks(tmp_path, a
         # Invalid mode, non-positive budget_ms, invalid job_state, COMPLETED without outcome
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope_a, cfg_a["configurationId"], "2026-11", "HOURS_TARGET",
                     "{}", "h", 1, 1000, "QUEUED", None, "{}", now, None, None, None,
@@ -320,7 +320,7 @@ def test_runs_and_run_results_enforce_scope_fk_uniqueness_and_checks(tmp_path, a
             )
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope_a, cfg_a["configurationId"], "2026-11", "COMFORT",
                     "{}", "h", 1, 0, "QUEUED", None, "{}", now, None, None, None,
@@ -328,7 +328,7 @@ def test_runs_and_run_results_enforce_scope_fk_uniqueness_and_checks(tmp_path, a
             )
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope_a, cfg_a["configurationId"], "2026-11", "COMFORT",
                     "{}", "h", 1, 1000, "COMPLETED", None, "{}", now, now, now, None,
@@ -1087,7 +1087,7 @@ def test_terminal_and_published_runs_are_immutable_and_db_checks_reject_invalid_
         db.execute("PRAGMA foreign_keys=ON")
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope, cfg["configurationId"], "2026-11", "COMFORT",
                     "{}", "h", 1, 1000, "FAILED", "SOLVED", "{}", now, now, now, None,
@@ -1095,7 +1095,7 @@ def test_terminal_and_published_runs_are_immutable_and_db_checks_reject_invalid_
             )
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
-                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     str(uuid4()), scope, cfg["configurationId"], "2026-11", "COMFORT",
                     "{}", "h", 1, 1000, "RUNNING", "INFEASIBLE", "{}", now, now, None, None,

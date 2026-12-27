@@ -44,6 +44,9 @@ from .report_service import ReportService
 from .reporting import DEFAULT_REPORT_TEMPLATE_VERSION, REPORT_HTML_HEADER_CSP, ReportTemplateVersion
 from .repository import Conflict, NotFound, Repository, create_repository
 from .runner import RunExecutor
+from .run_views import CreateGuestRun, _format_run_view, _format_run_summary, _format_report_summary
+from .cloud_run import CloudRunJobDispatcher, JobDispatcher, forward_guest
+from .turnstile import HttpTurnstileVerifier, TurnstileVerifier
 
 try:
     import psycopg
@@ -92,15 +95,6 @@ class CreateRun(Payload):
         if self.configuration_id is not None and self.month is not None:
             raise ValueError("不可同時指定 month 與 configurationId")
         return self
-
-
-class CreateGuestRun(Payload):
-    configuration: Configuration
-    accept_missing_requests: bool = Field(default=False, strict=True)
-    confirmed_missing_staff_ids: list[UUID] = Field(default_factory=list)
-    seed: int = Field(default=0, strict=True)
-    budget_ms: int | None = Field(default=None, strict=True, gt=0)
-    mode: Literal["COMFORT"] | None = None
 
 
 class CreateReportRequest(Payload):
@@ -169,130 +163,6 @@ def _parse_guest_session_header(raw: str | None) -> str | None:
         return None
 
 
-def _format_report_summary(report: dict[str, Any]) -> dict[str, Any]:
-    rid = report["reportId"]
-    return {
-        "reportId": rid,
-        "resultId": report["resultId"],
-        "runId": report["runId"],
-        "configurationId": report["configurationId"],
-        "month": report["month"],
-        "templateVersion": report["templateVersion"],
-        "dataState": report["dataState"],
-        "htmlState": report["htmlState"],
-        "pdfState": report["pdfState"],
-        "hasHtml": bool(report.get("hasHtml", report["htmlState"] == "READY")),
-        "hasPdf": bool(report.get("hasPdf", report["pdfState"] == "READY")),
-        "pdfSize": report.get("pdfSize"),
-        "error": report.get("error"),
-        "createdAt": report.get("createdAt"),
-        "htmlUrl": f"/api/reports/{rid}",
-        "printUrl": f"/api/reports/{rid}?print=1",
-    }
-
-
-def _compute_elapsed_ms(run: dict[str, Any], progress: dict[str, Any]) -> int:
-    raw = progress.get("elapsedMs")
-    raw_ms = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
-    wall_ms: int | None = None
-    started_at = run.get("startedAt")
-    if started_at:
-        try:
-            start_dt = datetime.fromisoformat(started_at)
-            end_dt = datetime.fromisoformat(run["finishedAt"]) if run.get("finishedAt") else datetime.now(UTC)
-            wall_ms = max(0, int((end_dt - start_dt).total_seconds() * 1000))
-        except ValueError:
-            wall_ms = None
-    if run.get("jobState") in ("RUNNING", "INTERRUPTED"):
-        if raw_ms is not None and wall_ms is not None:
-            return max(raw_ms, wall_ms)
-        return wall_ms if wall_ms is not None else (raw_ms or 0)
-    if raw_ms is not None:
-        return raw_ms
-    return wall_ms if wall_ms is not None else 0
-
-
-def _format_run_summary(run: dict[str, Any]) -> dict[str, Any]:
-    progress = run.get("progress") or {}
-    solver_info = progress.get("solverInfo")
-    if solver_info is None and run.get("normalSnapshot"):
-        solver_info = run["normalSnapshot"].get("solverInfo")
-    proven_prefix = progress.get("provenPrefix", 0)
-    if not isinstance(proven_prefix, int) or isinstance(proven_prefix, bool):
-        proven_prefix = 0
-    return {
-        "runId": run["runId"],
-        "configurationId": run["configurationId"],
-        "month": run["month"],
-        "mode": run["mode"],
-        "seed": run["seed"],
-        "budgetMs": run["budgetMs"],
-        "effectiveBudgetMs": run["budgetMs"],
-        "jobState": run["jobState"],
-        "outcome": run["outcome"],
-        "phase": progress.get("phase") or run["jobState"],
-        "elapsedMs": _compute_elapsed_ms(run, progress),
-        "attemptNumber": int(progress.get("attemptNumber", 0) or 0),
-        "objectiveStage": progress.get("objectiveStage"),
-        "provenPrefixLength": proven_prefix,
-        "stopReason": progress.get("stopReason"),
-        "solverInfo": solver_info,
-        "hasNormalCheckpoint": bool(run["hasNormalCheckpoint"]),
-        "hasFinalSolution": bool(run["hasFinalSolution"]),
-        "resultId": run["resultId"],
-        "createdAt": run["createdAt"],
-        "startedAt": run["startedAt"],
-        "finishedAt": run["finishedAt"],
-        "statusUrl": f"/api/runs/{run['runId']}",
-    }
-
-
-def _format_run_view(
-    run: dict[str, Any],
-    *,
-    store: Any,
-    scope: str,
-    queue_ahead: int | None = None,
-    queue_tier: str | None = None,
-) -> dict[str, Any]:
-    progress = run.get("progress") or {}
-    summary = _format_run_summary(run)
-    input_snapshot = run.get("inputSnapshot") or {}
-    has_final = bool(run["hasFinalSolution"])
-    solution = (
-        {
-            "normal": run.get("normalSnapshot"),
-            "final": run.get("finalSnapshot"),
-            "validation": run.get("validation"),
-        }
-        if has_final
-        else None
-    )
-    report_summary = None
-    if has_final and run.get("resultId"):
-        default_rep = store.get_report_by_result(
-            scope, run["resultId"], template_version=DEFAULT_REPORT_TEMPLATE_VERSION
-        )
-        if default_rep is not None:
-            report_summary = _format_report_summary(default_rep)
-
-    return {
-        **summary,
-        "queueAhead": queue_ahead,
-        "queueTier": queue_tier,
-        "inputHash": run["inputHash"],
-        "normalHash": run["normalHash"],
-        "finalHash": run["finalHash"],
-        "finalizedAt": run["finalizedAt"],
-        "error": run["error"],
-        "diagnostics": list(progress.get("diagnostics") or []),
-        "missingRequestsConfirmation": input_snapshot.get("missingRequestsConfirmation"),
-        "inputSnapshot": input_snapshot,
-        "solution": solution,
-        "report": report_summary,
-    }
-
-
 def _format_delivery_view(delivery: dict[str, Any]) -> dict[str, Any]:
     return {
         **delivery,
@@ -323,8 +193,39 @@ def create_app(
     email_delivery_enabled: bool | None = None,
     rate_limiter: RateLimiter | None = None,
     config: AppConfig | None = None,
+    dispatcher: JobDispatcher | None = None,
+    turnstile_verifier: TurnstileVerifier | None = None,
+    guest_forwarder=forward_guest,
 ):
     cfg = config or load_config()
+    cloud = cfg.executor_mode == "cloud_run_job"
+    start_executor = start_executor and not cloud
+    jobs = dispatcher or CloudRunJobDispatcher(cfg)
+    verifier = turnstile_verifier or HttpTurnstileVerifier(cfg.turnstile_secret_key)
+
+    def dispatch(repo, *, repair=False):
+        # Admission has committed. A transient dispatch failure must not lose the receipt.
+        try:
+            if not repo.reserve_dispatch(cfg.cloud_run_max_concurrent_jobs, repair):
+                return
+            try:
+                if jobs.dispatch_solver_job():
+                    return
+            except Exception:
+                logger.warning("Cloud Run dispatch failed")
+            repo.release_dispatch()
+        except Exception:
+            logger.warning("Dispatch coordination unavailable")
+
+    def invalid_challenge(body):
+        return cfg.turnstile_secret_key and (not body.turnstile_token or not verifier.verify(body.turnstile_token))
+
+    def challenge_error():
+        return error(403, "TURNSTILE_VERIFICATION_FAILED", "人機驗證失敗，請重新驗證")
+
+    def daily_limit():
+        return error(503, "SYSTEM_DAILY_QUOTA_REACHED", "今日全站排班額度已用完，請於台北時間明日再試")
+
     email_enabled = cfg.email_delivery_enabled if email_delivery_enabled is None else bool(email_delivery_enabled)
     limiter: RateLimiter = rate_limiter or InMemorySlidingWindowRateLimiter(max_keys=cfg.ratelimit_max_keys)
     init_sentry_if_configured(cfg.sentry_dsn)
@@ -505,7 +406,7 @@ def create_app(
         rep_svc = reports()
         g_rep_svc = guest_reports()
         deliv_svc = deliveries() if email_enabled else None
-        runner = executor()
+        runner = None if cloud else executor()
         _app.state.config = cfg
         _app.state.email_delivery_enabled = email_enabled
         _app.state.rate_limiter = limiter
@@ -698,6 +599,8 @@ def create_app(
         features = {
             "emailDeliveryEnabled": email_enabled,
             "guestSchedulingEnabled": cfg.guest_scheduling_enabled,
+            "guestSyncMode": bool(cfg.guest_worker_url),
+            "turnstileSiteKey": cfg.turnstile_site_key,
         }
         if session is None:
             return JSONResponse(
@@ -1005,14 +908,19 @@ def create_app(
         if guest_sid is None:
             return error(422, "INVALID_GUEST_SESSION", "缺少有效的訪客暫存工作階段識別碼")
 
-        default_guest_budget = min(45_000, cfg.max_guest_budget_ms)
+        if cloud and not cfg.guest_worker_url:
+            return error(503, "SERVICE_BUSY", "訪客服務尚未設定，請登入後排班")
+        cap = cfg.max_guest_budget_ms
+        if cfg.guest_worker_url:
+            cap = min(cap, cfg.guest_sync_max_budget_ms, 45000)
+        default_guest_budget = min(45_000, cap)
         effective_budget_ms = default_guest_budget if body.budget_ms is None else body.budget_ms
-        if effective_budget_ms > cfg.max_guest_budget_ms:
+        if effective_budget_ms > cap:
             return error(
                 422,
                 "INVALID_BUDGET",
-                f"訪客排班運算上限為 {cfg.max_guest_budget_ms // 1000} 秒（{cfg.max_guest_budget_ms} ms）",
-                [{"path": "budgetMs", "maxBudgetMs": cfg.max_guest_budget_ms}],
+                f"訪客排班運算上限為 {cap // 1000} 秒（{cap} ms）",
+                [{"path": "budgetMs", "maxBudgetMs": cap}],
             )
 
         client_ip = _client_ip(request)
@@ -1020,13 +928,16 @@ def create_app(
             RateLimitRule("guest_run_10m", client_ip, cfg.rl_guest_run_per_10min, 600.0),
             RateLimitRule("guest_run_1h", client_ip, cfg.rl_guest_run_per_hour, 3600.0),
         ]
-        g_store = guest_store()
+        g_store = EphemeralGuestStore() if cfg.guest_worker_url else guest_store()
         pre_decision = check_limits(limiter, core_rules, consume=False)
         if not pre_decision.allowed and not g_store.has_run_idempotency(guest_sid, "guest_run_create", idempotency_key):
             return _rate_limited_response(pre_decision)
 
+        if not cfg.guest_worker_url and invalid_challenge(body):
+            return challenge_error()
         replay_tracker: list[bool] = []
         try:
+            # Validation uses a request-local store for synchronous guests.
             run = g_store.create_guest_run(
                 guest_sid,
                 configuration_model=body.configuration,
@@ -1069,6 +980,27 @@ def create_app(
             if str(exc) == "MODE_NOT_AVAILABLE":
                 return error(422, "MODE_NOT_AVAILABLE", "第一版尚未開放時數達標型")
             return error(422, "INVALID_RUN_REQUEST", str(exc))
+
+        if cfg.guest_worker_url:
+            if invalid_challenge(body):
+                return challenge_error()
+            decision = check_limits(limiter, core_rules, consume=True)
+            if not decision.allowed:
+                return _rate_limited_response(decision)
+            repo = repository()
+            day = repo.reserve_guest_quota(cfg.global_max_guest_runs_per_day)
+            if not day:
+                return daily_limit()
+            try:
+                payload = body.model_dump(mode="json", by_alias=True, exclude={"turnstile_token"})
+                payload["budgetMs"] = effective_budget_ms
+                result = guest_forwarder(cfg.guest_worker_url, payload)
+                return JSONResponse({"data": {"sync": True, "runView": result["runView"],
+                                              "reportHtml": result["reportHtml"]}})
+            except Exception:
+                repo.release_guest_quota(day)
+                return error(503, "SERVICE_BUSY", "訪客服務忙碌，請登入排班或稍後再試",
+                             headers={"Retry-After": "30"})
 
         is_replay = bool(replay_tracker and replay_tracker[-1])
         if not is_replay:
@@ -1159,6 +1091,8 @@ def create_app(
         if not pre_decision.allowed and not repo.has_run_idempotency(scope, op_name, idempotency_key):
             return _rate_limited_response(pre_decision)
 
+        if cloud:
+            repo.reclaim_stale_running_runs(cfg.run_lease_grace_sec)
         replay_tracker: list[bool] = []
         try:
             if body.configuration_id is not None:
@@ -1171,6 +1105,7 @@ def create_app(
                     accept_missing_requests=body.accept_missing_requests,
                     confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
                     max_queued=cfg.max_auth_queue,
+                    quota_config=cfg,
                     replay_tracker=replay_tracker,
                 )
             else:
@@ -1184,9 +1119,14 @@ def create_app(
                     accept_missing_requests=body.accept_missing_requests,
                     confirmed_missing_staff_ids=body.confirmed_missing_staff_ids,
                     max_queued=cfg.max_auth_queue,
+                    quota_config=cfg,
                     replay_tracker=replay_tracker,
                 )
         except Conflict as exc:
+            if exc.code == "QUOTA_EXCEEDED":
+                return error(429, exc.code, "診所排班額度已用完，請於近 24 小時額度釋出或台北時間下月初再試")
+            if exc.code == "SYSTEM_DAILY_QUOTA_REACHED":
+                return daily_limit()
             if exc.code == "SERVICE_BUSY":
                 return error(
                     503,
@@ -1242,6 +1182,8 @@ def create_app(
         is_replay = bool(replay_tracker and replay_tracker[-1])
         if not is_replay:
             check_limits(limiter, core_rules, consume=True)
+        if cloud and not is_replay:
+            dispatch(repo)
         if executor_ref is not None and not is_replay:
             executor_ref.notify()
         return JSONResponse(
@@ -1315,6 +1257,8 @@ def create_app(
         limited = _read_rate_limit(request, user_id)
         if limited is not None:
             return limited
+        if cloud and is_auth:
+            store.reclaim_stale_running_runs(cfg.run_lease_grace_sec)
         run = store.get_run(scope, run_id)
         if run is None:
             if not is_auth and guest_store().was_queued_run_expired(scope, run_id):
@@ -1324,6 +1268,8 @@ def create_app(
         queue_ahead: int | None = None
         if run["jobState"] == "QUEUED":
             if is_auth:
+                if cloud and (datetime.now(UTC) - datetime.fromisoformat(run["createdAt"])).total_seconds() > 15:
+                    dispatch(store, repair=True)
                 pos = repository().get_queued_position(scope, run["runId"])
                 queue_ahead = 0 if pos is None else pos
             else:

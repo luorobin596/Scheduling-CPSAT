@@ -16,6 +16,7 @@ from .contracts import (
 )
 from .domain import FinalSnapshot, NormalSnapshot
 from .policy import POLICY_VERSION, effective_policy
+from .quotas import QuotaMixin
 from .report_store import (
     DEFAULT_REPORT_TEMPLATE_VERSION,
     VALID_ARTIFACT_STATES,
@@ -61,6 +62,7 @@ MIGRATIONS = (
     (4, Path(__file__).with_name("schema_v4.sql")),
     (5, Path(__file__).with_name("schema_v5.sql")),
     (6, Path(__file__).with_name("schema_v6.sql")),
+    (7, Path(__file__).with_name("schema_v7.sql")),
 )
 
 __all__ = [
@@ -78,7 +80,7 @@ __all__ = [
 ]
 
 
-class Repository(ReportDeliveryMixin):
+class Repository(QuotaMixin, ReportDeliveryMixin):
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,6 +318,7 @@ class Repository(ReportDeliveryMixin):
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
         max_queued: int | None = None,
+        quota_config=None,
         replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(key, str) or not key:
@@ -431,6 +434,7 @@ class Repository(ReportDeliveryMixin):
             input_hash = digest(input_snapshot)
             progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
             run_id = str(uuid4())
+            self._check_quota(db, scope, quota_config)
 
             try:
                 db.execute(
@@ -498,6 +502,7 @@ class Repository(ReportDeliveryMixin):
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
         max_queued: int | None = None,
+        quota_config=None,
         replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         confirmed_sorted = validate_run_creation_args(
@@ -593,6 +598,7 @@ class Repository(ReportDeliveryMixin):
             input_hash = digest(input_snapshot)
             progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
             run_id = str(uuid4())
+            self._check_quota(db, scope, quota_config)
 
             try:
                 db.execute(
@@ -1019,11 +1025,19 @@ class Repository(ReportDeliveryMixin):
             row = self._fetch_run_joined(db, scope, run_id_str)
             return _format_run_row(row, include_snapshots=True)
 
-    def claim_next_queued_run(self) -> tuple[str, dict[str, Any]] | None:
+    def claim_next_queued_run(self, *, concurrency=None, consume_dispatch=False) -> tuple[str, dict[str, Any]] | None:
         """Atomically claim the oldest QUEUED run across workspaces (FIFO by created_at, id)."""
         now = datetime.now(UTC).isoformat()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if concurrency is not None:
+                self._lock_dispatch(db)
+                if consume_dispatch:
+                    db.execute("""UPDATE solver_dispatch_state SET inflight_dispatches=inflight_dispatches-1
+                        WHERE inflight_dispatches>0""")
+                active = db.execute("SELECT COUNT(*) AS n FROM runs WHERE job_state='RUNNING'").fetchone()
+                if active["n"] >= concurrency:
+                    return None
             candidate = db.execute(
                 """SELECT workspace_id, id, progress_json
                 FROM runs

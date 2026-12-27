@@ -1,3 +1,4 @@
+import {guestRuns} from "./guestStorage";
 import {useEffect, useRef, useState} from "react";
 import {notifyIfUnauthorized, useAuth} from "./auth";
 import {
@@ -28,7 +29,7 @@ const RUNNING_POLL_INTERVAL_MS = 1200;
 const RETRY_INTERVAL_MS = 2000;
 
 export function RunStatus({runId, onNavigate}: Props) {
-  const {status: authStatus, requestHeaders} = useAuth();
+  const {status: authStatus, guestSyncMode, requestHeaders} = useAuth();
   const [run, setRun] = useState<RunView | null>(null);
   const [terminalError, setTerminalError] = useState("");
   const [transientError, setTransientError] = useState("");
@@ -37,6 +38,12 @@ export function RunStatus({runId, onNavigate}: Props) {
 
   useEffect(() => {
     if (authStatus === "loading") return;
+    if (authStatus === "guest" && guestSyncMode) {
+      const local = guestRuns().find(row => row.runView.runId === runId);
+      setRun(local?.runView ?? null);
+      setTerminalError(local ? "" : "此分頁已無該訪客班表，請重新排班");
+      return;
+    }
     let active = true;
     let currentAbort: AbortController | null = null;
     setRun(null);
@@ -126,7 +133,7 @@ export function RunStatus({runId, onNavigate}: Props) {
       clearTimer();
       currentAbort?.abort();
     };
-  }, [authStatus, requestHeaders, runId]);
+  }, [authStatus, guestSyncMode, requestHeaders, runId]);
 
   const settingsHref = run?.month ? `/settings?month=${encodeURIComponent(run.month)}` : "/settings";
   const terminal = run ? isTerminalJobState(run.jobState) : false;

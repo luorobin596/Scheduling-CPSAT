@@ -146,6 +146,12 @@ class SecurityAndObservabilityMiddleware:
     def __init__(self, app: ASGIApp, *, config: AppConfig) -> None:
         self.app = app
         self.config = config
+        self.csp = MAIN_SITE_CSP
+        if config.turnstile_site_key:
+            self.csp = MAIN_SITE_CSP.replace(
+                "script-src 'self';",
+                "script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com;",
+            )
 
     def _is_origin_allowed(self, scope: Scope, headers: Headers) -> bool:
         sec_fetch_site = headers.get("sec-fetch-site")
@@ -219,7 +225,7 @@ class SecurityAndObservabilityMiddleware:
                 resp_headers.setdefault("X-Frame-Options", "DENY")
                 resp_headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
                 resp_headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-                resp_headers.setdefault("Content-Security-Policy", MAIN_SITE_CSP)
+                resp_headers.setdefault("Content-Security-Policy", self.csp)
                 if is_https:
                     resp_headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
                 if path.startswith("/assets/") and status_code == 200:
@@ -237,7 +243,7 @@ class SecurityAndObservabilityMiddleware:
                 resp_headers.setdefault("X-Frame-Options", "DENY")
                 resp_headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
                 resp_headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-                resp_headers.setdefault("Content-Security-Policy", MAIN_SITE_CSP)
+                resp_headers.setdefault("Content-Security-Policy", self.csp)
                 if is_https:
                     resp_headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
             await send(message)

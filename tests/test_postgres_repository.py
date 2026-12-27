@@ -51,7 +51,7 @@ def _reset_pg_tables(url: str) -> None:
     with psycopg.connect(url, autocommit=True, **kwargs) as conn:
         conn.execute(
             """DROP TABLE IF EXISTS
-                deliveries, reports, run_results, runs,
+                daily_usage_counters, solver_dispatch_state, deliveries, reports, run_results, runs,
                 monthly_leaves, clinic_settings,
                 configuration_heads, configuration_versions,
                 staff_registry, idempotency_requests,

@@ -41,6 +41,7 @@ from .contracts import (
 )
 from .domain import FinalSnapshot, NormalSnapshot
 from .policy import POLICY_VERSION, effective_policy
+from .quotas import QuotaMixin
 from .rest import MonthInput
 from .snapshots import (
     SnapshotValidationError,
@@ -193,8 +194,10 @@ def _discover_pg_migrations(migrations_dir: Path = PG_MIGRATIONS_DIR) -> list[tu
     return found
 
 
-class PostgresRepository:
+class PostgresRepository(QuotaMixin):
     """Managed PostgreSQL repository implementing the full scheduling & auth storage contract."""
+
+    postgres = True
 
     def __init__(
         self,
@@ -620,6 +623,7 @@ class PostgresRepository:
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
         max_queued: int | None = None,
+        quota_config=None,
         replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         confirmed_sorted = validate_run_creation_args(
@@ -736,6 +740,7 @@ class PostgresRepository:
             input_hash = digest(input_snapshot)
             progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
             run_id = str(uuid4())
+            self._check_quota(conn, scope, quota_config)
 
             try:
                 with conn.transaction():
@@ -835,6 +840,7 @@ class PostgresRepository:
         accept_missing_requests: bool = False,
         confirmed_missing_staff_ids: Sequence[str | UUID] = (),
         max_queued: int | None = None,
+        quota_config=None,
         replay_tracker: list[bool] | None = None,
     ) -> dict[str, Any]:
         confirmed_sorted = validate_run_creation_args(
@@ -934,6 +940,7 @@ class PostgresRepository:
             input_hash = digest(input_snapshot)
             progress = {"phase": "QUEUED", "provenPrefix": 0, "stopReason": None}
             run_id = str(uuid4())
+            self._check_quota(conn, scope, quota_config)
 
             try:
                 with conn.transaction():
@@ -1411,10 +1418,18 @@ class PostgresRepository:
 
         return self._run_write(_op)
 
-    def claim_next_queued_run(self) -> tuple[str, dict[str, Any]] | None:
+    def claim_next_queued_run(self, *, concurrency=None, consume_dispatch=False) -> tuple[str, dict[str, Any]] | None:
         now = datetime.now(UTC)
 
         def _op(conn: psycopg.Connection[dict[str, Any]]) -> tuple[str, dict[str, Any]] | None:
+            if concurrency is not None:
+                self._lock_dispatch(conn)
+                if consume_dispatch:
+                    conn.execute("""UPDATE solver_dispatch_state SET inflight_dispatches=inflight_dispatches-1
+                        WHERE inflight_dispatches>0""")
+                active = conn.execute("SELECT COUNT(*) AS n FROM runs WHERE job_state='RUNNING'").fetchone()
+                if active["n"] >= concurrency:
+                    return None
             candidate = conn.execute(
                 """SELECT workspace_id, id, progress_json
                 FROM runs

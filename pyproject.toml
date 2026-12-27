@@ -7,6 +7,7 @@ name = "clinic-scheduling"
 version = "0.1.0"
 requires-python = ">=3.12.14,<3.13"
 dependencies = [
+    "httpx==0.28.1",
     "fastapi==0.163.2",
     "pydantic==2.14.3",
     "ortools==9.15.6755",

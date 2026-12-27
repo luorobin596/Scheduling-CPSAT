@@ -18,7 +18,7 @@ from .reporting import (
     build_report_data,
     render_report_html,
 )
-from .repository import Conflict, NotFound, Repository
+from .storage_common import Conflict, NotFound
 
 logger = logging.getLogger(__name__)
 
