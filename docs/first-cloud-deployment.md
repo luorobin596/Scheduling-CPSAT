@@ -7,7 +7,7 @@
 | [1](#step1) | 設定帳務、通知和停機方法 | 綁付款方式，確認試用及升級條件 |
 | [2](#step2) | 建立 Neon 資料庫 | 資料庫用量、儲存、跨區流量 |
 | [3](#step3) | 用 Cloud Shell 發布私有測試站 | 映像儲存、秘密版本、運算及日誌 |
-| [4](#step4) | 網域、Cloudflare DNS、HTTPS | 網域年費、負載平衡器、IP、流量及選用的防護服務 |
+| [4](#step4) | 網域、Cloudflare DNS、HTTPS | 網域年費、Worker 方案、流量及選用的防護服務 |
 | [5](#step5) | 用 Google 登入 | 留意 OAuth 審核需求 |
 | [6](#step6) | 驗證訪客、限流、開放測試 | 網站流量、Cloudflare 方案 |
 | [7](#step7) | 每天備份到 R2，試著還原一次 | 排程、備份運算、R2 容量與操作 |
@@ -26,9 +26,9 @@ Google 帳號管理 GCP 專案。GitHub 保存程式，Artifact Registry 保存�
 ### 先收藏這一段，異常時從這裡開始
 
 - **只暫停訪客**。在 Cloud Run → Services → clinic-api → Edit & deploy new revision → Variables & Secrets，把 `GUEST_SCHEDULING_ENABLED` 改為 `0`，發布後確認訪客排班收到 503。登入排班仍可用。
-- **暫停所有外部請求**。若已做第 4 階段，先在 Cloudflare 對排班主機暫時 Block。到 Cloud Run → clinic-api → Security，要求驗證，並在 Permissions 移除 `allUsers` 的 Cloud Run Invoker。用無痕視窗確認首頁及 API 已無法匿名存取。不要只把最小實例設為零。
+- **暫停所有外部請求**。在 Cloudflare 對排班主機暫時 Block。到 Cloud Run → clinic-api → Permissions 撤銷 clinic-edge 的 Cloud Run Invoker，維持 IAM 驗證。用無痕視窗確認正式入口及 run.app 均無法匿名取得班表。恢復時重做第 4.4 節最後的 Invoker 授權，確認防護再解除 Block。
 - **停止持續運算**。Cloud Run → Jobs → clinic-solver → Executions，取消仍在跑的執行。必要時先撤銷下方 Web 和 Solver 對該 Job 的 Invoker，防止續派。Cloud Scheduler 可暫停排程，注意這會停止新備份。記下原權限與時間，恢復時先還原權限再檢查排隊工作。
-- **不再練習**。先確認備份可還原。從帳單 → 報表依服務檢查，尤其是負載平衡器、保留 IP、映像和秘密。若是完全獨立且無需保留的練習專案，可到 IAM 與管理 → 管理資源 → 選取該專案 → 關閉，核對 ID 才確認。這會影響整個專案。Neon、R2、網域續約要分別處理。停用網站後仍可能收到先前用量的帳單。
+- **不再練習**。先確認備份可還原。從帳單 → 報表依服務檢查，尤其是映像和秘密，並停用 Worker 與其網域。若是完全獨立且無需保留的練習專案，可到 IAM 與管理 → 管理資源 → 選取該專案 → 關閉，核對 ID 才確認。這會影響整個專案。Neon、R2、網域續約要分別處理。停用網站後仍可能收到先前用量的帳單。
 
 ### 開啟 Cloud Shell
 
@@ -198,62 +198,101 @@ gcloud run services proxy clinic-api --region "$REGION" --port 8080
 <a id="step4"></a>
 ## 4　自己的網域與 HTTPS
 
-**費用決策點**　此處為台灣區選用 Google 全球外部應用程式負載平衡器，讓網站可綁定網域並限制直接連入 Cloud Run。即使網站沒人用，轉送規則等資源仍可能收費。以每小時 0.025 美元作算例，30 天約 18 美元，已超過第 1 階段的 10 美元示例。這是試算，請按[實際報價](https://cloud.google.com/vpc/network-pricing#lb)重算，另計流量、網域、Cloud Armor 等。**不能接受就停留在第 3 階段**，不要先建立轉送規則。不要直接將一般 CNAME 指到 run.app，這樣無法完成自訂主機名稱與憑證設定。
+本階段使用 Cloudflare Workers，無須額外購買 Google 負載平衡器。先讀第 4.2 節的限制再購買網域。
 
 ### 4.1 網域與 DNS
 
 1. 在 [Cloudflare](https://dash.cloudflare.com/) 建立帳號、啟用雙重驗證。沒有網域時到 Domain Registration → Register Domains 查詢並比較首年、續約及稅費，確認後購買。若已有網域，點 Add a domain 輸入根網域。使用其他註冊商時，先備份並核對原網站、MX、TXT 等紀錄，再依精靈處理 DNSSEC 和更換名稱伺服器，避免中斷信箱。
 2. 等狀態 Active。以下以 `schedule.你的網域` 為主機名稱，更新第 1 階段 HOST，只填主機名，不加 https 或斜線。避免使用已營運的主機名。先確認 `echo "$PROJECT $REGION $HOST"`。
-3. 回到 Cloud Shell。以下名稱固定供一個新專案使用。先建立 DNS 授權，讓 Google 能透過 DNS 續發憑證。
+
+### 4.2 費用及適用條件
+
+本路線是 **瀏覽器 → Cloudflare Worker → 需要 Google IAM 驗證的 clinic-api**。只有網站入口用 Worker，求解與備份沿用 Cloud Run。無須建立 Google 負載平衡器、保留 IP、Cloud Armor 或 Google 網域對應。網域續約、Google 運算與流量、Neon、R2 仍各自計費。若先前已建立其他入口，改用 Worker 不會自動停止其費用。
+
+| 要核對的項目 | 怎麼判斷 |
+|---|---|
+| [Workers Free 限制](https://developers.cloudflare.com/workers/platform/limits/) | 帳號合計每日 100,000 個 Worker 請求，台北時間 08:00 重置。每次 10 ms CPU。超額可能回 1027，CPU 超時可能回 1102。 |
+| 實際用量 | 首頁、JS、CSS、登入、每次進度輪詢都算。每 5 分鐘單一地點探測一次即每日 288 次。假如每日 500 次造訪，每次 20 個請求，另有 100 筆各輪詢 75 次，加上單點探測共 17,788 次。這是例子，未計其他網站、機器人及重試。 |
+| 同步求解 | 等待 fetch 不計入 CPU，HTTP 觸發的 Worker 在用戶保持連線時沒有固定的整體執行時長上限。訪客求解預算 45 秒、Web 等待訪客服務及訪客容器請求上限各 75 秒、Web 容器請求上限 95 秒。冷啟動、其他代理逾時、網路中斷仍可能造成失敗。Worker 不解析報告、不自動重送 POST。 |
+| [方案價格](https://developers.cloudflare.com/workers/platform/pricing/) | 若你的帳戶支援以下功能且在 Free 額度內，可省下額外入口月費。Workers Paid 最低每月 USD 5，另有超額費。Cloudflare 網域方案與 Workers 計費分開，升級前先看自己的訂閱。 |
+
+**先判斷能否使用。** 本指南採用 Cloudflare [聯邦憑證綁定（Beta）](https://developers.cloudflare.com/workers/configuration/federated-credentials/google-cloud/#call-a-private-cloud-run-service)。Google 只信任指定的已部署 Worker，Cloudflare 代為附加短效身分權杖，無須下載服務帳號私鑰。先在測試專案驗證帳戶支援、費用及穩定性。若帳戶不支援、組織禁止外部身分、或正式服務不能使用 Beta，停留在第 3 階段。請勿為排錯而授予 allUsers、關閉 IAM 或直接將 CNAME 指向 run.app。
+
+### 4.3 建立一個暫不對外服務的 Worker
+
+1. 到 Cloudflare 帳戶首頁複製 32 字元的 Account ID，注意不要複製 Zone ID。My Profile → API Tokens → Create Token，使用 Edit Cloudflare Workers 範本，範圍限本帳號和指定網域，確認有 Workers Scripts 編輯、Workers Routes 編輯與 Zone 讀取權限。設短期限。這是部署者的令牌，不能寫入 Worker 程式或設定。只讓信任的人有發布權限，發布者可以變更代理行為。
+2. 回 Cloud Shell，重開時先執行第 1 階段的變數區，確認 HOST 是自己的完整主機名稱。以下在專案以外操作，需有 Node.js 22 或 24。每次重新開啟終端需重新設定下列變數。不要刪除後重建同名 Worker，Google 信任的是首次發布時的 ID。
 
 ```bash
-gcloud services enable compute.googleapis.com certificatemanager.googleapis.com
-gcloud certificate-manager dns-authorizations create clinic-auth --domain="$HOST"
-gcloud certificate-manager dns-authorizations describe clinic-auth --format='yaml(dnsResourceRecord)'
-```
-
-到 Cloudflare → 該網域 → DNS → Records → Add record。選 CNAME，Name 和 Target 分別貼上輸出的 name 和 data，**DNS only 灰雲**。儲存後核對完整名稱，避免根網域重複。日後續期也要保留這筆紀錄。
-
-```bash
-gcloud certificate-manager certificates create clinic-cert --domains="$HOST" --dns-authorizations=clinic-auth
-gcloud certificate-manager maps create clinic-map
-gcloud certificate-manager maps entries create clinic-host --map=clinic-map --hostname="$HOST" --certificates=clinic-cert
-gcloud certificate-manager certificates describe clinic-cert --format='value(managed.state)'
-```
-
-等狀態 ACTIVE 再繼續。若長時間停在 PROVISIONING，核對授權記錄是否灰雲、CAA 限制與 DNS 傳播狀態。
-
-### 4.2 將 HTTPS 導到網站
-
-以下第一次建立時依序執行。NEG 代表後端目的地，這裡只連 Web。最後一行建立付費轉送規則。
-
-```bash
-gcloud compute network-endpoint-groups create clinic-neg --region="$REGION" \
-  --network-endpoint-type=serverless --cloud-run-service=clinic-api
-gcloud compute backend-services create clinic-backend --global --load-balancing-scheme=EXTERNAL_MANAGED --protocol=HTTP
-gcloud compute backend-services add-backend clinic-backend --global \
-  --network-endpoint-group=clinic-neg --network-endpoint-group-region="$REGION"
-gcloud compute url-maps create clinic-map --default-service=clinic-backend
-gcloud compute target-https-proxies create clinic-https --url-map=clinic-map \
-  --certificate-map="projects/$PROJECT/locations/global/certificateMaps/clinic-map"
-gcloud compute addresses create clinic-ip --global --ip-version=IPV4
-gcloud compute addresses describe clinic-ip --global --format='value(address)'
-gcloud compute forwarding-rules create clinic-443 --global --load-balancing-scheme=EXTERNAL_MANAGED \
-  --address=clinic-ip --target-https-proxy=clinic-https --ports=443
-```
-
-- Cloudflare → DNS，新增 A，Name 填 `schedule`，IPv4 填上面印出的 IP，選 **Proxied 橘雲**。SSL/TLS → Overview 選 Full (strict)，Edge Certificates 確認憑證啟用。為此主機設定 HTTP 跳轉 HTTPS。若同一網域還有其他網站，先確認全域 SSL 設定不會影響它們。
-- 建立 Cache Rule，條件為 Hostname 等於 HOST 且 URI Path 開頭為 `/api/`，動作 Bypass cache。不要對全站設 Cache Everything。
-- 下方更新限制 run.app 直連。此時 Cloud Run 仍需驗證身分，無痕瀏覽器可能得到 403。**這項限制無法阻止繞過 Cloudflare 直接打負載平衡器 IP**。第 6 階段開放前要處理。
-
-```bash
+export CLOUDFLARE_ACCOUNT_ID='換成你的帳戶ID'
+export EDGE="clinic-edge@$PROJECT.iam.gserviceaccount.com"
+export NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
+export API_URL=$(gcloud run services describe clinic-api --region "$REGION" --format='value(status.url)')
 export ORIGIN="https://$HOST"
-gcloud run services update clinic-api --region "$REGION" --ingress internal-and-cloud-load-balancing \
-  --update-env-vars "SCHEDULING_PUBLIC_ORIGIN=$ORIGIN,SCHEDULING_COOKIE_SECURE=1"
-curl -sS -o /dev/null -w '%{http_code}\n' "$ORIGIN/healthz"
+mkdir -p "$HOME/clinic-edge"
+cd "$HOME/clinic-edge"
+node --version
+printf '%s\n' "$NUMBER" "$API_URL" "$ORIGIN"
 ```
 
-**過關**　網址可建立 HTTPS 連線、沒有憑證警告。若是 525/526，檢查 Google 憑證是否 ACTIVE、HOST 是否相符及 443 規則。不要關閉憑證驗證。需要撤掉入口時，在 Google 控制台 → Network services → Load balancing 刪除本次建立的測試負載平衡器與不用的轉送規則，並到 IP addresses 釋放不再使用的 clinic-ip，移除相應 A 記錄。先核對沒有其他服務共用。
+應看見數字專案編號、clinic-api 的 HTTPS run.app 網址（結尾沒有斜線）與自己的 HTTPS 網址。單獨貼下一行，按提示輸入 Cloudflare 部署令牌。
+
+```bash
+read -rsp 'Cloudflare API token ' CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+```
+
+以下只在**第一次**建立。此步驟關閉 workers.dev 和預覽網址，不綁定自訂網域，預設回 503。
+
+```bash
+npm install --save-dev --save-exact wrangler@4.177.0
+cat > wrangler.toml <<'TOML'
+name = "clinic-edge"
+main = "index.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = false
+preview_urls = false
+TOML
+echo 'export default { fetch() { return new Response("Not ready", {status: 503}) } }' > index.mjs
+npx wrangler deploy
+```
+
+依[官方 ID 查詢方式](https://developers.cloudflare.com/workers/configuration/federated-credentials/oidc-identity/#find-your-account-id-and-worker-id)取得 Worker ID。若顯示空白或 null，檢查是否成功部署、名稱及令牌權限，不要繼續。
+
+```bash
+export WORKER_ID=$(curl -fsS "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/workers/clinic-edge" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" | jq -er '.result.id')
+echo "$WORKER_ID"
+```
+
+### 4.4 只授權這一個 Worker 呼叫網站
+
+Google 的 Workload Identity Pool 負責識別外部身分。使用新的專用集區，避免加入其他提供者。下列指令只做一次，逐段確認成功。帳號 clinic-edge 只需要對 clinic-api 的 Invoker，不給資料庫、秘密或求解 Job 權限。
+
+```bash
+gcloud services enable iam.googleapis.com sts.googleapis.com iamcredentials.googleapis.com
+gcloud iam service-accounts create clinic-edge --display-name="Clinic website proxy"
+gcloud iam workload-identity-pools create clinic-workers --location=global --display-name="Clinic Worker"
+gcloud iam workload-identity-pools providers create-oidc cloudflare \
+  --location=global --workload-identity-pool=clinic-workers \
+  --issuer-uri="https://oidc.cloudflare.com/accounts/$CLOUDFLARE_ACCOUNT_ID/federated" \
+  --attribute-mapping="google.subject=assertion.sub" \
+  --attribute-condition="assertion.sub == 'worker:$WORKER_ID' && assertion.execution == 'deployed'"
+gcloud iam service-accounts add-iam-policy-binding "$EDGE" \
+  --member="principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/clinic-workers/subject/worker:$WORKER_ID" \
+  --role=roles/iam.workloadIdentityUser
+gcloud run services add-iam-policy-binding clinic-api --region "$REGION" \
+  --member="serviceAccount:$EDGE" --role=roles/run.invoker
+```
+
+在 Cloud Run → clinic-api → Security 確認要求 IAM 驗證，Permissions 沒有 allUsers 或 allAuthenticatedUsers 可呼叫。第 3 階段的新服務預設允許網路抵達，此處保留 IAM 驗證。若從舊版指南移轉，先移除匿名權限、恢復 Invoker IAM 檢查，驗證未授權請求被拒絕，再改入口。網路層允許外部連入是為了讓 Cloudflare 能抵達服務。
+
+```bash
+gcloud run services update clinic-api --region "$REGION" --ingress all \
+  --update-env-vars "SCHEDULING_PUBLIC_ORIGIN=$ORIGIN,SCHEDULING_COOKIE_SECURE=1"
+curl -s -o /dev/null -w '%{http_code}\n' "$API_URL/healthz"
+```
+
+**過關**　未附身分時應為 403。如回 200，先修正權限。若 404，確認服務網址、預設網址及 ingress。繼續第 5 階段設定登入，先不要公開。部署令牌用完可用 `unset CLOUDFLARE_API_TOKEN` 從終端移除，第 6 階段再讀入。
 
 <a id="step5"></a>
 ## 5　建立 Google 登入
@@ -289,7 +328,7 @@ gcloud run services update clinic-api --region "$REGION" --update-secrets GOOGLE
 
 1. Cloudflare 控制台 → Turnstile → Add widget，模式選 Managed，Hostname 填 HOST。Site key 可出現在網頁，Secret key 只交給 Web。兩者要同時設定，只填一把會啟動失敗。兩把都不填會停用驗證。
 2. Security → WAF 或 Security rules → Rate limiting rules。依[四層成本控制](cloud-run-deployment.md)用一條規則涵蓋排班 POST 與 Google 登入路徑，起始值每 IP 每 10 秒 5 次，先用測試帳號驗證不會誤擋 OAuth。搭配地區 Challenge 時考慮海外使用者。規則名稱和可用條件依方案調整。
-3. 到 Google Cloud → Network Security → Cloud Armor。先查[費用](https://cloud.google.com/armor/pricing)，建立後端安全政策，新增來源 IP 允許規則，依 [Cloudflare 官方 IP 清單](https://www.cloudflare.com/ips/) 分批加入所有 IPv4 及 IPv6 範圍，優先序小於預設規則，將預設動作改為 deny 403，將政策套用到 clinic-backend。維護清單更新。此舉只限制來源網路，仍須保留登入驗證及應用配額。未完成前保留私有狀態。
+3. 確認端點只對指定主機服務，停用 workers.dev 和預覽網址，避免繞過主機規則。
 4. 單獨執行，貼上 Turnstile Secret key。
 
 ```bash
@@ -306,17 +345,86 @@ gcloud run services update clinic-api --region "$REGION" \
   --update-env-vars "CLOUDFLARE_TURNSTILE_SITE_KEY=$SITE_KEY"
 ```
 
-**公開操作**　確認網站只含測試資料。以下讓所有人能從入口看到網站，OAuth 測試名單只管登入。若組織禁止 allUsers，請管理員審核，不要停用組織政策。只公開 clinic-api。
+### 6.1 準備代理程式
+
+回到 Cloud Shell 的 `$HOME/clinic-edge`，確認第 4.3 階段的變數與部署令牌仍在。以下覆寫的是剛才的 503 範例。Worker 只向固定網站轉發，保留 Cookie、Origin、回呼參數與 Idempotency-Key，讓瀏覽器自行處理 Google 登入跳轉。不要啟用記錄完整請求內容的日誌。
 
 ```bash
-gcloud run services add-iam-policy-binding clinic-api --region "$REGION" \
-  --member=allUsers --role=roles/run.invoker
+cd "$HOME/clinic-edge"
+cat > index.mjs <<'JS'
+export default {
+  async fetch(request, env) {
+    const incoming = new URL(request.url);
+    if (incoming.protocol !== "https:" || incoming.host !== env.PUBLIC_HOST) {
+      return new Response("Invalid origin", {status: 403});
+    }
+    const upstream = new URL(env.API_URL);
+    upstream.pathname = incoming.pathname;
+    upstream.search = incoming.search;
+    const headers = new Headers(request.headers);
+    for (const name of ["host", "forwarded", "x-forwarded-host", "x-forwarded-for",
+                        "x-forwarded-proto", "x-serverless-authorization"]) {
+      headers.delete(name);
+    }
+    try {
+      return await env.CLINIC.fetch(upstream.href, {
+        method: request.method, headers, body: request.body, redirect: "manual"
+      });
+    } catch {
+      return new Response("Upstream unavailable", {
+        status: 502, headers: {"Cache-Control": "no-store"}
+      });
+    }
+  }
+};
+JS
+cat > wrangler.toml <<TOML
+name = "clinic-edge"
+main = "index.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = false
+preview_urls = false
+account_id = "$CLOUDFLARE_ACCOUNT_ID"
+routes = [{ pattern = "$HOST", custom_domain = true }]
+
+[vars]
+PUBLIC_HOST = "$HOST"
+API_URL = "$API_URL"
+
+[[federated_credentials]]
+binding = "CLINIC"
+provider = "gcp"
+workload_identity_provider = "projects/$NUMBER/locations/global/workloadIdentityPools/clinic-workers/providers/cloudflare"
+service_account = "$EDGE"
+target_url = "$API_URL"
+TOML
+npx wrangler deploy --dry-run
+```
+
+核對輸出有 CLINIC 和正確的 run.app 來源。若 CLI 不認得 federated_credentials 或 target_url，先核對版本及官方 Beta 文件。試打包只檢查設定和程式，無法證明 Google 授權成功。
+
+### 6.2 公開測試網域
+
+**執行下一段就會公開網站入口。** 確認只含假資料、訪客仍停用、Worker 名稱正確、HOST 沒有現用的 DNS 記錄。若提示覆蓋既有服務，取消並換新主機名稱。[Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) 會自動建立 DNS 記錄和憑證，不需自行建立 A 或 CNAME。Cloud Run 仍要求身分驗證。
+
+```bash
+npx wrangler deploy
+unset CLOUDFLARE_API_TOKEN
+```
+
+到 Workers & Pages → clinic-edge → Settings → Domains & Routes 確認只有正式自訂網域啟用，等憑證生效。只針對此主機設定 HTTPS 重新導向，對 `/api/*` 設 Cache Rule → Bypass cache。不要使用全站 Cache Everything。回到專案目錄，再測一次內外入口。
+
+```bash
+cd "$HOME/Scheduling-CPSAT"
 curl -fsS "$ORIGIN/healthz"
 curl -fsS "$ORIGIN/readyz"
 curl -s -o /dev/null -w '%{http_code}\n' "$API_URL/healthz"
+curl -s -o /dev/null -w '%{http_code}\n' "$GUEST_URL/healthz"
 ```
 
-正式主機應回 200，原始 run.app 網址從外部不可回 200。直接從外部以負載平衡器 IP 存取也應被 Cloud Armor 擋下。在瀏覽器以測試帳號登入、儲存假名單、登出再登入，確認設定仍在。若網站全被擋，查 Cloudflare 橘雲、Cloud Armor 來源清單和 IAM。成功後才開訪客。
+**過關**　自訂網域兩個探針皆為 200，直接呼叫兩個 run.app 網址都應為 403。若自訂網域回 403，查 Worker 網域、Cloudflare 防護事件、clinic-edge 的 Invoker 和 IAM 生效時間。502 先核對 OIDC issuer、數字專案編號、Worker ID、服務帳號與 target_url。不要把整個請求或權杖貼到日誌。
+
+用測試帳號完成 Google 登入、儲存假名單、登出再登入。檢查回呼沒有跳回 run.app。OAuth 測試名單只管登入。成功後才開訪客。
 
 ```bash
 gcloud run services update clinic-api --region "$REGION" --update-env-vars GUEST_SCHEDULING_ENABLED=1
@@ -433,13 +541,15 @@ gcloud scheduler jobs create http clinic-nightly --location "$REGION" \
 
 | 操作 | 過關條件 | 失敗先看哪裡 |
 |---|---|---|
-| 開首頁、隱私政策、服務條款 | 正確網域、無憑證錯誤、聯絡信箱有效 | DNS、Google 憑證、Cloudflare SSL |
+| 開首頁、隱私政策、服務條款 | 正確網域、無憑證錯誤、聯絡信箱有效 | Worker 自訂網域、Cloudflare SSL |
 | 測試登入、重新整理、登出 | 同帳號能讀回自己的設定，登出後不可見 | OAuth callback、Secret Manager 版本 |
 | 用假名單排班、關閉網頁再登入 | 可找到結果及相同版本的 HTML 報告 | clinic-solver 的 Executions、Invoker 權限 |
 | 多個測試帳號同時送出 | 同時求解最多兩筆，剩餘工作能接續 | 專案 ID、區域、Job 續派授權 |
 | 無痕訪客驗證、列印、關閉分頁 | 班表可列印，新分頁不再顯示原班表 | Turnstile、瀏覽器儲存與彈窗權限 |
 | 驗證備份與還原 | 每日兩個新檔、完整性驗證和隔離還原成功 | Scheduler、備份 Job、R2 |
 | 測試停機、回滾與告警 | 能中止訪客送單、回到已知版本、收到告警 | 下面的復原步驟與第 1 階段 |
+
+**測試 Worker**　用兩個不同網路測試正常登入及訪客限流，確認用戶不會共用同一個代理 IP 的限額。不可把所有 IP 設為可信任代理。用假資料測試接近 45 秒的同步求解，確認回應含 no-store、能顯示和列印，並測試斷線重送。到 Workers & Pages → clinic-edge → Metrics 查看請求數、CPU 時間和錯誤。若超限或誤擋，先關訪客再查原因。Worker 改版前記錄版本，出錯時在 Deployments 選相容版本回滾。
 
 **建立監控**　Google Cloud → Monitoring → Uptime checks → Create，選 HTTPS、HOST、路徑 `/healthz`、每 5 分鐘、預期 200。加上已驗證的 Email 通道並測試。對 Cloud Run Job 失敗建立告警，另設每日備份到達檢查。健康探針成功無法證明資料庫或備份正常。確認監控請求不會被 Challenge，定期檢查喚醒實例的成本。第一週每天查 GCP 帳單、Neon Usage、Cloudflare Analytics 和 R2 容量。
 
