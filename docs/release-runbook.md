@@ -1,5 +1,7 @@
 # 診所排班系統發布、備份與回滾手冊（Release Runbook）
 
+Cloud Run 初次部署請從[零基礎上線指南](first-cloud-deployment.md)開始。下方 VPS 步驟僅供採用該架構的環境使用。
+
 本手冊涵蓋 5～20 間診所初期對外上線（可無痛延伸至 100 間）之單一同源雲端部署拓樸、憑證隔離、防火牆與 Cloudflare `Full (Strict)`、不可變映像發布、Expand/Contract 資料庫遷移、每日加密異地備份與 `pg_restore` 必測演練、外部告警設定、三段式回滾劇本與 `FUT-005` HTTPS 上線驗收檢查表。
 
 ---
@@ -122,13 +124,13 @@ docker compose --env-file .env.app up -d --no-deps app
 3. 從 R2 下載最新一份加密備份與 `.sha256` 檔並驗證雜湊：
    ```bash
    set -a && source /opt/clinic-scheduling/.env.backup && set +a
-   aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://${R2_BUCKET}/${R2_PREFIX}/<file>.dump.age" ./restore.dump.age
-   aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://${R2_BUCKET}/${R2_PREFIX}/<file>.dump.age.sha256" ./restore.sha256
-   sha256sum -c ./restore.sha256
+   aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://${R2_BUCKET}/${R2_PREFIX}/<file>.dump.age" ./
+   aws s3 cp --endpoint-url "$R2_ENDPOINT_URL" "s3://${R2_BUCKET}/${R2_PREFIX}/<file>.dump.age.sha256" ./
+   sha256sum -c "<file>.dump.age.sha256"
    ```
 4. 本地解密（私鑰取自離線密碼管理器，用完立即刪除）：
    ```bash
-   age -d -i /path/to/offline-backup-key.txt -o ./restore.dump ./restore.dump.age
+   age -d -i /path/to/offline-backup-key.txt -o ./restore.dump "<file>.dump.age"
    ```
 5. 以原子交易模式執行 `pg_restore`（**對全新空 DB 還原，勿帶 `--clean` 覆蓋活庫**）：
    ```bash

@@ -1,5 +1,7 @@
 # Cloud Run 上線與成本控制
 
+第一次使用 GCP、Neon 和 Cloudflare，請先讀[零基礎上線指南](first-cloud-deployment.md)。以下指令會公開 Web 服務，請先確認預算與入口防護。
+
 區域採 `asia-east1`。同一映像由 Web、私有訪客服務與求解 Job 共用。先在測試專案執行，完成下方 FUT-005 檢查才切換正式流量。備份使用獨立工具映像。
 
 ## 部署前
