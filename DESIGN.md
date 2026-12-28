@@ -10,7 +10,7 @@
 | 應用與契約 | Python、FastAPI、Pydantic。集中環境設定（`config.py`），驗證分離診所設定、當月排休、規模上限（30 人／10 職／8 班／100 固定班）與完整合成契約，依 Session Cookie 或訪客暫存識別分流。 | 已接通 `/healthz`、`/readyz`、`/api/auth/*`（含 `DELETE /account`、`features.guestSchedulingEnabled`）、`/api/clinic-settings`、`/api/monthly-leaves`、`/api/guest/*`、`/api/runs`（0-indexed `queueAhead`、`queueTier`、`effectiveBudgetMs`）、`/api/reports`、`/api/deliveries`（預設關閉回 `403 FEATURE_DISABLED`）。[HTTP 入口](src/scheduling/api.py) · [環境設定](src/scheduling/config.py) · [認證](src/scheduling/auth.py) |
 | 安全與維運 | 純 ASGI `TrustedProxyMiddleware`（禁 `*` CIDR、XFF 右向左剝除、不讀動態 `X-Forwarded-Host`）、`SecurityAndObservabilityMiddleware`（512 KB 純 ASGI 請求體上限含 chunked、安全標頭、主站 CSP、`/assets/*` 長快取、Fail-Closed 同源防護、`X-Request-Id`、route template 去識別 JSON 日誌、可選脫敏 Sentry）與可抽換滑動視窗 `RateLimiter`。 | 已落地並納入 CI 漏洞掃描（`ci.yml`、`security-weekly.yml`、`dependabot.yml`）與 `uvicorn==0.54.0` 釘版。[安全與觀測中介層](src/scheduling/ops.py) · [速率限制](src/scheduling/rate_limit.py) · [報告 CSP](src/scheduling/reporting.py) |
 | 運算與驗證 | OR-Tools CP-SAT（規格不變量 `num_search_workers = 1`）表達硬條件與十九順位嚴格最佳化；獨立驗證器依來源資料檢核正常與回補結果。 | 已完整落地並納入多規模人力認證與隨機休假 Fuzz 驗證。[舒適公平型規格](openspec/specs/comfort-scheduling/spec.md) |
-| 持久化與訪客暫存 | 雙後端持久化（正式環境 `psycopg[binary,pool]` 託管 PostgreSQL `PostgresRepository`；本機開發與快速回歸沿用 SQLite v1–v6，含 `schema_v6.sql` `runs_one_active_per_workspace` 單工作空間活躍原子鎖，共用 `storage_shared.py`）與純記憶體 `EphemeralGuestStore`（心跳 30s／最大 300s 逾時清理、同 IP 活躍限制）。PostgreSQL 以 `TEXT` 存快照 JSON 保住 Canonical SHA-256 逐位元等價、`TIMESTAMPTZ` 轉 UTC ISO、`ConnectionPool(min_size=0, max_idle=180, timeout=5.0)` 休眠友善、統一鎖序（`workspaces → users → auth_sessions`）、SQLSTATE 白名單單層重試與 `DATABASE_URL_DIRECT` 交易級鎖遷移；未登入訪客零 DB 寫入。 | 已落地並通過 PostgreSQL 16 契約／SHA-256 逐位元等價、跨帳號隔離、真並發無死鎖、單工作空間活躍鎖、13 表硬刪與 `503 DATABASE_BUSY` 驗證。[PG 儲存](src/scheduling/pg_repository.py) · [PG 遷移](src/scheduling/pg_migrations/0001_initial_v4.sql) · [共用儲存邏輯](src/scheduling/storage_shared.py) · [訪客暫存](src/scheduling/ephemeral.py) · [目標資料契約](openspec/specs/schedule-data/spec.md) |
+| 持久化與訪客暫存 | 雙後端持久化（正式環境 `psycopg[binary,pool]` 託管 PostgreSQL `PostgresRepository`；本機開發與快速回歸沿用 SQLite v1–v7，含 `schema_v6.sql` `runs_one_active_per_workspace` 單工作空間活躍原子鎖，共用 `storage_shared.py`）與純記憶體 `EphemeralGuestStore`（心跳 30s／最大 300s 逾時清理、同 IP 活躍限制）。PostgreSQL 以 `TEXT` 存快照 JSON 保住 Canonical SHA-256 逐位元等價、`TIMESTAMPTZ` 轉 UTC ISO、`ConnectionPool(min_size=0, max_idle=180, timeout=5.0)` 休眠友善、統一鎖序（`workspaces → users → auth_sessions`）、SQLSTATE 白名單單層重試與 `DATABASE_URL_DIRECT` 交易級鎖遷移；未登入訪客零 DB 寫入。 | 已落地並通過 PostgreSQL 16 契約／SHA-256 逐位元等價、跨帳號隔離、真並發無死鎖、單工作空間活躍鎖、13 表硬刪與 `503 DATABASE_BUSY` 驗證。[PG 儲存](src/scheduling/pg_repository.py) · [PG 遷移](src/scheduling/pg_migrations/0001_initial_v4.sql) · [共用儲存邏輯](src/scheduling/storage_shared.py) · [訪客暫存](src/scheduling/ephemeral.py) · [目標資料契約](openspec/specs/schedule-data/spec.md) |
 | 背景工作、容器與交付 | 獨立 `spawn` 子行程求解、純事件驅動登入優先 `RunExecutor`（閒置零 DB 查詢、失敗退避、`budgetMs + 15s` 父行程硬超時看門狗、孤兒行程收尾、`stop(drain_timeout=60s)` 優雅排空）、輕量化 Multi-stage `Dockerfile`（`< 450 MB`、非 root、`root:root` 唯讀 `.venv`）、`docker-compose.yml`（`.env.app` 憑證隔離、`read_only`、`cap_drop ALL`、Caddy TLS、無公網埠暴露）與每日加密 R2 備份腳本。 | 已落地並納入 CI PostgreSQL 16 契約回歸與硬化 `docker-smoke`＋Trivy 映像掃描。[背景排程器](src/scheduling/runner.py) · [Dockerfile](Dockerfile) · [docker-compose.yml](docker-compose.yml) · [R2 備份腳本](scripts/backup_pg_to_r2.sh) · [發布手冊](docs/release-runbook.md) |
 
 ## 跨模組需求
@@ -34,3 +34,19 @@ pytest 驗證契約、保存交易與求解規則，Playwright 驗證管理者�
 | 驗證公平性、完整應用、PostgreSQL 或瀏覽器操作 | `uv run --locked pytest tests/test_scoring.py -q`、`TEST_DATABASE_URL=... uv run --locked pytest tests/test_postgres_repository.py -q`、`uv run --locked pytest -m "not staffing_certified and not staffing_fuzz" -q` |
 | 建置單一同源容器與本地啟動 | `docker build -t clinic-scheduling:local .`；本機開發：`npm --prefix web run build && uv run --locked uvicorn scheduling.api:create_app --factory --host 127.0.0.1 --reload` |
 | 啟動前端開發服務 | `npm --prefix web run dev` |
+
+## Change D 執行與配額
+
+預設 inline 保留背景 RunExecutor。cloud_run_job 模式在建單交易中先處理冪等回放、活躍鎖及輸入確認，再序列化配額檢查。SQLite 用 BEGIN IMMEDIATE，PostgreSQL 鎖定派發狀態單列。交易提交後才呼叫 Jobs API。待認領派發保留 30 秒，排隊與最近派發均超過 15 秒時由進度查詢補派。求解端認領時再檢查並行上限。
+
+Job 最多處理 10 筆，180 秒後停止認領。每 10 秒更新心跳，逾最後心跳（缺值則用開始或建立時間）加上求解預算與 60 秒寬限時回收，保留正常班檢查點。發布後同步建立報告。
+
+設定訪客服務 URL 後，主站先驗證資料與 Turnstile，按台北日預扣匿名額度，失敗退回原扣款日期。獨立服務僅在記憶體求解及驗證，最多 45 秒。瀏覽器以 sessionStorage 保留最近三筆，容量不足先淘汰舊版，再退回記憶體。詳見[部署與成本限制](docs/cloud-run-deployment.md)。
+
+### 同步訪客重送與 Job 續派
+
+Web 將訪客分頁 UUID 和 Idempotency-Key 合成匿名摘要，以同一交易取得 24 小時去重記錄並預扣額度。資料庫只存該摘要和到期時間，逾期記錄於後續預扣時清理。輸入內容、輸入指紋、權杖、班表和報告均不落盤。轉發失敗退額，保留去重記錄以防遠端仍在求解。
+
+原實例在記憶體暫存最多 128 筆成功回應，合計上限 16 MiB，五分鐘內相同輸入可重播，清除分頁工作階段時同步移除。相同 key 但不同輸入回 409。跨實例、求解中或已無暫存時，通過驗證及限流的重複請求回 409 GUEST_REQUEST_ALREADY_SUBMITTED。內外層回應均標示 no-store。
+
+Job 因達到軟時限或筆數上限結束時，透過與 Web 共用的派發交易檢查剩餘工作及可用名額。空佇列或已滿載時不續派。進度查詢仍保留補派機制。

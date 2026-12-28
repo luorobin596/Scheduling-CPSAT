@@ -16,12 +16,11 @@ import logging
 import multiprocessing
 import pickle
 from queue import Empty
-import sqlite3
 import threading
 from time import monotonic
 from typing import Any
 
-from .repository import Conflict, NotFound, Repository
+from .storage_common import Conflict, NotFound
 from .snapshots import (
     SnapshotValidationError,
     deserialize_final_snapshot,
@@ -39,8 +38,12 @@ _PUBLISH_TRANSIENT_BACKOFFS = (0.5, 1.5)
 
 def _is_transient_db_error(exc: BaseException) -> bool:
     """Return True for transient SQLite busy/locked or PostgreSQL transient/pool errors."""
-    if isinstance(exc, sqlite3.OperationalError):
+    # Only load a driver if the corresponding backend actually raised an error.
+    if type(exc).__module__ == "sqlite3":
+        import sqlite3
         return (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    if not type(exc).__module__.startswith("psycopg"):
+        return False
     try:
         from .pg_repository import is_transient_pg_api_error
     except ImportError:  # pragma: no cover - psycopg is installed in standard environments
@@ -74,8 +77,9 @@ class RunExecutor:
 
     def __init__(
         self,
-        repository: Repository,
+        repository: Any,
         *,
+        heartbeat: bool = False,
         ephemeral_store: Any = None,
         worker_target: Callable[[Mapping[str, Any], Any], None] | None = None,
         poll_interval: float = 0.05,
@@ -84,6 +88,7 @@ class RunExecutor:
         on_run_published: Callable[[str, str], None] | None = None,
         on_ephemeral_run_published: Callable[[str, str], None] | None = None,
     ) -> None:
+        self.heartbeat = heartbeat
         self.repository = repository
         self.ephemeral_store = ephemeral_store
         self.worker_target = worker_target or _default_worker_entry
@@ -519,7 +524,13 @@ class RunExecutor:
                 # Start inside _active_lock so cancel_runs() never sees an unstarted process.
                 proc.start()
 
+            next_beat = monotonic() + 10
             while not self._stop_event.is_set():
+                if self.heartbeat and monotonic() >= next_beat:
+                    if not store.touch_run_heartbeat(scope, run_id):
+                        _terminate_process(proc)
+                        return
+                    next_beat = monotonic() + 10
                 remaining = hard_deadline - monotonic()
                 if remaining <= 0.0:
                     hard_timed_out = True

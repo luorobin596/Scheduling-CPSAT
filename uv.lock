@@ -71,6 +71,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "jinja2" },
     { name = "ortools" },
     { name = "psycopg", extra = ["binary", "pool"] },
@@ -88,6 +89,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = "==0.163.2" },
+    { name = "httpx", specifier = "==0.28.1" },
     { name = "jinja2", specifier = "==3.1.6" },
     { name = "ortools", specifier = "==9.15.6755" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = "==3.3.11" },

@@ -81,7 +81,7 @@ def test_schema_v4_upgrade_from_v3_preserves_data_and_foreign_keys(tmp_path):
         db.execute("INSERT INTO workspaces VALUES (?, 'ACCOUNT', ?)", (acct_ws, now))
         # Nullable configuration_id is accepted on runs
         db.execute(
-            """INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)""",
             (
                 str(uuid4()), acct_ws, None, "2027-01", "COMFORT",
                 '{"month":"2027-01"}', "ih2", 0, 1000,

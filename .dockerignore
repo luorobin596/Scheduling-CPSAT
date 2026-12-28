@@ -1,6 +1,7 @@
 .git/
 .github/
 .venv/
+.venv-validation/
 .uv-cache/
 .pytest_cache/
 **/__pycache__/

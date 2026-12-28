@@ -1,3 +1,4 @@
+import {clearGuestResults} from "./guestStorage";
 import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from "react";
 
 export type AuthUser = {
@@ -14,6 +15,8 @@ export type AuthContextValue = {
   status: AuthStatus;
   oauthConfigured: boolean;
   emailDeliveryEnabled: boolean;
+  guestSyncMode: boolean;
+  turnstileSiteKey: string;
   guestSchedulingEnabled: boolean;
   supportEmail: string;
   user: AuthUser | null;
@@ -112,6 +115,8 @@ type AuthMeResponse = {
     oauthConfigured: boolean;
     features?: {
       emailDeliveryEnabled?: boolean;
+      guestSyncMode?: boolean;
+      turnstileSiteKey?: string;
       guestSchedulingEnabled?: boolean;
     };
     supportEmail?: string;
@@ -130,6 +135,8 @@ export function AuthProvider({children}: {children: ReactNode}) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [emailDeliveryEnabled, setEmailDeliveryEnabled] = useState(false);
+  const [guestSyncMode, setGuestSyncMode] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState("");
   const [guestSchedulingEnabled, setGuestSchedulingEnabled] = useState(true);
   const [supportEmail, setSupportEmail] = useState(DEFAULT_SUPPORT_EMAIL);
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -151,6 +158,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
 
   const resetToGuest = useCallback(
     ({showDeletedBanner = false, broadcast}: {showDeletedBanner?: boolean; broadcast?: "logout" | "deleted"}) => {
+      clearGuestResults();
       rotateGuestSessionId();
       setUser(null);
       setStatus("guest");
@@ -177,6 +185,8 @@ export function AuthProvider({children}: {children: ReactNode}) {
       if (response.ok && body?.data) {
         setOauthConfigured(Boolean(body.data.oauthConfigured));
         setEmailDeliveryEnabled(Boolean(body.data.features?.emailDeliveryEnabled));
+        setGuestSyncMode(Boolean(body.data.features?.guestSyncMode));
+        setTurnstileSiteKey(body.data.features?.turnstileSiteKey ?? "");
         setGuestSchedulingEnabled(body.data.features?.guestSchedulingEnabled !== false);
         if (typeof body.data.supportEmail === "string" && body.data.supportEmail.trim()) {
           setSupportEmail(body.data.supportEmail.trim());
@@ -302,6 +312,8 @@ export function AuthProvider({children}: {children: ReactNode}) {
       status,
       oauthConfigured,
       emailDeliveryEnabled,
+      guestSyncMode,
+      turnstileSiteKey,
       guestSchedulingEnabled,
       supportEmail,
       user,
@@ -321,6 +333,8 @@ export function AuthProvider({children}: {children: ReactNode}) {
       status,
       oauthConfigured,
       emailDeliveryEnabled,
+      guestSyncMode,
+      turnstileSiteKey,
       guestSchedulingEnabled,
       supportEmail,
       user,

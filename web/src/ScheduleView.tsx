@@ -1,3 +1,4 @@
+import {guestRuns, guestStorageFull} from "./guestStorage";
 import {useEffect, useMemo, useRef, useState} from "react";
 import {notifyIfUnauthorized, useAuth} from "./auth";
 import {ReportDeliveryPanel} from "./ReportDeliveryPanel";
@@ -51,7 +52,7 @@ function formatCreatedAt(iso: string): string {
 }
 
 export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
-  const {status: authStatus, emailDeliveryEnabled, requestHeaders} = useAuth();
+  const {status: authStatus, guestSyncMode, emailDeliveryEnabled, requestHeaders} = useAuth();
   const isAuthenticated = authStatus === "authenticated";
 
   const [month, setMonth] = useState(() => urlMonth ?? "");
@@ -110,6 +111,14 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       return;
     }
     const abort = new AbortController();
+    if (!isAuthenticated && guestSyncMode) {
+      const items = guestRuns().map(row => row.runView).filter(run => run.month === month);
+      setVersions(items);
+      setTotalVersions(items.length);
+      setVersionsLoading(false);
+      setSelectedRunId(prev => prev ?? items[0]?.runId ?? null);
+      return;
+    }
     setVersionsLoading(true);
     setVersionsError("");
 
@@ -157,7 +166,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       });
 
     return () => abort.abort();
-  }, [authStatus, month, page, requestHeaders]);
+  }, [authStatus, guestSyncMode, month, page, requestHeaders]);
 
   // Fetch selected run detail (always from that runId's immutable snapshot!)
   useEffect(() => {
@@ -169,6 +178,14 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       return;
     }
     const abort = new AbortController();
+    if (!isAuthenticated && guestSyncMode) {
+      const local = guestRuns().find(row => row.runView.runId === selectedRunId);
+      setRunDetail(local?.runView ?? null);
+      setDetailError(local ? "" : "此分頁已無該訪客班表，請重新排班");
+      if (local) setMonth(local.runView.month);
+      setDetailLoading(false);
+      return;
+    }
     setDetailLoading(true);
     setDetailError("");
 
@@ -212,7 +229,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       });
 
     return () => abort.abort();
-  }, [authStatus, requestHeaders, selectedRunId]);
+  }, [authStatus, guestSyncMode, requestHeaders, selectedRunId]);
 
   // Strictly gate detail display against selectedRunId so stale cross-version snapshots never flash!
   const activeDetail = runDetail && runDetail.runId === selectedRunId ? runDetail : null;
@@ -440,6 +457,27 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
       return;
     }
     try {
+      const local = guestSyncMode && guestRuns().find(row => row.runView.runId === selectedRunId);
+      if (local && local.reportHtml) {
+        const parsed = new DOMParser().parseFromString(local.reportHtml, "text/html");
+        parsed.querySelectorAll("script").forEach(node => node.remove());
+        const blob = new Blob(["<!DOCTYPE html>", parsed.documentElement.outerHTML], {type: "text/html;charset=utf-8"});
+        const url = URL.createObjectURL(blob);
+        win.opener = null;
+        win.location.replace(url);
+        const timer = window.setInterval(() => {
+          if (win.closed) return window.clearInterval(timer);
+          if (win.location.href !== url || win.document.readyState !== "complete") return;
+          window.clearInterval(timer);
+          win.document.getElementById("print-report-btn")?.addEventListener("click", () => win.print());
+          if (autoPrint) win.print();
+        }, 50);
+        window.setTimeout(() => {
+          window.clearInterval(timer);
+          URL.revokeObjectURL(url);
+        }, 60000);
+        return;
+      }
       const response = await fetch(htmlUrl, {headers: requestHeaders()});
       if (notifyIfUnauthorized(response)) {
         win.close();
@@ -510,6 +548,7 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
   return (
     <section className="schedule-page" aria-label="歷次月班表檢視">
       <h1>歷次月班表</h1>
+      {!isAuthenticated && guestStorageFull() && <p role="alert">分頁空間不足，班表僅保留在記憶體中，請先列印另存。</p>}
 
       <div className="schedule-toolbar">
         <label>

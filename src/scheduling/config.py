@@ -221,6 +221,26 @@ class AppConfig:
     rl_write_per_min: int = 60
     rl_read_auth_per_min: int = 180
     rl_read_guest_per_min: int = 300
+    executor_mode: str = 'inline'
+    role: str = 'web'
+    cloud_run_project: str = ''
+    cloud_run_region: str = 'asia-east1'
+    cloud_run_solver_job: str = 'clinic-solver'
+    cloud_run_max_concurrent_jobs: int = 2
+    job_soft_budget_sec: int = 180
+    run_lease_grace_sec: int = 60
+    guest_worker_url: str = ''
+    guest_sync_max_budget_ms: int = 45000
+    max_runs_per_workspace_day: int = 10
+    max_runs_per_workspace_month: int = 40
+    global_max_auth_runs_per_day: int = 100
+    global_max_guest_runs_per_day: int = 30
+    turnstile_site_key: str = ''
+    turnstile_secret_key: str = ''
+
+    def __post_init__(self):
+        if bool(self.turnstile_site_key.strip()) != bool(self.turnstile_secret_key.strip()):
+            raise ValueError("Configure both CLOUDFLARE_TURNSTILE_SITE_KEY and CLOUDFLARE_TURNSTILE_SECRET_KEY")
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
@@ -290,7 +310,27 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
     guest_sched_raw = parse_bool_env(env.get("GUEST_SCHEDULING_ENABLED"))
     guest_scheduling_enabled = True if guest_sched_raw is None else guest_sched_raw
 
+    if env.get("SCHEDULING_EXECUTOR_MODE", "inline") not in ("inline", "cloud_run_job"):
+        raise ValueError("Invalid SCHEDULING_EXECUTOR_MODE")
+    if env.get("SCHEDULING_ROLE", "web") not in ("web", "solver_job", "guest_worker"):
+        raise ValueError("Invalid SCHEDULING_ROLE")
     return AppConfig(
+        executor_mode=env.get("SCHEDULING_EXECUTOR_MODE", "inline").strip(),
+        role=env.get("SCHEDULING_ROLE", "web").strip(),
+        cloud_run_project=env.get("SCHEDULING_CLOUD_RUN_PROJECT", "").strip(),
+        cloud_run_region=env.get("SCHEDULING_CLOUD_RUN_REGION", "asia-east1").strip(),
+        cloud_run_solver_job=env.get("SCHEDULING_CLOUD_RUN_SOLVER_JOB", "clinic-solver").strip(),
+        cloud_run_max_concurrent_jobs=_parse_positive_int("SCHEDULING_CLOUD_RUN_MAX_CONCURRENT_JOBS", env.get("SCHEDULING_CLOUD_RUN_MAX_CONCURRENT_JOBS"), 2),
+        job_soft_budget_sec=_parse_positive_int("SCHEDULING_JOB_SOFT_BUDGET_SEC", env.get("SCHEDULING_JOB_SOFT_BUDGET_SEC"), 180),
+        run_lease_grace_sec=_parse_positive_int("SCHEDULING_RUN_LEASE_GRACE_SEC", env.get("SCHEDULING_RUN_LEASE_GRACE_SEC"), 60),
+        guest_worker_url=env.get("SCHEDULING_GUEST_WORKER_URL", "").strip().rstrip("/"),
+        guest_sync_max_budget_ms=_parse_positive_int("SCHEDULING_GUEST_SYNC_MAX_BUDGET_MS", env.get("SCHEDULING_GUEST_SYNC_MAX_BUDGET_MS"), 45000),
+        max_runs_per_workspace_day=_parse_positive_int("SCHEDULING_MAX_RUNS_PER_WORKSPACE_DAY", env.get("SCHEDULING_MAX_RUNS_PER_WORKSPACE_DAY"), 10),
+        max_runs_per_workspace_month=_parse_positive_int("SCHEDULING_MAX_RUNS_PER_WORKSPACE_MONTH", env.get("SCHEDULING_MAX_RUNS_PER_WORKSPACE_MONTH"), 40),
+        global_max_auth_runs_per_day=_parse_positive_int("SCHEDULING_GLOBAL_MAX_AUTH_RUNS_PER_DAY", env.get("SCHEDULING_GLOBAL_MAX_AUTH_RUNS_PER_DAY"), 100),
+        global_max_guest_runs_per_day=_parse_positive_int("SCHEDULING_GLOBAL_MAX_GUEST_RUNS_PER_DAY", env.get("SCHEDULING_GLOBAL_MAX_GUEST_RUNS_PER_DAY"), 30),
+        turnstile_site_key=env.get("CLOUDFLARE_TURNSTILE_SITE_KEY", "").strip(),
+        turnstile_secret_key=env.get("CLOUDFLARE_TURNSTILE_SECRET_KEY", "").strip(),
         data_dir=data_dir,
         cookie_secure=cookie_secure,
         public_origin=public_origin,

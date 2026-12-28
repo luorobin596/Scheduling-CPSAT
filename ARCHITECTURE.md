@@ -1,8 +1,24 @@
 # 診所排班系統架構
 
-目前可從瀏覽器操作的流程已涵蓋：頁首右上方 **Google OAuth 2.0 登入／展開式帳號選單（登出／永久硬刪除帳號）**、**已登入帳號之三層分離儲存**（支援本機 SQLite v1–v6 與正式環境託管 PostgreSQL `PostgresRepository`，具備 Canonical SHA-256 逐位元等價、編號遷移、統一鎖序防 `40P01`、單工作空間活躍原子鎖 `runs_one_active_per_workspace` 與可開關式受控 SMTP 寄送，預設關閉回 `403 FEATURE_DISABLED`）、**未登入訪客零持久化記憶體暫存排班**（零 DB 寫入、輪詢心跳逾時與最大排隊壽命自動釋放、同 IP 活躍限制、緊急降載開關 `GUEST_SCHEDULING_ENABLED`、完整月班表與 CSP 相容網頁報告／瀏覽器列印 PDF，關閉分頁後清除）、**純事件驅動登入優先 `RunExecutor`（閒置零資料庫輪詢、退避重試、`budgetMs + 15s` 父行程硬超時看門狗、`num_search_workers = 1` 不變量與孤兒行程收尾）與 `stop(drain_timeout=60s)` 優雅停機（排空期回 `503 SERVICE_DRAINING`）**、**純 ASGI 512 KB 請求體上限（含 chunked，`413 CONTENT_TOO_LARGE`）、輸入規模上限（30 人／10 職／8 班／100 固定班）、可抽換滑動視窗分層速率限制（`429 RATE_LIMITED`，核心額度僅於 `202` 扣減）、全站安全標頭／Fail-Closed 同源防護／單一 ASGI 可信任代理／HTTPS fail-closed 深度健康探針／去識別 JSON 日誌**，以及**輕量化單一同源 Multi-stage `Dockerfile`（`< 450 MB`、非 root、`root:root` 唯讀 `.venv`）、`docker-compose.yml`（`.env.app` 憑證隔離、`read_only`、`cap_drop ALL`、Caddy TLS 代理，容器不暴露公網埠）、每日加密 R2 備份腳本與發布／回滾手冊**。
+目前可從瀏覽器操作的流程已涵蓋：頁首右上方 **Google OAuth 2.0 登入／展開式帳號選單（登出／永久硬刪除帳號）**、**已登入帳號之三層分離儲存**（支援本機 SQLite v1–v8 與正式環境託管 PostgreSQL `PostgresRepository`，具備 Canonical SHA-256 逐位元等價、編號遷移、統一鎖序防 `40P01`、單工作空間活躍原子鎖 `runs_one_active_per_workspace` 與可開關式受控 SMTP 寄送，預設關閉回 `403 FEATURE_DISABLED`）、**inline 訪客零持久化記憶體暫存排班**（零 DB 寫入、輪詢心跳逾時與最大排隊壽命自動釋放、同 IP 活躍限制、緊急降載開關 `GUEST_SCHEDULING_ENABLED`、完整月班表與 CSP 相容網頁報告／瀏覽器列印 PDF，關閉分頁後清除）、**純事件驅動登入優先 `RunExecutor`（閒置零資料庫輪詢、退避重試、`budgetMs + 15s` 父行程硬超時看門狗、`num_search_workers = 1` 不變量與孤兒行程收尾）與 `stop(drain_timeout=60s)` 優雅停機（排空期回 `503 SERVICE_DRAINING`）**、**純 ASGI 512 KB 請求體上限（含 chunked，`413 CONTENT_TOO_LARGE`）、輸入規模上限（30 人／10 職／8 班／100 固定班）、可抽換滑動視窗分層速率限制（`429 RATE_LIMITED`，核心額度僅於 `202` 扣減）、全站安全標頭／Fail-Closed 同源防護／單一 ASGI 可信任代理／HTTPS fail-closed 深度健康探針／去識別 JSON 日誌**，以及**輕量化單一同源 Multi-stage `Dockerfile`（`< 450 MB`、非 root、`root:root` 唯讀 `.venv`）、`docker-compose.yml`（`.env.app` 憑證隔離、`read_only`、`cap_drop ALL`、Caddy TLS 代理，容器不暴露公網埠）、每日加密 R2 備份腳本與發布／回滾手冊**。
 
-## 整體架構圖
+## Cloud Run 模式
+
+```mermaid
+flowchart LR
+    UI[瀏覽器] --> Web[同源 Web]
+    Web -->|登入建單、租約、派發名額、匿名計數| DB[(PostgreSQL)]
+    Web -->|OAuth2 Jobs API| Job[有界排空 Job]
+    Job -->|認領、心跳、驗證與凍結報告| DB
+    Web -->|人機驗證| Turnstile
+    Web -->|IAM ID token| Guest[私有訪客服務]
+    Guest -->|同步班表與 HTML| Web
+    Web -->|訪客結果| Tab[分頁 sessionStorage]
+```
+
+Web 無本地執行緒求解，Job 和訪客服務各自透過 spawn 隔離求解。訪客端不載入資料庫，主站只寫匿名日計數及 24 小時去重摘要與到期時間。詳見[部署手冊](docs/cloud-run-deployment.md)。
+
+## inline 整體架構圖
 
 實線是現有操作或測試呼叫，虛線是待開發或待正式網域接入驗收的流程。
 
@@ -26,7 +42,7 @@ flowchart TB
         Worker["Spawn 子行程 · num_search_workers=1 整月十九順位最佳化與雙層動態回補"]
         Repo["create_repository() · 共用 storage_shared.py，依 DATABASE_URL 切換 PostgresRepository 或 SQLite Repository"]
         GuestRAM["EphemeralGuestStore · 分頁專屬記憶體暫存（零 DB 寫入、心跳 30s／最大 300s 逾時清理、同 IP 活躍限制）"]
-        DB[("託管 PostgreSQL（Neon Free/Launch，pg_migrations TEXT+TIMESTAMPTZ）或本機 SQLite v1–v6")]
+        DB[("託管 PostgreSQL（Neon Free/Launch，pg_migrations TEXT+TIMESTAMPTZ）或本機 SQLite v1–v8")]
         UI -->|"OAuth 登入／登出／刪帳、分離設定與排休覆寫、開始排班、回看版本與列印報告"| Ops
         Ops --> API
         API -.->|"啟動載入設定"| Cfg
@@ -72,7 +88,7 @@ flowchart TB
 
 ### 現有的執行與資料邊界
 
-- **託管 PostgreSQL 持久化（Neon Free 休眠友善）與本機 SQLite 契約等價。** [storage_shared.py](src/scheduling/storage_shared.py) 集中與 SQL 無關之驗證、格式化、UTC ISO 時間正規化與常數；[storage_common.py](src/scheduling/storage_common.py) 與 [contracts.py](src/scheduling/contracts.py) 拒絕 NUL 字元（`\x00` 與未轉義 `\u0000`）；[repository.py](src/scheduling/repository.py) 提供 `create_repository()` 工廠，未設 `DATABASE_URL` 時沿用 SQLite（v1–v6 遷移，含 v5 `deliveries.seq` 並移除重複索引 `deliveries_history`，以及 v6 [schema_v6.sql](src/scheduling/schema_v6.sql) 部分唯一索引 `runs_one_active_per_workspace`），設定 `DATABASE_URL` 時自動切換 [pg_repository.py](src/scheduling/pg_repository.py)。PostgreSQL 區分 `DATABASE_URL`（pooled，`prepare_threshold=None`、`connect_timeout=10`、TCP keepalives、`options=-c timezone=UTC`、`ConnectionPool(min_size=0, max_idle=180, timeout=5.0, reconnect_timeout=30.0)`）與 `DATABASE_URL_DIRECT`（以交易級 `pg_advisory_xact_lock` ＋ `lock_timeout='10s'`、`statement_timeout='60s'` 執行 [pg_migrations/0001_initial_v4.sql](src/scheduling/pg_migrations/0001_initial_v4.sql)）；所有快照 JSON 欄採 `TEXT`（不用 `JSONB`）以維持 Canonical SHA-256 逐位元等價；統一鎖序（`workspaces → users → auth_sessions → ... → deliveries`）並分級使用 `FOR NO KEY UPDATE`／`FOR SHARE`／`FOR UPDATE`（僅刪帳與依序 `_allocate_staff`）、啟動復原採 `FOR UPDATE SKIP LOCKED`、每筆交易以單一 RTT `SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '15s', true)` 套用逾時，並以巢狀 savepoint 處理 `runs_one_active_per_workspace` 與冪等競態（衝突回 `409 ACTIVE_RUN_EXISTS`，同 `Idempotency-Key` 仍優先重播）；冷啟重試僅限明確可重試之 `sqlstate`（`None`/`08xxx`/`57P01-03`）且寫入前，[api.py](src/scheduling/api.py) 統一攔截 `psycopg.Error`、`PoolTimeout` 與 `PoolClosed` 並回傳 `Cache-Control: no-store` 之 `503 DATABASE_BUSY`（或永久錯誤 `500 INTERNAL_ERROR`）。[PostgreSQL 契約測試](tests/test_postgres_repository.py)
+- **託管 PostgreSQL 持久化（Neon Free 休眠友善）與本機 SQLite 契約等價。** [storage_shared.py](src/scheduling/storage_shared.py) 集中與 SQL 無關之驗證、格式化、UTC ISO 時間正規化與常數；[storage_common.py](src/scheduling/storage_common.py) 與 [contracts.py](src/scheduling/contracts.py) 拒絕 NUL 字元（`\x00` 與未轉義 `\u0000`）；[repository.py](src/scheduling/repository.py) 提供 `create_repository()` 工廠，未設 `DATABASE_URL` 時沿用 SQLite（v1–v8 遷移，含 v5 `deliveries.seq` 並移除重複索引 `deliveries_history`，以及 v6 [schema_v6.sql](src/scheduling/schema_v6.sql) 部分唯一索引 `runs_one_active_per_workspace`），設定 `DATABASE_URL` 時自動切換 [pg_repository.py](src/scheduling/pg_repository.py)。PostgreSQL 區分 `DATABASE_URL`（pooled，`prepare_threshold=None`、`connect_timeout=10`、TCP keepalives、`options=-c timezone=UTC`、`ConnectionPool(min_size=0, max_idle=180, timeout=5.0, reconnect_timeout=30.0)`）與 `DATABASE_URL_DIRECT`（以交易級 `pg_advisory_xact_lock` ＋ `lock_timeout='10s'`、`statement_timeout='60s'` 執行 [pg_migrations/0001_initial_v4.sql](src/scheduling/pg_migrations/0001_initial_v4.sql)）；所有快照 JSON 欄採 `TEXT`（不用 `JSONB`）以維持 Canonical SHA-256 逐位元等價；統一鎖序（`workspaces → users → auth_sessions → ... → deliveries`）並分級使用 `FOR NO KEY UPDATE`／`FOR SHARE`／`FOR UPDATE`（僅刪帳與依序 `_allocate_staff`）、啟動復原採 `FOR UPDATE SKIP LOCKED`、每筆交易以單一 RTT `SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '15s', true)` 套用逾時，並以巢狀 savepoint 處理 `runs_one_active_per_workspace` 與冪等競態（衝突回 `409 ACTIVE_RUN_EXISTS`，同 `Idempotency-Key` 仍優先重播）；冷啟重試僅限明確可重試之 `sqlstate`（`None`/`08xxx`/`57P01-03`）且寫入前，[api.py](src/scheduling/api.py) 統一攔截 `psycopg.Error`、`PoolTimeout` 與 `PoolClosed` 並回傳 `Cache-Control: no-store` 之 `503 DATABASE_BUSY`（或永久錯誤 `500 INTERNAL_ERROR`）。[PostgreSQL 契約測試](tests/test_postgres_repository.py)
 - **純事件驅動登入優先排程器、硬超時看門狗與優雅停機排空。** [runner.py](src/scheduling/runner.py) 嚴格優先認領已登入工作空間工作，僅於已登入佇列清空時認領訪客暫存工作；移除 50ms 空轉輪詢，佇列清空後改為事件等待（閒置時對資料庫嚴格零 SQL 查詢，讓 Neon Free 順利休眠）；認領失敗採指數退避（`1/2/5/15/30s`）並可被停機喚醒、進度寫入容忍短暫 DB 錯誤、最終發布與終態寫入支援有限重試，維持 CP-SAT `num_search_workers = 1` 不變量，並以父行程看門狗（`budgetMs + 15s`）強制終止失控子行程標為 `FAILED`（`WORKER_HARD_TIMEOUT`）且於 `finally` 強制回收；收到停機信號時進入排空狀態（`/api/runs` 與 `/api/guest/runs` 回 `503 SERVICE_DRAINING` 與 `Retry-After: 5`），`stop(drain_timeout=60.0)` 搭配 uvicorn `--timeout-graceful-shutdown 75` 與容器 `stop_grace_period: 85s` 等待進行中 CP-SAT 子行程正常收尾發布。
 - **訪客幽靈排隊清理、緊急降載開關、規模上限與分層速率限制。** [ephemeral.py](src/scheduling/ephemeral.py) 追蹤訪客 `QUEUED` 工作之輪詢心跳逾時（`SCHEDULING_GUEST_QUEUE_HEARTBEAT_SEC`，預設 `30s`）與最大排隊壽命（`SCHEDULING_GUEST_QUEUE_MAX_WAIT_SEC`，預設 `300s`），逾時自動清理並釋放佇列與同 IP 活躍限制（輪詢已清理工作回 `404 GUEST_QUEUE_EXPIRED`）；`GET /api/runs/{runId}` 輸出 0-indexed `queueAhead` 與 `queueTier`；佇列上限（登入 `50`／訪客 `20`）超限回 `503 SERVICE_BUSY` + `Retry-After: 15`；`GUEST_SCHEDULING_ENABLED`（預設 `1`）於 `/api/auth/me` 暴露為 `features.guestSchedulingEnabled`，關閉時訪客建單回 `503 GUEST_SCHEDULING_DISABLED` + `Retry-After: 60`。[contracts.py](src/scheduling/contracts.py) 強制規模上限（`staff <= 30`、`roles <= 10`、`shifts <= 8`、`fixed_assignments <= 100`）；`budgetMs` 上限對齊為已登入預設 `90s`（未傳 `60s`）／訪客預設 `60s`（未傳 `45s`），超限回 `422 INVALID_BUDGET` 並於建立／查詢回傳 `effectiveBudgetMs`。[ops.py](src/scheduling/ops.py) 以純 ASGI `receive()` 包裝強制 512 KB 請求體上限（含 chunked，超限回 `413 CONTENT_TOO_LARGE`）；[rate_limit.py](src/scheduling/rate_limit.py) 實作 `RateLimiter` Protocol 與 `InMemorySlidingWindowRateLimiter`（僅記錄 allowed、`max_keys=10000` LRU 上限防 OOM、原子雙趟 `check_limits`），排班建單核心額度僅於真正受理 `202` 扣減（排除 `409`、`422` 與冪等重播），已登入讀取依 `user_id`（180/min）、訪客讀取依 `client_ip`（300/min 照顧診所共用 NAT），`/healthz` 與 `/readyz` 免限流。前端調降輪詢頻率（`QUEUED: 2000ms`、`RUNNING: 1200ms`、報告 `1500ms`）並依 `Retry-After` 退避；`RunStatus.tsx` 顯示忙線等待動畫（支援 `prefers-reduced-motion`），`/runs/*` 點擊登入導回 `/settings` 並自動承接 `sessionStorage` 草稿至首次登入的空白帳號。[佇列與限流測試](tests/test_priority_queue_and_rate_limit.py)
 - **統一設定、安全中介層、無狀態 OAuth、帳號硬刪除與健康探針。** [config.py](src/scheduling/config.py) 集中解析環境變數並於 HTTPS 正式環境強制驗證 `SCHEDULING_SESSION_SECRET`、`GOOGLE_REDIRECT_URI` 同源、禁 `COOKIE_SECURE=0`、非 `.example` 客服信箱與 `-pooler.` 連線時必備 `DATABASE_URL_DIRECT`；[ops.py](src/scheduling/ops.py) 提供純 ASGI `TrustedProxyMiddleware`（支援 `::ffff:`、多標頭 XFF/右端 XFP、禁 `*` 與 `/0`）與 `SecurityAndObservabilityMiddleware`（512 KB 限制、安全標頭、主站 CSP、`/assets/*` 長快取、Fail-Closed 同源防護、未匹配路由去高基數與 500 安全標頭保護、缺少 `sentry-sdk` 時告警的脫敏 Sentry）。[auth.py](src/scheduling/auth.py) 完全透過 Repository 契約方法操作 Session。`api.py` 採 PEP 562 延遲載入 `app`；`GET /healthz` 與預設 `GET /readyz` 零 DB 查詢；`GET /readyz?deep=1` 支援 `SCHEDULING_READYZ_DEEP_TOKEN`（HTTPS 環境未設定時 fail-closed 回 `403`）與 5 秒快取（鎖不跨 I/O）。
@@ -120,6 +136,13 @@ Scheduling-CPSAT/
 │   ├── reporting.py         純報告資料建構與列印友善 Jinja2 HTML 渲染（Header/Meta CSP 分離）
 │   ├── delivery_service.py  同版報告寄送協調服務：開關啟用時啟動、冪等意圖、刪帳取消待寄與交易外 SMTP 派送
 │   ├── mail.py              純郵件表格組裝與受控 SMTP 轉接
+│   ├── cloud_run.py         Metadata 身分與 Jobs 派發、訪客轉發
+│   ├── job_worker.py        登入工作有界排空入口
+│   ├── guest_replay.py      同步回應的短期記憶體暫存
+│   ├── guest_worker.py      私有同步訪客 ASGI
+│   ├── turnstile.py         Cloudflare 權杖驗證
+│   ├── quotas.py            持久化配額、派發協調及租約
+│   ├── run_views.py         共用訪客請求與班表輸出
 │   ├── worker.py            獨立 spawn 求解子行程：num_search_workers=1、接收序列化輸入、回報進度與快照
 │   ├── contracts.py         分離（診所設定／當月排休）與完整月份設定契約驗證（含 NUL 字元拒收與規模上限 30/10/8/100）
 │   ├── domain.py            純資料指派、計分、正常／最終快照與追蹤型別
@@ -140,18 +163,24 @@ Scheduling-CPSAT/
 │   ├── repository.py        SQLite 短交易入口（含排隊位置／活躍鎖）、Auth Session 契約與 create_repository() 工廠
 │   ├── pg_repository.py     託管 PostgreSQL 持久化實作（Neon pooled/direct、keepalives、單一 RTT set_config、統一鎖序、SKIP LOCKED、savepoint 冪等、排隊位置／活躍鎖與安全重試）
 │   ├── pg_migrations/
-│   │   └── 0001_initial_v4.sql  PostgreSQL 編號初始遷移（13 表、TEXT Canonical JSON、TIMESTAMPTZ、deliveries.seq、單工作空間活躍索引）
+│   │   ├── 0001_initial_v4.sql  PostgreSQL 編號初始遷移（13 表、TEXT Canonical JSON、TIMESTAMPTZ、deliveries.seq、單工作空間活躍索引）
+│   │   ├── 0002_cloud_run_quotas_and_lease.sql
+│   │   └── 0003_guest_request_claims.sql
 │   ├── schema.sql           SQLite 結構 migration v1
 │   ├── schema_v2.sql        SQLite 結構 migration v2
 │   ├── schema_v3.sql        SQLite 結構 migration v3
 │   ├── schema_v4.sql        SQLite 結構 migration v4
 │   ├── schema_v5.sql        SQLite 結構 migration v5（deliveries.seq 取代 rowid，移除重複 deliveries_history 索引）
-│   └── schema_v6.sql        SQLite 結構 migration v6（runs_one_active_per_workspace 單工作空間活躍部分唯一索引）
+│   ├── schema_v6.sql        SQLite 結構 migration v6（runs_one_active_per_workspace 單工作空間活躍部分唯一索引）
+│   ├── schema_v7.sql        租約與配額
+│   └── schema_v8.sql        匿名請求去重
 ├── .github/
 │   ├── dependabot.yml       每週群組化 npm／uv／GitHub Actions 依賴更新
 │   └── workflows/           PR 閘門（前端、稽核、後端、Playwright E2E、Postgres 16 契約與 Docker/Trivy 冒煙）、每週安全掃描與人力認證
 ├── web/
 │   ├── src/                 React 入口、認證與跨分頁同步、帳號選單（原生 dialog）、ErrorBoundary、法律頁、設定（降載公告／限流回饋／草稿承接）、進度（忙線動畫／退避）、班表／報告與建議人數頁
+│   │   ├── guestStorage.ts  同步訪客分頁暫存
+│   │   └── Turnstile.tsx    訪客驗證元件
 │   ├── index.html           Vite 頁面入口
 │   ├── package.json         前端依賴與建置命令
 │   └── package-lock.json    前端依賴鎖檔

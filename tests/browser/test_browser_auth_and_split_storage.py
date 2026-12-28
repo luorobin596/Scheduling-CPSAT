@@ -506,6 +506,8 @@ def test_browser_settings_guest_disabled_banner_and_429_503_413_preserve_draft(p
     expect(page.locator("#section-staff")).to_contain_text("限流保留員工")
 
     responses = [
+        (429, {}, {"error": {"code": "QUOTA_EXCEEDED"}}, "台北時間下月初"),
+        (403, {}, {"error": {"code": "TURNSTILE_VERIFICATION_FAILED"}}, "重新驗證"),
         (
             429,
             {"Retry-After": "12"},
@@ -545,3 +547,54 @@ def test_browser_settings_guest_disabled_banner_and_429_503_413_preserve_draft(p
         expect(alert_el).to_be_visible()
         expect(alert_el).to_contain_text(expected_snippet)
         expect(page.locator("#section-staff")).to_contain_text("限流保留員工")
+
+
+def test_sync_guest_quota_draft_blob_and_cleanup(page, live_url):
+    from fastapi.testclient import TestClient
+    from scheduling.guest_worker import app
+
+    cfg = _make_legal_month_config(month="2032-03")
+    with TestClient(app) as worker:
+        solved = worker.post("/_internal/guest-solve", headers={"Idempotency-Key": "ui-test"}, json={"configuration": cfg, "budgetMs": 10000})
+        assert solved.status_code == 200
+
+    page.add_init_script("""window.turnstile = {
+      render(node, opts) {
+        node.textContent = opts.sitekey;
+        opts.callback("verified");
+        return "fake-widget";
+      },
+      remove() {}
+    }""")
+    page.route("**/api/auth/me", lambda route: route.fulfill(json={"data": {
+        "authenticated": False, "features": {
+            "guestSyncMode": True, "turnstileSiteKey": "test-site", "guestSchedulingEnabled": True}}}))
+    page.route("**/api/guest/runs", lambda route: route.fulfill(json={"data": {"sync": True, **solved.json()}}))
+    page.route("**/api/guest/runs", lambda route: route.fulfill(
+        status=503, json={"error": {"code": "SYSTEM_DAILY_QUOTA_REACHED"}}), times=1)
+    page.goto(f"{live_url}/settings?month=2032-03")
+    page.evaluate("cfg => sessionStorage.setItem('clinic_guest_draft_v1', JSON.stringify(cfg))", cfg)
+    page.reload()
+    expect(page.locator("#section-staff")).to_contain_text("王小明")
+    start = page.get_by_role("button", name="開始排班")
+    expect(page.get_by_label("人機驗證")).to_have_text("test-site")
+    with page.expect_request("**/api/guest/runs") as request:
+        start.click()
+    assert request.value.post_data_json["turnstileToken"] == "verified"
+    expect(page.get_by_text("全站今日排班額度已用完", exact=False).first).to_be_visible()
+    expect(page.locator("#section-staff")).to_contain_text("王小明")
+    start.click()
+    page.wait_for_url("**/schedules/**")
+    expect(page.locator(".schedule-result")).to_contain_text("王小明")
+    with page.expect_popup() as info:
+        page.get_by_role("button", name="開啟本版網頁報告").click()
+    popup = info.value
+    expect(popup.locator("body")).to_contain_text("2032-03 月診所排班報告")
+    assert popup.url.startswith("blob:")
+    popup.evaluate("window.print = () => window.printed = true")
+    popup.locator("#print-report-btn").click()
+    popup.wait_for_function("window.printed")
+    popup.close()
+    assert page.evaluate("sessionStorage.getItem('clinic_guest_sync_runs_v1') !== null")
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")
+    assert page.evaluate("sessionStorage.getItem('clinic_guest_sync_runs_v1') === null")

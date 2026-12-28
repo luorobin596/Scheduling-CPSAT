@@ -21,7 +21,7 @@ from .calendar import expand
 from .contracts import Configuration
 from .domain import FinalSnapshot, NormalSnapshot
 from .policy import POLICY_VERSION, effective_policy
-from .report_store import DEFAULT_REPORT_TEMPLATE_VERSION, VALID_ARTIFACT_STATES
+from .storage_shared import DEFAULT_REPORT_TEMPLATE_VERSION, VALID_ARTIFACT_STATES
 from .rest import MonthInput
 from .snapshots import (
     SnapshotValidationError,

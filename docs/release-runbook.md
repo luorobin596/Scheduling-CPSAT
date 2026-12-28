@@ -198,10 +198,12 @@ docker compose --env-file .env.app up -d --no-deps app
 ### 情境 C：異常訪客流量衝擊或運算資源吃緊
 
 1. 優先於 Cloudflare 開啟 Rate Limiting / Under Attack Mode。
-2. **現況提醒**：`GUEST_SCHEDULING_ENABLED` 一鍵停用訪客排班開關**尚未實作**（規劃於 Change C：`2026-12-25-priority-scheduling-queue-and-rate-limits`）。上線初期遇異常訪客流量須先透過 Cloudflare WAF／Rate Limiting 針對 `POST /api/guest/runs` 限流阻擋。
+2. 設定 `GUEST_SCHEDULING_ENABLED=0` 並重新啟動服務或發布新 revision，確認訪客建單回 503、登入排班正常。必要時同步啟用 Cloudflare WAF 限流。
 3. 確認 `docker stats` 記憶體維持在 `mem_limit: 3g` 安全水位內且日誌輪替正常運作。
 
 ---
+
+Cloud Run 部署另依[部署手冊](cloud-run-deployment.md)檢查 IAM、排程備份與求解 Job 排空順序。
 
 ## 7. `FUT-005` HTTPS 正式上線驗收檢查表
 

@@ -1,3 +1,5 @@
+import {saveGuestResult, type GuestResult} from "./guestStorage";
+import {Turnstile} from "./Turnstile";
 import {useEffect, useMemo, useRef, useState} from "react";
 import {AdvancedSettings} from "./AdvancedSettings";
 import {GUEST_DRAFT_KEY, getDefaultNextMonth, notifyIfUnauthorized, useAuth} from "./auth";
@@ -56,7 +58,7 @@ type MonthlyLeaveApiResponse = {
 };
 
 type CreateRunResponse = {
-  data?: CreateRunAccepted;
+  data?: (CreateRunAccepted & {sync?: false}) | (GuestResult & {sync: true});
   error?: {
     code?: string;
     message?: string;
@@ -125,6 +127,9 @@ function formatActionError(
   message: string | undefined,
   fallback: string,
 ): string {
+  if (code === "QUOTA_EXCEEDED") return "診所排班額度已用完，請待 24 小時滑動額度釋出或台北時間下月初再試。";
+  if (code === "SYSTEM_DAILY_QUOTA_REACHED") return "全站今日排班額度已用完，請於台北時間明日再試。";
+  if (code === "TURNSTILE_VERIFICATION_FAILED") return "人機驗證失敗，請重新驗證後送出。";
   if (response.status === 413 || code === "CONTENT_TOO_LARGE") {
     return message || "請求內容大小超過系統上限（512 KB），請精簡設定後重試";
   }
@@ -157,7 +162,9 @@ function saveGuestDraftToSession(config: Configuration) {
 }
 
 export function Settings({onNavigate = path => location.assign(path)}: Props) {
-  const {status: authStatus, guestSchedulingEnabled, requestHeaders} = useAuth();
+  const {status: authStatus, guestSchedulingEnabled, turnstileSiteKey, requestHeaders} = useAuth();
+  const [token, setToken] = useState("");
+  const [challenge, setChallenge] = useState(0);
   const isAuthenticated = authStatus === "authenticated";
 
   const [month, setMonth] = useState<string>(
@@ -622,6 +629,7 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
           method: "POST",
           headers: requestHeaders({"Content-Type": "application/json", "Idempotency-Key": keyRef.current}),
           body: JSON.stringify({
+            turnstileToken: token || undefined,
             configuration: {...targetDraft, coverage: {...targetDraft.coverage, dailyDistinctMinimums: null}},
             acceptMissingRequests: confirming !== null,
             confirmedMissingStaffIds: confirming ? confirming.missingStaffIds : [],
@@ -660,11 +668,13 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       }
 
       if (!response.ok || !result?.data) {
+        if (!isAuthenticated) setChallenge(n => n + 1);
         const errCode = result?.error?.code;
         if (
           response.status === 413 ||
           (response.status === 409 &&
             (errCode === "IDEMPOTENCY_CONFLICT" ||
+              errCode === "GUEST_REQUEST_ALREADY_SUBMITTED" ||
               errCode === "ACTIVE_RUN_EXISTS" ||
               errCode === "GUEST_CONCURRENT_RUN_LIMIT"))
         ) {
@@ -689,6 +699,12 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
       confirmedRunKey.current = "";
       setPendingMissing(null);
       setRunError("");
+      if (created.sync) {
+        saveGuestResult(created);
+        const {runId, month, hasFinalSolution} = created.runView;
+        onNavigate(hasFinalSolution ? `/schedules/${encodeURIComponent(runId)}?month=${month}` : `/runs/${encodeURIComponent(runId)}`);
+        return;
+      }
       setStatus(`已建立排班工作：${created.runId}`);
       onNavigate(`/runs/${encodeURIComponent(created.runId)}`);
     } catch {
@@ -884,6 +900,9 @@ export function Settings({onNavigate = path => location.assign(path)}: Props) {
               </div>
             </fieldset>
 
+            {authStatus === "guest" && turnstileSiteKey && (
+              <Turnstile key={challenge} siteKey={turnstileSiteKey} setToken={setToken} />
+            )}
             <div className="action-bar">
               <button
                 type="button"
