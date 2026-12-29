@@ -1,5 +1,7 @@
 # Cloud Run 上線與成本控制
 
+第一次使用 GCP、Neon 和 Cloudflare，請先讀[零基礎上線指南](first-cloud-deployment.md)。以下指令保留 Web 的 IAM 驗證。採用 Cloudflare Worker 時，依新手指南第 4～6 階段設定專用 Invoker 和公開網域，無須 Google 負載平衡器。
+
 區域採 `asia-east1`。同一映像由 Web、私有訪客服務與求解 Job 共用。先在測試專案執行，完成下方 FUT-005 檢查才切換正式流量。備份使用獨立工具映像。
 
 ## 部署前
@@ -28,7 +30,7 @@ gcloud run jobs add-iam-policy-binding clinic-solver --region "$REGION" \
 gcloud run services add-iam-policy-binding clinic-guest --region "$REGION" \
   --member "serviceAccount:$WEB" --role roles/run.invoker
 URL=$(gcloud run services describe clinic-guest --region "$REGION" --format='value(status.url)')
-gcloud run deploy clinic-api --region "$REGION" --image "$IMAGE" --allow-unauthenticated \
+gcloud run deploy clinic-api --region "$REGION" --image "$IMAGE" --no-allow-unauthenticated \
   --service-account "$WEB" --min-instances 0 --max-instances 2 --cpu-throttling \
   --cpu 1 --memory 1Gi --timeout 95s \
   --set-secrets "$DB,SCHEDULING_SESSION_SECRET=session:latest,CLOUDFLARE_TURNSTILE_SECRET_KEY=turnstile:latest,GOOGLE_CLIENT_SECRET=oauth:latest" \
