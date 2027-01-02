@@ -120,6 +120,12 @@ def test_joint_matches_full_search(monkeypatch, ac_priority):
         return result
 
     fast = solve()
+    if ac_priority:
+        info = fast.extra_info
+        assert [row["name"] for row in info["layers"]] == [
+            "leximin_1", "leximin_2", "doubles"
+        ]
+        assert sum(info["selectedValues"][:-1]) == info["selectedTotalMinutes"]
     assert any(layer.by_bound for layer in fast.layers)
     assert any(layer.get("byBound") for layer in fast.extra_info["layers"])
     monkeypatch.setattr(
@@ -195,3 +201,36 @@ def test_worker_ac_version(version, count):
     normal = deserialize_normal_snapshot(payload)
     final = deserialize_final_snapshot(event["finalPayload"])
     assert not verify_final_snapshot(mi, normal, final)
+
+
+def test_fairness_before_total_and_doubles():
+    from scheduling.joint import _extra_goals
+
+    def rank(hours, doubles, v3=True):
+        return tuple(
+            value for _, value in _extra_goals(
+                sorted(hours), doubles, fairness_first=v3
+            )
+        )
+
+    assert rank([12, 12, 12], 3) > rank([24, 8, 8], 5)
+    assert rank([12, 12, 12], 3, False) < rank([24, 8, 8], 5, False)
+    assert rank([0, 12, 12], 2) > rank([0, 8, 24], 4)
+    assert rank([0, 12, 16], 2) > rank([0, 12, 12], 3)
+    assert rank([12, 16, 0], 3) > rank([0, 12, 16], 2)
+
+
+def test_fairness_can_trade_total_for_a_higher_minimum():
+    from ortools.sat.python import cp_model
+
+    from scheduling.joint import _extra_goals
+
+    model = cp_model.CpModel()
+    balanced = model.new_bool_var("balanced")
+    amounts = [8 + 4 * balanced, 8 + 4 * balanced, 24 - 12 * balanced]
+    solver = cp_model.CpSolver()
+    for _, goal in _extra_goals(amounts, 5 - 2 * balanced, fairness_first=True):
+        model.maximize(goal)
+        assert solver.solve(model) == cp_model.OPTIMAL
+        model.add(goal == solver.value(goal))
+    assert [solver.value(x) for x in amounts] == [12, 12, 12]

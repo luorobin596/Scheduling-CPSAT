@@ -58,6 +58,17 @@ def _protect(encoded, base, wt, metrics, actual):
     return limits
 
 
+def _extra_goals(ordered, doubles, *, fairness_first):
+    """Use the same priorities for CP expressions and feasible snapshots."""
+    goals = []
+    if not fairness_first:  # v2 fixes the last amount via the total.
+        goals.append(("total", sum(ordered)))
+        ordered = ordered[:-1]
+    goals.extend((f"leximin_{i + 1}", x) for i, x in enumerate(ordered))
+    goals.append(("doubles", doubles))
+    return goals
+
+
 def _extras(encoded, mi, wt):
     model = encoded.built.model
     cfg = mi.config
@@ -77,9 +88,11 @@ def _extras(encoded, mi, wt):
     weekly = defaultdict(list)
     minutes = defaultdict(list)
     doubles = []
+    person_caps = defaultdict(list)
     for (sid, d), rows in by_person.items():
         day = days[d]
         choices = []
+        day_cap = 0
         for size in range(1, mi.policy["dailyRules"]["maxShifts"] + 1):
             for group in combinations(rows, size):
                 ids = frozenset(a.shift_id for a in group)
@@ -92,13 +105,16 @@ def _extras(encoded, mi, wt):
                 choices.append(v)
                 if size == 2:
                     doubles.append(v)
-                minutes[sid].append(sum(shifts[sh].paid_minutes for sh in ids) * v)
+                duration = sum(shifts[sh].paid_minutes for sh in ids)
+                minutes[sid].append(duration * v)
+                day_cap = max(day_cap, duration)
                 for a in group:
                     added[d, a.shift_id, a.role_id].append(v)
                 if day.weekday in cp.applicable_weekdays:
                     for k, match in enumerate((ids in late, ids == ac, ids in early)):
                         if match:
                             weekly[day.week_index, sid, k].append(v)
+        person_caps[sid].append(day_cap)
         model.add(sum(choices) <= encoded.rests[sid, d])
 
     def cap_extra(xs, ys, target):
@@ -132,10 +148,15 @@ def _extras(encoded, mi, wt):
     # Insertion sorting network. Equal minima, including forced zeros, cannot
     # block improvement of the next order statistic.
     ordered = []
+    ceilings = []
     upper = 31 * sum(s.paid_minutes for s in cfg.shifts)
     for sid in wt.staff_ids:
         if not mi.rest_plans[sid].rest_dates:
             continue
+        # Dates may move. Take the largest possible daily amounts across
+        # ALL candidate dates, up to the fixed number of pre-rest days.
+        days_off = len(mi.rest_plans[sid].rest_dates)
+        ceilings.append(sum(sorted(person_caps[sid], reverse=True)[:days_off]))
         carry = sum(minutes[sid])
         for i, old in enumerate(ordered):
             lo = model.new_int_var(0, upper, "lower")
@@ -144,11 +165,8 @@ def _extras(encoded, mi, wt):
             model.add(hi + lo == carry + old)
             ordered[i], carry = lo, hi
         ordered.append(carry)
-    goals = [("total", sum(ordered))]
-    # Total fixes the last entry once the other entries are known.
-    goals.extend((f"leximin_{i + 1}", x) for i, x in enumerate(ordered[:-1]))
-    goals.append(("doubles", sum(doubles)))
-    return patterns, goals
+    goals = _extra_goals(ordered, sum(doubles), fairness_first=encoded.ac_priority)
+    return patterns, goals, sorted(ceilings) if encoded.ac_priority else None
 
 
 def optimize_extra(encoded, inc, mi, solver, deadline, clock, info):
@@ -158,7 +176,7 @@ def optimize_extra(encoded, inc, mi, solver, deadline, clock, info):
     if encoded.sat_pair_total is not None:
         model.add(encoded.sat_pair_total == inc.sat_pairs)
     info["protection"] = _protect(encoded, base, wt, inc.metrics, inc.actual)
-    patterns, goals = _extras(encoded, base, wt)
+    patterns, goals, ceilings = _extras(encoded, base, wt)
     fallback = backfill_normal_snapshot(
         base, inc.actual, inc.virtual, fair=True, ac_priority=encoded.ac_priority
     )
@@ -173,14 +191,14 @@ def optimize_extra(encoded, inc, mi, solver, deadline, clock, info):
         for a in rows:
             totals[a.staff_id] += paid[a.shift_id]
             visits[a.staff_id, a.date] += 1
-        return (
-            sum(totals.values()),
-            *sorted(totals.values())[:-1],
+        goals_for_rows = _extra_goals(
+            sorted(totals.values()),
             sum(n == 2 for n in visits.values()),
+            fairness_first=encoded.ac_priority,
         )
+        return tuple(value for _, value in goals_for_rows)
 
     best_rank = rank(best)
-    model.add(goals[0][1] >= best_rank[0])
     model.clear_hints()
     for variables, chosen in (
         (encoded.built.actual_variables, set(inc.actual)),
@@ -207,8 +225,11 @@ def optimize_extra(encoded, inc, mi, solver, deadline, clock, info):
         start = clock()
         if start >= deadline:
             break
+        # Earlier entries are locked. Never constrain the v3 total to
+        # that of the fallback, which could exclude a fairer allocation.
+        model.add(goal >= best_rank[index])
         if name.startswith("leximin_"):
-            upper = leximin_upper_bound(best_rank, index, paid.values())
+            upper = leximin_upper_bound(best_rank, index, paid.values(), ceilings)
             if best_rank[index] > upper:
                 raise RuntimeError("Verified backfill exceeds Leximin upper bound")
             if best_rank[index] == upper:
@@ -282,5 +303,6 @@ def optimize_extra(encoded, inc, mi, solver, deadline, clock, info):
                 model.add_hint(v, solver.value(v))
     else:
         info["status"] = "OPTIMAL"
+    info["selectedTotalMinutes"] = sum(paid[a.shift_id] for a in best)
     info["selectedValues"] = list(best_rank)
     return best

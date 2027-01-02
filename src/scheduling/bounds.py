@@ -62,8 +62,11 @@ def normal_lower_bound(prefix, metrics, *, ac_priority=False):
     return 0
 
 
-def leximin_upper_bound(rank, index, paid_minutes):
-    """Rank contains total, all but last sorted amounts, and double days."""
+def leximin_upper_bound(rank, index, paid_minutes, sorted_caps=None):
+    """v3 uses order statistics of personal ceilings, v2 a proven total."""
+    if sorted_caps is not None:
+        # Componentwise upper bounds remain upper bounds after sorting.
+        return sorted_caps[index]
     unit = gcd(*paid_minutes)
     remaining = rank[0] - sum(rank[1:index])
     return remaining // ((len(rank) - index) * unit) * unit

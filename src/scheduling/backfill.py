@@ -482,6 +482,7 @@ def backfill_normal_snapshot(
 
     permitted = None if selected_extra is None else set(selected_extra)
     initial_minutes = current_minutes.copy()
+    fairness_first = fair and ac_priority
     round_idx = 0
     while True:
         double_candidates: list[tuple[int, int, bytes, UUID, date, tuple[Assignment, ...]]] = []
@@ -515,7 +516,7 @@ def backfill_normal_snapshot(
                             pair,
                         )
                     )
-            if not double_candidates:
+            if fairness_first or not double_candidates:
                 for opt in opts:
                     single = (opt,)
                     ok, deficit_gain = _weekly_candidate_check(sid, day_date, single)
@@ -532,7 +533,11 @@ def backfill_normal_snapshot(
                         )
                     )
 
-        if double_candidates:
+        # v3 prefers a double among staff tied for least backfill.
+        if double_candidates and (
+            not fairness_first or not single_candidates
+            or min(c[0] for c in double_candidates) <= min(c[0] for c in single_candidates)
+        ):
             double_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
             _, _, _, chosen_sid, chosen_date, chosen_rows = double_candidates[0]
             tier: BackfillTier = "DOUBLE"
