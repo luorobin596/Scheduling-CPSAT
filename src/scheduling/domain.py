@@ -155,6 +155,7 @@ class NormalSnapshot:
     saturday_pair_proven: bool
     role_closures: tuple[RoleClosureRecord, ...]
     substitution_needs: tuple[SubstitutionNeed, ...]
+    ac_priority: bool = False
 
 
 @dataclass(frozen=True)

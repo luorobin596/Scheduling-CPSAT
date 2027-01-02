@@ -1,4 +1,4 @@
-"""Pure-Python weekly target derivation, month metric extraction, and exact 19-component scoring."""
+"""Pure-Python weekly target derivation, month metric extraction, and versioned exact scoring."""
 
 from __future__ import annotations
 
@@ -37,6 +37,13 @@ OBJECTIVE_NAMES: tuple[str, ...] = (
     "other_weekly_dispersion_sum",
     "monthly_singles_total",
 )
+
+
+def objective_names(ac_priority=False):
+    if ac_priority:
+        return (*OBJECTIVE_NAMES[:8], "ac_deviation_sum", "ac_excess_sum",
+                "ac_deviation_squares", *OBJECTIVE_NAMES[13:])
+    return OBJECTIVE_NAMES
 
 
 def _shifts_overlap(shifts: Mapping[UUID, Any], a: UUID, b: UUID) -> bool:
@@ -96,7 +103,7 @@ def _enumerate_legal_shift_subsets(
     return possible
 
 
-def compute_weekly_targets(month_input: MonthInput) -> WeeklyTargets:
+def compute_weekly_targets(month_input: MonthInput, *, opportunities=None) -> WeeklyTargets:
     """Compute frozen per-person weekly pattern opportunities, targets, and forced-fixed counts (CPF-REQ-013..017)."""
     config = month_input.config
     cp = config.comfort_policy
@@ -138,6 +145,8 @@ def compute_weekly_targets(month_input: MonthInput) -> WeeklyTargets:
             if eff is None:
                 continue
             open_shifts, available, off, required, fixed, rests_today = eff
+            if opportunities is not None:
+                rests_today = frozenset()
             if not open_shifts:
                 continue
 
@@ -181,6 +190,7 @@ def compute_weekly_targets(month_input: MonthInput) -> WeeklyTargets:
 
             participating.append(
                 (
+                    day.date,
                     available,
                     off,
                     required,
@@ -202,6 +212,7 @@ def compute_weekly_targets(month_input: MonthInput) -> WeeklyTargets:
             forced_l = forced_a = forced_e = 0
 
             for (
+                day_date,
                 available,
                 off,
                 required,
@@ -250,6 +261,8 @@ def compute_weekly_targets(month_input: MonthInput) -> WeeklyTargets:
                 can_late = any(s in late_sets for s in possible_sets)
                 can_ac = comb_set is not None and comb_set in possible_sets
                 can_early = any(s in early_sets for s in possible_sets)
+                if opportunities is not None:
+                    opportunities[w, sid, day_date] = (can_late, can_ac, can_early, can_late or can_early)
                 if can_late:
                     late_opp += 1
                 if can_ac:
@@ -325,7 +338,7 @@ def extract_month_metrics(
     *,
     weekly_targets: WeeklyTargets | None = None,
 ) -> tuple[Metrics, int]:
-    """Independently compute 19-component Metrics and Saturday same-day pair count from raw assignments."""
+    """Independently compute Metrics and Saturday same-day pair count from raw assignments."""
     config = month_input.config
     wt = weekly_targets if weekly_targets is not None else compute_weekly_targets(month_input)
     staff_ids = wt.staff_ids
@@ -427,7 +440,7 @@ def extract_month_metrics(
     return metrics, saturday_pairs
 
 
-def score(metrics):
+def score(metrics, *, ac_priority=False):
     """Pure Python oracle: no calls to the CP-SAT objective builder."""
     def spread(values):
         return max(values, default=0) - min(values, default=0)
@@ -458,7 +471,16 @@ def score(metrics):
         if capacity:
             ratios.append(Fraction(hours, capacity))
     singles = [v for row in metrics.weekly_singles for v in row]
-    ac_spreads = [spread(row) for row in metrics.ac]
+    deviation, squares = deviation_summary(metrics.ac, metrics.ac_targets)
+    if ac_priority:
+        excess = sum(max(0, actual - target)
+                     for row, goals in zip(metrics.ac, metrics.ac_targets, strict=True)
+                     for actual, target in zip(row, goals, strict=True))
+        ac_scores = (deviation, excess, squares)
+    else:
+        ac_spreads = [spread(row) for row in metrics.ac]
+        ac_scores = (deviation, squares, max(ac_spreads, default=0), sum(ac_spreads),
+                     sum(dispersion(row) for row in metrics.ac))
     other_rows = (
         tuple(row for matrix in metrics.other_patterns for row in matrix)
         if metrics.other_patterns is not None
@@ -470,9 +492,7 @@ def score(metrics):
         spread(ratios), dispersion(ratios), max(singles, default=0),
         sum(v * v for v in singles),
         *deficit_summary(metrics.late, metrics.late_targets),
-        *deviation_summary(metrics.ac, metrics.ac_targets),
-        max(ac_spreads, default=0), sum(ac_spreads),
-        sum(dispersion(row) for row in metrics.ac),
+        *ac_scores,
         *deficit_summary(metrics.early, metrics.early_targets),
         max(other_spreads, default=0), sum(other_spreads),
         sum(dispersion(row) for row in other_rows),

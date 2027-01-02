@@ -38,6 +38,7 @@ export type SolverInfo = {
   status?: string;
   stopReason?: string | null;
   proofScope?: string | null;
+  backfill?: {status: string};
   provenPrefix?: number;
   saturdayPairProven?: boolean;
   layers?: {layer: number; name: string; status: string; elapsedSeconds: number}[];

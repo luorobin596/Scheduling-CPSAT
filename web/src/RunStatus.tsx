@@ -237,7 +237,7 @@ export function RunStatus({runId, onNavigate}: Props) {
             <dt>目前目標階段</dt>
             <dd>{run.objectiveStage ?? "—"}</dd>
             <dt>已證明公平性前綴</dt>
-            <dd>{run.provenPrefixLength} / 19</dd>
+            <dd>{run.provenPrefixLength} / {run.inputSnapshot?.modelVersion === "comfort-cpsat-v3" ? 17 : 19}</dd>
             <dt>停止原因</dt>
             <dd>{run.stopReason ?? "—"}</dd>
             <dt>正常班檢查點</dt>

@@ -270,7 +270,7 @@ def final_violations(
         normal_snapshot.virtual_assignments,
         weekly_targets=rebuilt_wt,
     )
-    rebuilt_score = independent_score(rebuilt_metrics)
+    rebuilt_score = independent_score(rebuilt_metrics, ac_priority=normal_snapshot.ac_priority)
     if normal_snapshot.metrics != rebuilt_metrics:
         checks.append("NORMAL_METRICS_MISMATCH")
     if normal_snapshot.score != rebuilt_score:

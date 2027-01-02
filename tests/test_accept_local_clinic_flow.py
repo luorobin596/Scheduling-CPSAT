@@ -586,7 +586,10 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert view_s1["jobState"] == "COMPLETED"
             assert view_s1["outcome"] == "SOLVED"
             assert view_s1["hasFinalSolution"] is True
-            assert view_s1["provenPrefixLength"] >= 15
+            # The previous L15 was early_deficit_squares, now L13 in v3.
+            objectives = view_s1["solution"]["normal"]["objectives"]
+            assert len(objectives) == 17 and objectives[12]["name"] == "early_deficit_squares"
+            assert view_s1["provenPrefixLength"] >= objectives[12]["layer"]
             _verify_independent_run(view_s1, enforce_weekly_caps=True)
 
             final_s1 = view_s1["solution"]["final"]
@@ -595,7 +598,9 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             obj_s1 = {o["name"]: int(o["numerator"]) for o in normal_s1["objectives"] if o["denominator"] == "1"}
             assert obj_s1["monthly_singles_spread"] == 0
             assert obj_s1["late_deficit_sum"] == 0
-            assert obj_s1["ac_deficit_sum"] == 0
+            assert obj_s1["ac_deviation_sum"] == 0
+            assert obj_s1["ac_excess_sum"] == 0
+            assert obj_s1["ac_deviation_squares"] == 0
             assert obj_s1["early_deficit_sum"] == 0
 
             # Verify 2026-12-31 (Thu, FT002 FULL_OFF) -> FT003 substitutes Thu B 小兒 + works fixed Thu C 小兒
@@ -670,7 +675,10 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             assert view_s2["jobState"] == "COMPLETED"
             assert view_s2["outcome"] == "SOLVED"
             assert view_s2["hasFinalSolution"] is True
-            assert view_s2["provenPrefixLength"] >= 15
+            # The previous L15 was early_deficit_squares, now L13 in v3.
+            objectives = view_s2["solution"]["normal"]["objectives"]
+            assert len(objectives) == 17 and objectives[12]["name"] == "early_deficit_squares"
+            assert view_s2["provenPrefixLength"] >= objectives[12]["layer"]
             _verify_independent_run(view_s2, enforce_weekly_caps=True)
 
             final_s2 = view_s2["solution"]["final"]
@@ -679,7 +687,9 @@ def test_task_1_2_and_1_3_clinic_2026_12_dual_scenarios_end_to_end_traceability(
             obj_s2 = {o["name"]: int(o["numerator"]) for o in normal_s2["objectives"] if o["denominator"] == "1"}
             assert obj_s2["monthly_singles_spread"] == 0
             assert obj_s2["late_deficit_sum"] == 0
-            assert obj_s2["ac_deficit_sum"] == 0
+            assert obj_s2["ac_deviation_sum"] == 0
+            assert obj_s2["ac_excess_sum"] == 0
+            assert obj_s2["ac_deviation_squares"] == 0
             assert obj_s2["early_deficit_sum"] == 0
 
             # Verify 2026-12-25 has ZERO assignments and ZERO shortfalls (CPF-REQ-016)

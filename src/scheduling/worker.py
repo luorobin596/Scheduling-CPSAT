@@ -48,6 +48,7 @@ def _serialize_layers(layers) -> list[dict[str, Any]]:
                 "name": layer.name,
                 "status": layer.status,
                 "elapsedSeconds": round(float(layer.elapsed_seconds), 4),
+                **({"byBound": True} if layer.by_bound else {}),
             }
         )
     return result
@@ -89,6 +90,8 @@ def solve_run_worker(payload: Mapping[str, Any], event_queue: Any) -> None:
             total_budget_seconds=total_budget_seconds,
             per_attempt_seconds=per_attempt_seconds,
             on_progress=_on_progress,
+            joint=input_snapshot.get("modelVersion") in ("comfort-cpsat-v2", "comfort-cpsat-v3"),
+            ac_priority=input_snapshot.get("modelVersion") == "comfort-cpsat-v3",
         )
 
         diagnostics = _serialize_diagnostics(normal_res.diagnostics)
@@ -102,6 +105,13 @@ def solve_run_worker(payload: Mapping[str, Any], event_queue: Any) -> None:
             "layers": _serialize_layers(normal_res.layers),
         }
 
+        if normal_res.extra_info is not None:
+            solver_info["backfill"] = normal_res.extra_info
+            solver_info["normalStatus"] = normal_res.status
+            if normal_res.status == "OPTIMAL" and normal_res.extra_info[
+                "status"
+            ] not in ("OPTIMAL", "NOT_APPLICABLE"):
+                solver_info.update(status="FEASIBLE", stopReason="BACKFILL_TIME_LIMIT")
         if normal_res.status in ("OPTIMAL", "FEASIBLE"):
             normal_snapshot = freeze_normal_snapshot(
                 normal_res.month_input,
@@ -111,6 +121,7 @@ def solve_run_worker(payload: Mapping[str, Any], event_queue: Any) -> None:
                 substitution_needs=normal_res.substitution_needs,
                 proven_prefix=normal_res.proven_prefix,
                 saturday_pair_proven=normal_res.saturday_pair_proven,
+                ac_priority=normal_res.ac_priority,
             )
             normal_payload = serialize_normal_snapshot(
                 normal_res.month_input,
@@ -156,7 +167,8 @@ def solve_run_worker(payload: Mapping[str, Any], event_queue: Any) -> None:
             )
             final_stage = (
                 "ALL_LAYERS_PROVEN_OPTIMAL"
-                if normal_res.status == "OPTIMAL"
+                if solver_info["status"] == "OPTIMAL"
+                else "BACKFILL_TIME_LIMIT" if normal_res.status == "OPTIMAL"
                 else f"PARTIAL_PREFIX_{normal_res.proven_prefix}"
             )
             event_queue.put(

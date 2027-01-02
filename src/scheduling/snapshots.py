@@ -26,14 +26,14 @@ from .domain import (
 )
 from .rest import MonthInput, build_month_input
 from .scoring import (
-    OBJECTIVE_NAMES,
+    objective_names,
     compute_weekly_targets,
     extract_month_metrics,
     score as independent_score,
 )
 from .validation import final_violations, violations
 
-MODEL_VERSION = "comfort-cpsat-v1"
+MODEL_VERSION = "comfort-cpsat-v3"
 VALID_JOB_STATES = frozenset({"QUEUED", "RUNNING", "COMPLETED", "FAILED", "INTERRUPTED"})
 VALID_OUTCOMES = frozenset(
     {"SOLVED", "NO_SOLUTION_FOUND", "INFEASIBLE", "INVALID_INPUT", "MODEL_ERROR", "INTERNAL_ERROR"}
@@ -239,14 +239,15 @@ def serialize_normal_snapshot(
     solver_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize a verified Round-1 NormalSnapshot and its normalization context to JSON-ready dict."""
-    if len(normal_snapshot.score) != len(OBJECTIVE_NAMES):
-        raise ValueError(f"Expected {len(OBJECTIVE_NAMES)} objective components, got {len(normal_snapshot.score)}")
+    names = objective_names(normal_snapshot.ac_priority)
+    if len(normal_snapshot.score) != len(names):
+        raise ValueError(f"Expected {len(names)} objective components, got {len(normal_snapshot.score)}")
 
     wt = normal_snapshot.weekly_targets
     m = normal_snapshot.metrics
 
     objectives = []
-    for idx, (name, value) in enumerate(zip(OBJECTIVE_NAMES, normal_snapshot.score, strict=True), start=1):
+    for idx, (name, value) in enumerate(zip(names, normal_snapshot.score, strict=True), start=1):
         rat = _serialize_rational(value)
         objectives.append(
             {
@@ -296,6 +297,7 @@ def serialize_normal_snapshot(
                 else None
             ),
         },
+        **({"acPriority": True} if normal_snapshot.ac_priority else {}),
         "objectives": objectives,
         "provenPrefix": normal_snapshot.proven_prefix,
         "saturdayPairCount": normal_snapshot.saturday_pair_count,
@@ -330,12 +332,14 @@ def serialize_normal_snapshot(
 
 def deserialize_normal_snapshot(payload: Mapping[str, Any]) -> NormalSnapshot:
     """Losslessly reconstruct NormalSnapshot from persisted normal_json dict."""
+    ac_priority = _parse_strict_bool(payload.get("acPriority", False), field="acPriority")
+    names = objective_names(ac_priority)
     raw_objectives = payload["objectives"]
-    if len(raw_objectives) != len(OBJECTIVE_NAMES):
-        raise ValueError(f"Expected {len(OBJECTIVE_NAMES)} objectives, got {len(raw_objectives)}")
+    if len(raw_objectives) != len(names):
+        raise ValueError(f"Expected {len(names)} objectives, got {len(raw_objectives)}")
 
     score_items: list[int | Fraction] = []
-    for idx, (item, expected_name) in enumerate(zip(raw_objectives, OBJECTIVE_NAMES, strict=True), start=1):
+    for idx, (item, expected_name) in enumerate(zip(raw_objectives, names, strict=True), start=1):
         if _parse_strict_int(item["layer"], field=f"objectives[{idx - 1}].layer") != idx:
             raise ValueError(f"Objective layer mismatch at index {idx - 1}: {item['layer']}")
         if item["name"] != expected_name:
@@ -344,7 +348,7 @@ def deserialize_normal_snapshot(payload: Mapping[str, Any]) -> NormalSnapshot:
         score_items.append(_deserialize_score_value(item, field=f"objectives[{idx - 1}]"))
 
     proven_prefix = _parse_strict_int(payload["provenPrefix"], field="provenPrefix")
-    if not (0 <= proven_prefix <= len(OBJECTIVE_NAMES)):
+    if not (0 <= proven_prefix <= len(names)):
         raise ValueError(f"provenPrefix out of range: {proven_prefix}")
     saturday_pair_count = _parse_strict_int(payload["saturdayPairCount"], field="saturdayPairCount")
     saturday_pair_proven = _parse_strict_bool(payload["saturdayPairProven"], field="saturdayPairProven")
@@ -418,6 +422,7 @@ def deserialize_normal_snapshot(payload: Mapping[str, Any]) -> NormalSnapshot:
         weekly_targets=wt,
         metrics=metrics,
         score=tuple(score_items),
+        ac_priority=ac_priority,
         proven_prefix=proven_prefix,
         saturday_pair_count=saturday_pair_count,
         saturday_pair_proven=saturday_pair_proven,
@@ -698,13 +703,14 @@ def verify_normal_snapshot(month_input: MonthInput, normal_snapshot: NormalSnaps
         )
     )
 
-    if len(normal_snapshot.score) != len(OBJECTIVE_NAMES):
+    names = objective_names(normal_snapshot.ac_priority)
+    if len(normal_snapshot.score) != len(names):
         errors.append(
-            f"NORMAL_SCORE_LENGTH_MISMATCH: expected {len(OBJECTIVE_NAMES)}, got {len(normal_snapshot.score)}"
+            f"NORMAL_SCORE_LENGTH_MISMATCH: expected {len(names)}, got {len(normal_snapshot.score)}"
         )
-    if not (0 <= normal_snapshot.proven_prefix <= len(OBJECTIVE_NAMES)):
+    if not (0 <= normal_snapshot.proven_prefix <= len(names)):
         errors.append(f"NORMAL_PROVEN_PREFIX_OUT_OF_RANGE: {normal_snapshot.proven_prefix}")
-    if normal_snapshot.saturday_pair_proven and normal_snapshot.proven_prefix < len(OBJECTIVE_NAMES):
+    if normal_snapshot.saturday_pair_proven and normal_snapshot.proven_prefix < len(names):
         errors.append("NORMAL_SATURDAY_PAIR_PROVEN_REQUIRES_FULL_PREFIX")
 
     expected_closures = _derive_role_closures(verified_input)
@@ -737,7 +743,7 @@ def verify_normal_snapshot(month_input: MonthInput, normal_snapshot: NormalSnaps
                 normal_snapshot.virtual_assignments,
                 weekly_targets=expected_wt,
             )
-            expected_score = independent_score(expected_metrics)
+            expected_score = independent_score(expected_metrics, ac_priority=normal_snapshot.ac_priority)
         except (KeyError, ValueError) as exc:
             errors.append(f"NORMAL_METRICS_ERROR: {exc}")
         else:
@@ -765,6 +771,45 @@ def verify_normal_snapshot(month_input: MonthInput, normal_snapshot: NormalSnaps
             errors.append("NORMAL_TRACED_BACKFILL_FIELDS_FORBIDDEN")
 
     return tuple(dict.fromkeys(errors))
+
+
+def verify_protection(mi, normal, solver_info):
+    """Compare independently recomputed individual metrics to the frozen baseline."""
+    info = (solver_info or {}).get("backfill") or {}
+    if info.get("status") not in ("OPTIMAL", "PARTIAL"):
+        return ()
+    limits = info.get("protection", {})
+    expected = {
+        str(s)
+        for s, plan in mi.rest_plans.items()
+        if plan.personal_minutes >= plan.allowance_minutes
+    }
+    if set(limits) != expected:
+        return ("PROTECTED_STAFF_MISMATCH",)
+    metrics = normal.metrics
+    wt = normal.weekly_targets
+    sat = Counter(
+        a.staff_id for a in normal.actual_assignments if a.date.weekday() == 5
+    )
+    for i, sid in enumerate(wt.staff_ids):
+        if str(sid) not in expected:
+            continue
+        bound = limits[str(sid)]
+        if (
+            metrics.hours[i] < bound["minutes"]
+            or metrics.singles[i] > bound["singles"]
+            or sat[sid] > bound["saturday"]
+            or len(bound["weekly"]) != len(wt.weeks)
+        ):
+            return ("PROTECTED_MONTH_CHANGED",)
+        for w, (late, ac, early) in enumerate(bound["weekly"]):
+            if (
+                metrics.late[w][i] > late
+                or abs(metrics.ac[w][i] - wt.ac_targets[w][i]) > ac
+                or abs(metrics.early[w][i] - wt.early_targets[w][i]) > early
+            ):
+                return ("PROTECTED_WEEK_CHANGED",)
+    return ()
 
 
 def verify_final_snapshot(

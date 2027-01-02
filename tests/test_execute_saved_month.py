@@ -514,7 +514,8 @@ def test_real_spawn_solver_optimal_infeasible_feasible_and_timeout_outcomes(tmp_
         assert view1["jobState"] == "COMPLETED"
         assert view1["outcome"] == "SOLVED"
         assert view1["solverInfo"]["status"] == "OPTIMAL"
-        assert view1["provenPrefixLength"] == 19
+        assert view1["inputSnapshot"]["modelVersion"] == "comfort-cpsat-v3"
+        assert view1["provenPrefixLength"] == len(view1["solution"]["normal"]["objectives"]) == 17
         assert view1["stopReason"] == "ALL_LAYERS_PROVEN_OPTIMAL"
         assert view1["hasNormalCheckpoint"] is True
         assert view1["hasFinalSolution"] is True

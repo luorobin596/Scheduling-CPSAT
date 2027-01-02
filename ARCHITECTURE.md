@@ -39,7 +39,7 @@ flowchart TB
         Runner["RunExecutor · 純事件驅動登入優先認領（閒置零 SQL、指數退避）、budgetMs+15s 硬超時看門狗、stop(drain_timeout=60s) 優雅排空與獨立驗證"]
         ReportSvc["ReportService · 凍結版報告資料與列印友善 Jinja2 HTML（Header/Meta CSP 分離）"]
         DelivSvc["DeliveryService · 僅開關啟用時啟動、已登入專用冪等寄送與待寄取消"]
-        Worker["Spawn 子行程 · num_search_workers=1 整月十九順位最佳化與雙層動態回補"]
+        Worker["Spawn 子行程 · num_search_workers=1 整月分層順位（v3 十七項，舊版十九項）最佳化與雙層動態回補"]
         Repo["create_repository() · 共用 storage_shared.py，依 DATABASE_URL 切換 PostgresRepository 或 SQLite Repository"]
         GuestRAM["EphemeralGuestStore · 分頁專屬記憶體暫存（零 DB 寫入、心跳 30s／最大 300s 逾時清理、同 IP 活躍限制）"]
         DB[("託管 PostgreSQL（Neon Free/Launch，pg_migrations TEXT+TIMESTAMPTZ）或本機 SQLite v1–v8")]
@@ -66,7 +66,7 @@ flowchart TB
     end
     subgraph Core["現況 · 後端運算與獨立驗證"]
         Normal["月份輸入展開、個人容量、預排休與正常班可行性"]
-        Rank["整月十九順位最佳化、週六配對與雙層動態回補"]
+        Rank["聯合預排休與正常班分層順位（v3 十七項，舊版十九項）、週六配對、v3 依 Leximin 公平回補、雙節決勝"]
         Check["依原始設定獨立檢核正常／最終指派與指標"]
         Staffing["依實際開班、逐班需求與每日班數推算不同正職下限"]
         Normal --> Staffing
@@ -151,10 +151,12 @@ Scheduling-CPSAT/
 │   ├── rest.py              個人容量與預排休
 │   ├── normal.py            正常班可行性模型
 │   ├── staffing.py          每日不同正職下限推算與舊版明示需求讀取
-│   ├── solver.py            整月與有限候選的十九順位分層最佳化與週六配對（num_search_workers=1）
+│   ├── solver.py            整月與有限候選的分層順位（v3 十七項，舊版十九項）分層最佳化與週六配對（num_search_workers=1）
+│   ├── bounds.py            正常班各順位的數學下界與 Leximin 逐項上界
+│   ├── joint.py             鎖定正常分數與個人保障後，聯合調整日期與回補分配
 │   ├── backfill.py          正常快照凍結、雙層動態回補與正常／最終統計
 │   ├── exact_ratio.py       精確比例的整數編碼
-│   ├── scoring.py           週目標推導、月指標抽取與十九分量獨立評分
+│   ├── scoring.py           週目標推導、月指標抽取與依版本獨立評分
 │   ├── validation.py        正常與回補兩階段指派之獨立硬條件與指標檢核
 │   ├── snapshots.py         不可變輸入快照、兩輪快照無損序列化與純 Python 獨立驗證
 │   ├── storage_common.py    儲存層共用例外、UUID 正規化、NUL 字元拒收與確定性 JSON 雜湊
@@ -187,7 +189,7 @@ Scheduling-CPSAT/
 ├── tests/                   契約、PostgreSQL 16 等價與閒置／排空、分離儲存、OAuth／刪帳、安全維運、求解、跨規模人力認證、報告與寄送測試
 │   ├── browser/             Playwright 瀏覽器操作與 E2E 驗收
 │   └── fixtures/            人工可核對的案例
-├── validation/              獨立的環境與數值界限實驗
+├── validation/              獨立的環境、數值界限實驗與跨人力情境量測（benchmark_staffing.py、compare_patterns.py）
 ├── data/                    本機執行資料，Git 已忽略
 ├── .python-version          Python 執行版本
 ├── pyproject.toml           PEP 517 hatchling 建置設定與鎖版依賴（含 psycopg[binary,pool]、uvicorn）

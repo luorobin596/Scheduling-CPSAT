@@ -18,7 +18,7 @@ from typing import Any
 
 from scheduling.backfill import MonthScheduleResult
 from scheduling.contracts import Configuration, IndependentSlot
-from scheduling.scoring import OBJECTIVE_NAMES, score as independent_score
+from scheduling.scoring import objective_names, score as independent_score
 from scheduling.snapshots import verify_final_snapshot
 from tests.conftest import uid
 
@@ -602,9 +602,9 @@ def verify_feasible_result(res: MonthScheduleResult, case_id: str) -> dict[str, 
     ind_errors = verify_final_snapshot(res.month_input, ns, fs)
     assert ind_errors == (), f"{case_id} independent verify_final_snapshot failed: {ind_errors[:5]}"
 
-    # Exact 19-layer score parity
-    recomputed = independent_score(ns.metrics)
-    assert recomputed == ns.score, f"{case_id} 19-layer score mismatch"
+    # Exact objective score parity
+    recomputed = independent_score(ns.metrics, ac_priority=ns.ac_priority)
+    assert recomputed == ns.score, f"{case_id} objective score mismatch"
 
     # Backfill non-regression
     norm_s, tot = compute_shortfall(res.month_input.config, res.month_input.days, ns.actual_assignments, ns.role_closures)
@@ -617,12 +617,13 @@ def verify_feasible_result(res: MonthScheduleResult, case_id: str) -> dict[str, 
     early_def = sum_deficit(ns.metrics.early, ns.metrics.early_targets)
     assert int(ns.score[6]) == late_def, f"{case_id} L07 mismatch"
     assert int(ns.score[8]) == ac_dev, f"{case_id} L09 two-sided AC mismatch"
-    assert int(ns.score[13]) == early_def, f"{case_id} L14 mismatch"
+    assert int(ns.score[11 if ns.ac_priority else 13]) == early_def, f"{case_id} early deficit mismatch"
 
     final_hours = sorted(s.final_minutes / 60.0 for s in fs.staff_summaries)
     min_h = round(final_hours[0], 2) if final_hours else 0.0
     max_h = round(final_hours[-1], 2) if final_hours else 0.0
-    next_layer = OBJECTIVE_NAMES[ns.proven_prefix] if ns.proven_prefix < len(OBJECTIVE_NAMES) else "ALL_19_PROVEN"
+    names = objective_names(ns.ac_priority)
+    next_layer = names[ns.proven_prefix] if ns.proven_prefix < len(names) else f"ALL_{len(names)}_PROVEN"
 
     return {
         "proven_prefix": ns.proven_prefix,
