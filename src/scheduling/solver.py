@@ -271,8 +271,8 @@ class _ObjectiveBuilder:
             )
             self.last_dispersion_handle = None
         all_weekly_singles = [v for row in weekly_singles for v in row]
-        deviation, squares = self.deviations(ac_vars, ac_targets)
         if ac_priority:
+            deviation, squares = self.deviations(ac_vars, ac_targets)
             # 2 max(0, d) = |d| + d. Reuse the deviation sum instead
             # of adding a max constraint for each person-week.
             signed = [actual - target
@@ -283,12 +283,14 @@ class _ObjectiveBuilder:
             ac_objectives = [deviation, excess, squares]
         else:
             ac_ranges = [self.spread(row) for row in ac_vars]
-            ac_objectives = [
-                deviation, squares,
-                self.maximum(ac_ranges, "maximum_ac_spread"),
-                self.add_sum(ac_ranges, "ac_spreads"),
-                self.add_sum((self.dispersion(row) for row in ac_vars), "ac_dispersions"),
-            ]
+            # Preserve variable construction order for reproducible v1 searches.
+            def legacy_ac_objectives():
+                return [
+                    *self.deviations(ac_vars, ac_targets),
+                    self.maximum(ac_ranges, "maximum_ac_spread"),
+                    self.add_sum(ac_ranges, "ac_spreads"),
+                    self.add_sum((self.dispersion(row) for row in ac_vars), "ac_dispersions"),
+                ]
         other_ranges = [self.spread(row) for row in other_rows]
         raw_objectives: list[cp_model.IntVar | list[cp_model.IntVar]] = [
             self.spread(monthly_singles),
@@ -298,7 +300,7 @@ class _ObjectiveBuilder:
             self.maximum(all_weekly_singles, "maximum_singles"),
             self.add_sum((self.squared(v) for v in all_weekly_singles), "weekly_single_squares"),
             *self.deficits(late_vars, late_targets),
-            *ac_objectives,
+            *(ac_objectives if ac_priority else legacy_ac_objectives()),
             *self.deficits(early_vars, early_targets),
             self.maximum(other_ranges, "maximum_other_spread"),
             self.add_sum(other_ranges, "other_spreads"),

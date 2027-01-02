@@ -781,7 +781,9 @@ def solve_full_month(
 
     normal_res = optimize_normal_month(
         config,
-        joint=candidate_rest_combinations is None,
+        # The public Phase 1 default is the certified fixed-rest 19-layer
+        # model. Opt into v3 (joint dates + AC priority) as a unit.
+        joint=ac_priority and candidate_rest_combinations is None,
         ac_priority=ac_priority,
         policy=policy,
         seed=seed,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from itertools import combinations, product
 from math import comb, isfinite, prod
@@ -569,6 +569,7 @@ def _analyze_day_supply_demand(
     rests_today: frozenset[UUID],
     max_shifts: int,
     check_excess_staff: bool,
+    optional_rests: frozenset[UUID] = frozenset(),
 ) -> list[InfeasibilityDiagnostic]:
     """Check actionable daily supply/demand infeasibility (CPF-REQ-030)."""
     if not day.open_shifts:
@@ -721,7 +722,7 @@ def _analyze_day_supply_demand(
             )
 
     if check_excess_staff:
-        active_staff_count = len(staff_shifts)
+        active_staff_count = len(staff_shifts.keys() - optional_rests)
         if active_staff_count > max_slots_total:
             diags.append(
                 InfeasibilityDiagnostic(
@@ -748,14 +749,31 @@ def _analyze_attempt_supply_demand(
     rests_by_staff: Mapping[UUID, tuple[date, ...]],
     role_closures: Sequence[RoleClosureRecord],
     max_shifts: int,
+    *,
+    joint: bool = False,
 ) -> tuple[InfeasibilityDiagnostic, ...]:
     closed_by_date: dict[date, set[tuple[UUID, UUID]]] = defaultdict(set)
     for rc in role_closures:
         closed_by_date[rc.date].add((rc.shift_id, rc.role_id))
     found: list[InfeasibilityDiagnostic] = []
     for day in month_input.days:
+        optional_rests = frozenset()
         if not day.counts_for_month_metrics:
-            continue
+            if not joint or day.virtual_weekly is None:
+                continue
+            # Virtual calendar padding has no pre-rest decisions.
+            day = replace(day, open_shifts=day.weekly_pattern_open_shifts,
+                          available=day.weekly_pattern_available, fixed=day.weekly_pattern_fixed,
+                          off={}, required={})
+            _, closures, _, _, _ = _analyze_day_substitutions(
+                config=month_input.config, day_date=day.date, available=day.available,
+                off={}, required={}, fixed=day.fixed, rests_today=frozenset(), max_shifts=max_shifts)
+            closed_by_date[day.date].update((c.shift_id, c.role_id) for c in closures)
+        elif joint:
+            # A shortage must hold even with everyone present. For excess,
+            # count only people who cannot take a system rest on this date.
+            optional_rests = frozenset(sid for sid, plan in month_input.rest_plans.items()
+                                       if plan.rest_dates and day.date in plan.candidate_dates)
         rests_today = frozenset(sid for sid, dates in rests_by_staff.items() if day.date in dates)
         found.extend(
             _analyze_day_supply_demand(
@@ -765,6 +783,7 @@ def _analyze_attempt_supply_demand(
                 rests_today=rests_today,
                 max_shifts=max_shifts,
                 check_excess_staff=True,
+                optional_rests=optional_rests,
             )
         )
     return tuple(found)
@@ -996,7 +1015,7 @@ def solve_legal_normal_month(
             proved_infeasible_sigs.add(_rest_signature(combo))
             attempt_diags = (
                 built.diagnostics
-                or (not joint and _analyze_attempt_supply_demand(attempt_input, combo, built.role_closures, max_shifts))
+                or _analyze_attempt_supply_demand(attempt_input, combo, built.role_closures, max_shifts, joint=joint)
                 or (
                     InfeasibilityDiagnostic(
                         code="HARD_CONSTRAINTS_INFEASIBLE",

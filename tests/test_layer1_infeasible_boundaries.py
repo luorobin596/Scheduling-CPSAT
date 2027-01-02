@@ -65,10 +65,13 @@ def _record(
 
 
 @pytest.mark.parametrize(("case_id", "n", "staff"), [("L1-01a", 2, 4), ("L1-01b", 3, 6)])
-def test_l1_01_saturday_overstaffed(l1_records, case_id, n, staff):
+@pytest.mark.parametrize("ac_priority", [False, True])
+def test_l1_01_saturday_overstaffed(ac_priority, l1_records, case_id, n, staff):
+    if ac_priority:
+        l1_records = []  # Keep the legacy certification report one row per case.
     cfg = _base_ortho_config(n=n, staff_count=staff, leave_days=0)
     t0 = time.monotonic()
-    res = solve_full_month(cfg, seed=0, total_budget_seconds=10.0)
+    res = solve_full_month(cfg, ac_priority=ac_priority, seed=0, total_budget_seconds=10.0)
     dt = time.monotonic() - t0
     codes = [d.code for d in res.diagnostics]
     has_date = any(d.code == "DAILY_CAPACITY_EXCEEDED_BY_STAFF" and d.date is not None for d in res.diagnostics)
@@ -94,13 +97,16 @@ def test_l1_01_saturday_overstaffed(l1_records, case_id, n, staff):
     assert ok, f"{case_id} failed: status={res.status} dt={dt:.2f}s codes={codes}"
 
 
-def test_l1_02_low_staff_leave_overlap_shortage(l1_records):
+@pytest.mark.parametrize("ac_priority", [False, True])
+def test_l1_02_low_staff_leave_overlap_shortage(ac_priority, l1_records):
+    if ac_priority:
+        l1_records = []  # Keep the legacy certification report one row per case.
     cfg = _base_ortho_config(n=2, staff_count=3, leave_days=0)
     # 2 of 3 staff take full leave on 2026-12-08 (Tue) -> 1 left, max 2 shifts < 3 minimumFullTime
     cfg["requests"][0]["days"] = [{"date": "2026-12-08", "kind": "FULL_OFF", "offShiftIds": []}]
     cfg["requests"][1]["days"] = [{"date": "2026-12-08", "kind": "FULL_OFF", "offShiftIds": []}]
     t0 = time.monotonic()
-    res = solve_full_month(cfg, seed=0, total_budget_seconds=10.0)
+    res = solve_full_month(cfg, ac_priority=ac_priority, seed=0, total_budget_seconds=10.0)
     dt = time.monotonic() - t0
     codes = [d.code for d in res.diagnostics]
     has_date = any(
@@ -128,13 +134,16 @@ def test_l1_02_low_staff_leave_overlap_shortage(l1_records):
     assert ok, f"L1-02 failed: status={res.status} dt={dt:.2f}s codes={codes}"
 
 
-def test_l1_03_daily_distinct_minimum_shortage(l1_records):
+@pytest.mark.parametrize("ac_priority", [False, True])
+def test_l1_03_daily_distinct_minimum_shortage(ac_priority, l1_records):
+    if ac_priority:
+        l1_records = []  # Keep the legacy certification report one row per case.
     cfg = _base_ortho_config(n=3, staff_count=4, leave_days=0)
     # 3 of 4 staff take full leave on 2026-12-10 -> only 1 distinct ortho staff < dailyDistinctMinimums=2
     for i in (0, 1, 2):
         cfg["requests"][i]["days"] = [{"date": "2026-12-10", "kind": "FULL_OFF", "offShiftIds": []}]
     t0 = time.monotonic()
-    res = solve_full_month(cfg, seed=0, total_budget_seconds=10.0)
+    res = solve_full_month(cfg, ac_priority=ac_priority, seed=0, total_budget_seconds=10.0)
     dt = time.monotonic() - t0
     codes = [d.code for d in res.diagnostics]
     has_distinct = any(
@@ -249,7 +258,10 @@ def test_l1_06_unsupported_excess_regular_closures(l1_records):
     assert ok, f"L1-06 failed: rejected={rejected} code={code} dt={dt:.2f}s"
 
 
-def test_l1_07_unqualified_role_minimum_shortage(l1_records):
+@pytest.mark.parametrize("ac_priority", [False, True])
+def test_l1_07_unqualified_role_minimum_shortage(ac_priority, l1_records):
+    if ac_priority:
+        l1_records = []  # Keep the legacy certification report one row per case.
     cfg = _base_ortho_config(n=3, staff_count=5, leave_days=0)
     # Add peds role with minimumFullTime=1 on Mon C, but NO staff has ROLE_PEDS qualification
     cfg["roles"].append({"roleId": ROLE_PEDS, "name": "小兒", "weeklyOpen": [{"weekday": 1, "shiftIds": [SHIFT_C]}]})
@@ -264,7 +276,7 @@ def test_l1_07_unqualified_role_minimum_shortage(l1_records):
         }
     )
     t0 = time.monotonic()
-    res = solve_full_month(cfg, seed=0, total_budget_seconds=10.0)
+    res = solve_full_month(cfg, ac_priority=ac_priority, seed=0, total_budget_seconds=10.0)
     dt = time.monotonic() - t0
     codes = [d.code for d in res.diagnostics]
     has_slot = any(
