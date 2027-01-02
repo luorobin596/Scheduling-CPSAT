@@ -386,62 +386,21 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build before creating credentials
+        run: docker build --platform linux/amd64 -t clinic:release .
 
-      - name: Authenticate to Google Cloud with Workload Identity Federation
-        uses: google-github-actions/auth@v3
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
-      - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v3
-        with:
           project_id: ${{ vars.GCP_PROJECT_ID }}
-
-      - name: Configure Artifact Registry Docker authentication
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Publish and deploy by digest
         env:
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
           REGION: ${{ vars.GCP_REGION }}
-        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-
-      - name: Build and push the commit image
-        id: image
-        env:
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          REGION: ${{ vars.GCP_REGION }}
-        run: |
-          set -euo pipefail
-          image="${REGION}-docker.pkg.dev/${PROJECT_ID}/clinic/app:${GITHUB_SHA}"
-          docker build --platform linux/amd64 -t "$image" .
-          docker push "$image"
-          digest="$(gcloud artifacts docker images describe "$image" \
-            --project="$PROJECT_ID" \
-            --format='value(image_summary.fully_qualified_digest)')"
-          test -n "$digest"
-          echo "image=$digest" >> "$GITHUB_OUTPUT"
-
-      - name: Update Cloud Run Job and services
-        env:
-          PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-          REGION: ${{ vars.GCP_REGION }}
-          IMAGE: ${{ steps.image.outputs.image }}
-        run: |
-          set -euo pipefail
-          gcloud run jobs update clinic-solver \
-            --project="$PROJECT_ID" --region="$REGION" --image="$IMAGE"
-          gcloud run services update clinic-guest \
-            --project="$PROJECT_ID" --region="$REGION" --image="$IMAGE"
-          gcloud run services update clinic-api \
-            --project="$PROJECT_ID" --region="$REGION" --image="$IMAGE"
-
-      - name: Verify public readiness through Cloudflare
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 18); do
-            if curl --fail --silent --show-error https://clinicfairshift.com/readyz; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "The public readiness check did not return HTTP 200." >&2
-          exit 1
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/deploy-cloud-run.sh

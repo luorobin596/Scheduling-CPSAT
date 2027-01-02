@@ -28,3 +28,4 @@ test-results/
 **/.DS_Store
 docker-compose.yml
 Caddyfile
+**/gha-creds-*.json
