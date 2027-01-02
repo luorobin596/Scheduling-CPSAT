@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   web-build:
@@ -369,3 +369,38 @@ jobs:
           curl -fsS -H "Cookie: scheduling_session=${SESSION_TOKEN}" "http://127.0.0.1:18000/api/reports/${REPORT_ID}" | grep -q '甲員'
           WS_COUNT=$(docker exec ci-sched-pg psql -U sched -d scheduling -tAc "SELECT count(*) FROM workspaces WHERE kind='LOCAL';")
           test "$WS_COUNT" -eq 1
+
+  deploy-cloud-run:
+    name: Deploy Cloud Run (main only)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - web-build
+      - security-audit
+      - backend-and-smoke
+      - browser-e2e
+      - postgres-contract
+      - docker-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build before creating credentials
+        run: docker build --platform linux/amd64 -t clinic:release .
+
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Publish and deploy by digest
+        env:
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/deploy-cloud-run.sh

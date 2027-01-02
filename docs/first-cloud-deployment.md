@@ -578,3 +578,19 @@ gcloud run services update clinic-api --region "$REGION" --image "$IMAGE"
 | 驗收結果、異常與回滾紀錄 | |
 
 延伸參考：[技術部署手冊](cloud-run-deployment.md) · [環境變數清單](../.env.example) · [備份設定](../.env.backup.example) · [Cloud Run 自訂網域選項](https://cloud.google.com/run/docs/mapping-custom-domains) · [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/get-started/) · [Neon 連線設定](https://neon.com/docs/connect/connect-from-any-app)
+
+### GitHub Actions 自動部署及部分失敗回復
+
+合併前確認 GitHub Variables 已設定 GCP_PROJECT_ID、GCP_REGION、GCP_WIF_PROVIDER、GCP_SERVICE_ACCOUNT。WIF 限定本庫及擁有者數字 ID、main push 和 .github/workflows/ci.yml。部署帳號只在三個目標有 Run Developer，在 clinic 映像庫有 Writer，能使用三個執行帳號，專案授予 run.operations.get。保護 main 和 workflow 修改權限。
+
+main push 通過六項 CI 後重新建置並發布。只支援固定 digest、服務 100% 流量跟隨最新版。Actions Summary 的 Before deployment 保存三個原映像和服務 revision。更新後檢查 Ready、映像和服務流量，再查公開 /readyz。首次部署須另外以假資料實測登入排班及已啟用的訪客流程。Job Ready 只代表設定就緒。
+
+若中途失敗，暫停新部署與送單，等執行中的工作結束。逐一核對 Cloud Run 實際映像與 Summary（含失敗的目標），確認舊程式相容目前資料庫。由操作員在 Cloud Shell 設定 PROJECT、REGION，將以下 OLD_* 變數分別填入 Before deployment 的完整映像網址。僅執行已變更目標的指令，每步確認成功才繼續。
+
+```bash
+gcloud run jobs update clinic-solver --project="$PROJECT" --region="$REGION" --image="${OLD_SOLVER:?}"
+gcloud run services update clinic-guest --project="$PROJECT" --region="$REGION" --image="${OLD_GUEST:?}"
+gcloud run services update clinic-api --project="$PROJECT" --region="$REGION" --image="${OLD_API:?}"
+```
+
+確認三個目標 Ready、兩個服務流量和公開 /readyz，再驗證登入及排班後恢復送單。回復映像不會還原資料庫。若執行被取消導致摘要缺漏，先查 Cloud Run 修訂版本及上次成功部署紀錄。
