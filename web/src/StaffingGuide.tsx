@@ -148,7 +148,7 @@ export function StaffingGuide() {
                 <strong>請假週自動換算</strong>：當員工該週有個人排休或系統預排休時，系統依該員當週剩餘合法可排機會自動調降個人目標（例如可排 4／3／2／1 日時，晚班目標依序為 3／3／2／1、早班為 1／0／0／0），達成換算後目標即視為達標。
               </li>
               <li>
-                <strong>雙向 AC 偏差檢核</strong>：AC 不僅不可少排，亦不允許為求平均而全員多排 2 AC，認證測試檢核 <code>|實際 AC − 目標 AC| = 0</code>。
+                <strong>AC 週目標</strong>　新版先減少全體偏差，總偏差相同時優先減少超額，最後分散偏差。若目標為 1 次，其他條件相同時，0 次優先於 2 次。
               </li>
             </ul>
           </div>
@@ -157,6 +157,7 @@ export function StaffingGuide() {
 
       <section className="guide-card" aria-labelledby="guide-table-heading">
         <h2 id="guide-table-heading">二、各規模建議人數與系統保證分區對照表</h2>
+        <p>以下認證與耗時資料來自舊版 19 層模型。新版採 17 層，尚待重新驗證各人力情境。</p>
         <div className="guide-zone-legend" aria-label="保證分區說明">
           <span className="guide-badge guide-badge-CERTIFIED">對外保證達標區</span>
           <span>
@@ -220,13 +221,13 @@ export function StaffingGuide() {
           </div>
 
           <div className="guide-note-item">
-            <h3>2. 人數非線性增加與現行 19 層收斂邊界</h3>
+            <h3>2. 人數非線性增加與舊版 19 層收斂邊界</h3>
             <ul>
               <li>
                 <strong>每多 1 人需求約增 1.7 位正職</strong>：因每週需求人次為 <code>17N − 1</code>，而一位正職每週最多供給 10 個班，擴大門診規模時所需人力並非 1:1 線性增加。
               </li>
               <li>
-                <strong>現行求解收斂邊界（L18–L19）</strong>：對外保證達標區在自動化測試中已穩定證明前 17 層最優（涵蓋單節公平、工時達成率公平、晚班、雙向 AC、早班與 BC／AB 每週極差）；第 18 層（其餘班型多週平方離散總和）與第 19 層（全體月單節總和）為現行單執行緒求解器已知瓶頸，不影響合規性與週目標達標。
+                <strong>舊版求解收斂邊界（L18–L19）</strong>：對外保證達標區在自動化測試中已穩定證明前 17 層最優（涵蓋單節公平、工時達成率公平、晚班、雙向 AC、早班與 BC／AB 每週極差）；第 18 層（其餘班型多週平方離散總和）與第 19 層（全體月單節總和）為舊版單執行緒求解器已知瓶頸，不影響合規性與週目標達標。
               </li>
               <li>
                 <strong>未納入兒童班等額外獨立職務</strong>：上表僅以單一主要職務（如骨科）估算；若診所另有兒童班等獨立開班職務，所需正職與兼職人力須另外加上對應班數（現行 <code>N = 3／5 位＋兒童 4 固定班</code> 已獨立納入對外保證認證區）。

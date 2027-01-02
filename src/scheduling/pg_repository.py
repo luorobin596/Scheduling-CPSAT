@@ -49,6 +49,7 @@ from .snapshots import (
     serialize_final_snapshot,
     serialize_normal_snapshot,
     verify_final_snapshot,
+    verify_protection,
     verify_normal_snapshot,
 )
 from .storage_shared import (
@@ -1229,6 +1230,8 @@ class PostgresRepository(QuotaMixin):
         progress: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         errors = verify_final_snapshot(month_input, normal_snapshot, final_snapshot)
+        if not errors:
+            errors = verify_protection(month_input, normal_snapshot, solver_info)
         if errors:
             raise SnapshotValidationError(errors)
 

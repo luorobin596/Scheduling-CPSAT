@@ -207,6 +207,7 @@ def _add_day_model(
     fixed: Sequence[Fixed],
     rests_today: frozenset[UUID],
     max_shifts: int,
+    rest_vars: dict | None = None,
 ) -> tuple[list[RoleClosureRecord], list[SubstitutionNeed], list[InfeasibilityDiagnostic]]:
     shifts = {s.shift_id: s for s in config.shifts}
     unavailable_fixed, closures, sub_needs, diagnostics, _ = _analyze_day_substitutions(
@@ -262,7 +263,10 @@ def _add_day_model(
             continue
         work = staff_work[person]
         if work:
-            model.add_linear_constraint(sum(v for _, v in work), 1, max_shifts)
+            total = sum(v for _, v in work)
+            rest = (rest_vars or {}).get((person, day_date), 0)
+            model.add(total >= 1 - rest)
+            model.add(total <= max_shifts * (1 - rest))
         # CPF-REQ-007: at most one role per person per shift; CPF-REQ-005: no overlapping shifts.
         seen_shifts = {sh for sh, _ in work}
         for sh in seen_shifts:
@@ -360,7 +364,24 @@ def normal(config: Configuration, days: Sequence[Day], rests: Mapping[UUID, Sequ
     return [row for row, var in variables.items() if solver.value(var)]
 
 
-def build_normal_month(month_input: MonthInput, *, include_virtual_weekly: bool = True) -> BuiltNormalMonth:
+def selected_input(mi, rest_vars, solver):
+    if not rest_vars:
+        return mi
+    return mi.with_rest_selection(
+        selected_rests={
+            sid: tuple(
+                d for d in plan.candidate_dates if solver.value(rest_vars[sid, d])
+            )
+            if plan.rest_dates
+            else ()
+            for sid, plan in mi.rest_plans.items()
+        }
+    )
+
+
+def build_normal_month(
+    month_input: MonthInput, *, include_virtual_weekly: bool = True, rest_vars=None
+) -> BuiltNormalMonth:
     """Build full-month normal CP-SAT model separating actual in-month days and virtual weekly-pattern days."""
     model = cp_model.CpModel()
     actual_vars: dict[Assignment, cp_model.IntVar] = {}
@@ -371,6 +392,14 @@ def build_normal_month(month_input: MonthInput, *, include_virtual_weekly: bool 
 
     max_shifts = month_input.policy["dailyRules"]["maxShifts"]
     rests_map = {sid: plan.rest_dates for sid, plan in month_input.rest_plans.items()}
+
+    if rest_vars is not None:
+        rests_map = {}
+        for sid, plan in month_input.rest_plans.items():
+            if plan.rest_dates:
+                for d in plan.candidate_dates:
+                    rest_vars[sid, d] = model.new_bool_var("pre_rest")
+                model.add(sum(rest_vars[sid, d] for d in plan.candidate_dates) == len(plan.rest_dates))
 
     for day in month_input.days:
         if day.counts_for_month_metrics:
@@ -386,6 +415,7 @@ def build_normal_month(month_input: MonthInput, *, include_virtual_weekly: bool 
                 off=day.off,
                 required=day.required,
                 fixed=day.fixed,
+                rest_vars=rest_vars,
                 rests_today=rests_today,
                 max_shifts=max_shifts,
             )
@@ -788,6 +818,7 @@ def solve_legal_normal_month(
     clock: Callable[[], float] = monotonic,
     deadline: float | None = None,
     on_attempt: Callable[[int], None] | None = None,
+    joint: bool = False,
 ) -> NormalMonthResult:
     """Solve legal normal-month feasibility across pre-rest combinations within a shared deadline."""
     if max_attempts <= 0:
@@ -848,6 +879,10 @@ def solve_legal_normal_month(
         candidate_rest_combinations=candidate_rest_combinations,
     )
 
+    if joint:
+        total_combinations = 1
+        combo_iter = iter([(seed, base_input, {}, True)])
+
     for attempt_idx, (attempt_seed, attempt_input, combo, is_final_known) in enumerate(combo_iter):
         now = clock()
         remaining = deadline - now
@@ -858,7 +893,8 @@ def solve_legal_normal_month(
             on_attempt(attempt_idx + 1)
 
         last_input = attempt_input
-        built = build_normal_month(attempt_input)
+        rest_vars = {} if joint else None
+        built = build_normal_month(attempt_input, rest_vars=rest_vars)
         last_closures = built.role_closures
         last_sub_needs = built.substitution_needs
 
@@ -893,6 +929,11 @@ def solve_legal_normal_month(
         solver = cp_model.CpSolver()
         solver.parameters.num_search_workers = 1
         attempt_limit = remaining if (total_combinations == 1 or is_final_known) else min(per_attempt_seconds, remaining)
+        if joint:
+            attempt_limit = deadline - clock()
+            if attempt_limit <= 0:
+                timed_out = True
+                break
         solver.parameters.max_time_in_seconds = max(0.001, attempt_limit)
         status = solver.solve(built.model)
         elapsed = max(0.0, clock() - now)
@@ -910,6 +951,10 @@ def solve_legal_normal_month(
                     key=lambda r: (r.date, str(r.shift_id), str(r.role_id), str(r.staff_id)),
                 )
             )
+            if joint:
+                attempt_input = selected_input(attempt_input, rest_vars, solver)
+                combo = {sid: plan.rest_dates for sid, plan in attempt_input.rest_plans.items()}
+                built = build_normal_month(attempt_input)
             v_errors = tuple(
                 violations(
                     attempt_input.config,
@@ -951,12 +996,12 @@ def solve_legal_normal_month(
             proved_infeasible_sigs.add(_rest_signature(combo))
             attempt_diags = (
                 built.diagnostics
-                or _analyze_attempt_supply_demand(attempt_input, combo, built.role_closures, max_shifts)
+                or (not joint and _analyze_attempt_supply_demand(attempt_input, combo, built.role_closures, max_shifts))
                 or (
                     InfeasibilityDiagnostic(
                         code="HARD_CONSTRAINTS_INFEASIBLE",
                         rule_id="CPF-REQ-004",
-                        message="此組預排休方案無法滿足硬條件",
+                        message="所有預排休組合均無法滿足硬條件" if joint else "此組預排休方案無法滿足硬條件",
                     ),
                 )
             )

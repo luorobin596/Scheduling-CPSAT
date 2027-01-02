@@ -692,9 +692,19 @@ export function ScheduleView({initialRunId, urlMonth, onNavigate}: Props) {
               版本：<code>{activeDetail.runId}</code> · 設定快照：
               <code>{activeDetail.configurationId ?? activeDetail.inputHash.slice(0, 12)}</code> ·{" "}
               {outcomeLabel(activeDetail.outcome, activeDetail.solverInfo?.status)}（已證明前綴{" "}
-              {activeDetail.provenPrefixLength} / 19） · 日期範圍：{model.firstDate} 至 {model.lastDate}（共{" "}
+              {activeDetail.provenPrefixLength} / {activeDetail.inputSnapshot?.modelVersion === "comfort-cpsat-v3" ? 17 : 19}） · 日期範圍：{model.firstDate} 至 {model.lastDate}（共{" "}
               {model.rows.length} 天）
             </p>
+            {activeDetail.solverInfo?.backfill && (
+              <p className="schedule-meta">
+                回補最佳化 · {({
+                  OPTIMAL: "已在正常班與個人保障條件下證明最優",
+                  PARTIAL: "未完成全部證明，保留可行結果",
+                  SKIPPED: "未進入聯合回補，採用快速回補",
+                  NOT_APPLICABLE: "本月無系統預排休",
+                } as Record<string, string>)[activeDetail.solverInfo.backfill.status]}
+              </p>
+            )}
             <p className="readonly-notice">
               第一版班表為唯讀檢視，兼職欄保留空白並於下方列出待兼職補足名額，不提供人工改班或覆寫。
             </p>

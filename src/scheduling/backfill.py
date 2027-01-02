@@ -261,6 +261,7 @@ def freeze_normal_snapshot(
     substitution_needs: Sequence[SubstitutionNeed] = (),
     proven_prefix: int = 0,
     saturday_pair_proven: bool = False,
+    ac_priority: bool = False,
 ) -> NormalSnapshot:
     """Validate and freeze an immutable Round-1 NormalSnapshot before any backfill mutates working counters."""
     config = month_input.config
@@ -284,7 +285,7 @@ def freeze_normal_snapshot(
     normal_metrics, normal_sat_pairs = extract_month_metrics(
         month_input, normal_actual, normal_virtual, weekly_targets=wt
     )
-    normal_score = independent_score(normal_metrics)
+    normal_score = independent_score(normal_metrics, ac_priority=ac_priority)
     normal_traced = _trace_normal_assignments(month_input, normal_actual)
     resolved_closures = _derive_role_closures(month_input) if role_closures is None else tuple(role_closures)
     return NormalSnapshot(
@@ -297,6 +298,7 @@ def freeze_normal_snapshot(
         proven_prefix=proven_prefix,
         saturday_pair_count=normal_sat_pairs,
         saturday_pair_proven=saturday_pair_proven,
+        ac_priority=ac_priority,
         role_closures=resolved_closures,
         substitution_needs=tuple(substitution_needs),
     )
@@ -312,7 +314,10 @@ def backfill_normal_snapshot(
     substitution_needs: Sequence[SubstitutionNeed] = (),
     proven_prefix: int = 0,
     saturday_pair_proven: bool = False,
+    ac_priority: bool = False,
     seed: int | None = None,
+    selected_extra: tuple[Assignment, ...] | None = None,
+    fair: bool = False,
 ) -> BackfillResult:
     """Freeze a verified normal snapshot and run dynamic two-tier backfill on SYSTEM_PRE_REST days."""
     config = month_input.config
@@ -329,6 +334,7 @@ def backfill_normal_snapshot(
         substitution_needs=substitution_needs,
         proven_prefix=proven_prefix,
         saturday_pair_proven=saturday_pair_proven,
+        ac_priority=ac_priority,
     )
     normal_actual = normal_snapshot.actual_assignments
     normal_virtual = normal_snapshot.virtual_assignments
@@ -474,6 +480,8 @@ def backfill_normal_snapshot(
     backfill_assignments: list[Assignment] = []
     backfill_traced: list[TracedAssignment] = []
 
+    permitted = None if selected_extra is None else set(selected_extra)
+    initial_minutes = current_minutes.copy()
     round_idx = 0
     while True:
         double_candidates: list[tuple[int, int, bytes, UUID, date, tuple[Assignment, ...]]] = []
@@ -481,9 +489,11 @@ def backfill_normal_snapshot(
 
         for sid, day_date in pre_rest_pairs:
             opts = _eligible_single_options(sid, day_date)
+            if permitted is not None:
+                opts = [a for a in opts if a in permitted]
             if not opts:
                 continue
-            cur_mins = current_minutes[sid]
+            cur_mins = current_minutes[sid] - (initial_minutes[sid] if fair else 0)
             already_len = len(filled_on_rest[sid, day_date])
             if already_len == 0 and max_shifts >= 2:
                 for a1, a2 in combinations(opts, 2):
@@ -574,6 +584,8 @@ def backfill_normal_snapshot(
             )
         )
 
+    if permitted is not None and set(backfill_assignments) != permitted:
+        raise ValueError("Joint backfill failed replay")
     final_assignments = tuple(sorted((*normal_actual, *backfill_assignments), key=_sort_key))
     sorted_backfill = tuple(sorted(backfill_assignments, key=_sort_key))
     all_traced = tuple(
@@ -715,7 +727,10 @@ def apply_month_backfill(
         substitution_needs=normal_result.substitution_needs,
         proven_prefix=normal_result.proven_prefix,
         saturday_pair_proven=normal_result.saturday_pair_proven,
+        ac_priority=normal_result.ac_priority,
         seed=seed,
+        selected_extra=normal_result.extra_plan,
+        fair=normal_result.extra_info is not None,
     )
     # CPF-REQ-029: Reject inconsistent normal_result metrics/score/targets rather than silently overwriting.
     if normal_result.weekly_targets is not None and normal_result.weekly_targets != bf.normal_snapshot.weekly_targets:
@@ -758,6 +773,7 @@ def solve_full_month(
     per_attempt_seconds: float = 5.0,
     candidate_rest_combinations: Sequence[Mapping[UUID, Sequence[date]]] | None = None,
     stop_after_layer: int | None = None,
+    ac_priority: bool = False,
     clock: Callable[[], float] = monotonic,
 ) -> MonthScheduleResult:
     """End-to-end Phase 1 entry point: normal-month fairness optimization followed by verified dynamic backfill."""
@@ -765,6 +781,8 @@ def solve_full_month(
 
     normal_res = optimize_normal_month(
         config,
+        joint=candidate_rest_combinations is None,
+        ac_priority=ac_priority,
         policy=policy,
         seed=seed,
         occupied=occupied,

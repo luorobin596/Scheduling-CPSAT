@@ -32,6 +32,7 @@ from .snapshots import (
     serialize_final_snapshot,
     serialize_normal_snapshot,
     verify_final_snapshot,
+    verify_protection,
     verify_normal_snapshot,
 )
 from .storage_common import Conflict, NotFound, canon_uuid, digest
@@ -543,6 +544,8 @@ class EphemeralGuestStore:
     ) -> dict[str, Any]:
         rid = canon_uuid(run_id)
         errors = verify_final_snapshot(month_input, normal_snapshot, final_snapshot)
+        if not errors:
+            errors = verify_protection(month_input, normal_snapshot, solver_info)
         if errors:
             raise SnapshotValidationError(errors)
         now = datetime.now(UTC).isoformat()
